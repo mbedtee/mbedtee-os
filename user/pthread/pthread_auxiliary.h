@@ -97,6 +97,8 @@ static inline long __pthread_create(
 
 	*dst = t->pthread;
 
+	syscall0(SYSCALL_PTHREAD_UNPIN);
+
 	return 0;
 }
 

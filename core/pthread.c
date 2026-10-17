@@ -228,6 +228,20 @@ static void pthread_del(struct thread *t)
 	}
 }
 
+/* release a creator's pin on its death */
+static void pthread_cleanup_unpin(struct thread *t)
+{
+	struct thread *pin = t->pthread_pin;
+
+	if (!pin)
+		return;
+
+	t->pthread_pin = NULL;
+	thread_put(pin);
+}
+
+DECLARE_THREAD_CLEANUP(pthread_cleanup_unpin);
+
 /*
  * Cleanup the exited thread
  */

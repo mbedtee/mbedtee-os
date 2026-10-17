@@ -550,6 +550,10 @@ static long syscall_pthread_create(struct thread_ctx *regs)
 	void *uattr = (void *)regs->r[ARG_REG + 1];
 	int id = -1;
 
+	/* one pending create at a time */
+	if (current->pthread_pin)
+		return -EAGAIN;
+
 	if (uattr && copy_from_user(&attr, uattr, sizeof(attr)))
 		return -EFAULT;
 
@@ -560,12 +564,33 @@ static long syscall_pthread_create(struct thread_ctx *regs)
 		return id;
 
 	t = thread_get(id);
-	ret = t ? (long)t->tuser_uva : -ESRCH;
-	thread_put(t);
+	if (!t) {
+		ret = -ESRCH;
+	} else {
+		ret = (long)t->tuser_uva;
+
+		/* keep the ref until the creator finishes with
+		 * the page, see SYSCALL_PTHREAD_UNPIN */
+		current->pthread_pin = t;
+	}
 
 	sched_ready(id);
 
 	return ret;
+}
+
+/* creator is done with the created thread's page */
+static long syscall_pthread_unpin(struct thread_ctx *regs)
+{
+	struct thread *t = current->pthread_pin;
+
+	if (!t)
+		return -EINVAL;
+
+	current->pthread_pin = NULL;
+	thread_put(t);
+
+	return 0;
 }
 
 static long syscall_pthread_exit(struct thread_ctx *regs)
@@ -1476,6 +1501,7 @@ static const syscall_fn syscall_routines[] = {
 	syscall_msleep,				/* SYSCALL_MSLEEP */
 
 	syscall_pthread_create,		/* SYSCALL_PTHREAD_CREATE */
+	syscall_pthread_unpin,		/* SYSCALL_PTHREAD_UNPIN */
 
 	syscall_dup,				/* SYSCALL_DUP */
 	syscall_dup2,				/* SYSCALL_DUP2 */

@@ -106,6 +106,8 @@ struct thread {
 	struct __pthread *tuser;
 	/* __pthread_self page */
 	struct page *tuser_page;
+	/* creator's ref until SYSCALL_PTHREAD_UNPIN */
+	struct thread *pthread_pin;
 
 	struct signal_thread sigt;
 
