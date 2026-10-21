@@ -37,10 +37,7 @@
 #include <arch-specific.h>
 #include <stackprotector.h>
 #include <generated/autoconf.h>
-
-#if defined(CONFIG_UART)
-#include <uart.h>
-#endif
+#include <console.h>
 
 static void __init kern_info(void)
 {
@@ -153,8 +150,7 @@ static void __init early_init_once(void)
 	set_systime(sec, nsec);
 	set_systz(-tz_offset_secs(BUILD_TIME_ZONE) / 60);
 
-	if (IS_ENABLED(CONFIG_UART))
-		uart_early_init();
+	console_init();
 
 	irq_init();
 

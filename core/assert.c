@@ -8,11 +8,7 @@
 #include <percpu.h>
 #include <thread.h>
 #include <assert.h>
-
-#if defined(CONFIG_UART)
-#define ASSERT_SERIAL_ONLY
-extern void uart_early_puts(const char *str, size_t cnt);
-#endif
+#include <console.h>
 
 /* for kernel */
 void assert_func(int line, const char *func, const char *expr)
@@ -25,11 +21,10 @@ void assert_func(int line, const char *func, const char *expr)
 			"\n!!oops-%s@CPU%d %s() L%d expr: %s\n",
 			current->name, sched_getcpu(), func, line, expr);
 
-#if defined(ASSERT_SERIAL_ONLY)
-	uart_early_puts(tracestr, strlen(tracestr));
-#else
-	printk_raw(tracestr, strlen(tracestr));
-#endif
+	if (IS_ENABLED(CONFIG_UART))
+		console_puts(tracestr, strlen(tracestr));
+	else
+		printk_raw(tracestr, strlen(tracestr));
 
 	backtrace();
 

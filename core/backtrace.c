@@ -11,11 +11,7 @@
 #include <thread.h>
 #include <unwind.h>
 #include <backtrace.h>
-
-#if defined(CONFIG_UART)
-#define BACKTRACE_SERIAL_ONLY
-extern void uart_early_puts(const char *str, size_t cnt);
-#endif
+#include <console.h>
 
 const char *ksymname_of(unsigned long addr, unsigned long *offset)
 {
@@ -71,11 +67,10 @@ static _Unwind_Reason_Code __tracer(struct _Unwind_Context *ctx, void *d)
 			"#%d        <%lx>                (%s + 0x%lx)\n",
 			bt->depth, lreg, name, offset);
 
-#if defined(BACKTRACE_SERIAL_ONLY)
-	uart_early_puts(tracestr, strlen(tracestr));
-#else
-	printk_raw(tracestr, strlen(tracestr));
-#endif
+	if (IS_ENABLED(CONFIG_UART))
+		console_puts(tracestr, strlen(tracestr));
+	else
+		printk_raw(tracestr, strlen(tracestr));
 
 	if (bt->lastlreg == lreg)
 		return _URC_END_OF_STACK;
@@ -93,15 +88,15 @@ void backtrace(void)
 
 	local_irq_disable();
 
-#if defined(BACKTRACE_SERIAL_ONLY)
-	uart_early_puts(name, strnlen(name, THREAD_NAME_LEN));
-	uart_early_puts(" kbacktrace\n", 12);
+	if (IS_ENABLED(CONFIG_UART)) {
+		console_puts(name, strnlen(name, THREAD_NAME_LEN));
+		console_puts(" kbacktrace\n", 12);
+	} else {
+		printk_raw(name, strnlen(name, THREAD_NAME_LEN));
+		printk_raw(" kbacktrace\n", 12);
+	}
+
 	_Unwind_Backtrace(&__tracer, &bt);
-#else
-	printk_raw(name, strnlen(name, THREAD_NAME_LEN));
-	printk_raw(" kbacktrace\n", 12);
-	_Unwind_Backtrace(&__tracer, &bt);
-#endif
 }
 
 /* only AArch32 is using exidx, others using ehframe */

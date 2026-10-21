@@ -15,10 +15,7 @@
 #include <file.h>
 #include <thread.h>
 #include <printk.h>
-
-#ifdef CONFIG_UART
-#include <uart.h>
-#endif
+#include <console.h>
 
 static char pbuf[CONFIG_NR_CPUS][512];
 static SPIN_LOCK(printk_lock);
@@ -60,8 +57,7 @@ void printk_raw(const char *str, size_t size)
 		f->fops->write(f, str, size);
 		file_put(f);
 	} else {
-		if (IS_ENABLED(CONFIG_UART))
-			uart_early_puts(str, size);
+		console_puts(str, size);
 	}
 }
 
