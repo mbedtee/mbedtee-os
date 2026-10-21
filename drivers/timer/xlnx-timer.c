@@ -131,23 +131,15 @@ static void xlnx_timer_disable(struct arch_timer *t)
 	irq_unregister(t->irq);
 }
 
+static const struct timer_ops xlnx_timer_ops = {
+	.enable = xlnx_timer_enable,
+	.disable = xlnx_timer_disable,
+	.read_cycles = xlnx_timer_read_cycles,
+	.trigger_next = xlnx_timer_trigger_next,
+};
+
 static int __init xlnx_timer_init(struct device_node *dn)
 {
-	struct arch_timer *dst = &xlnx_timer;
-	struct arch_timer *t = dev_get_drvdata(&dn->dev);
-
-	t->enable = xlnx_timer_enable;
-	t->disable = xlnx_timer_disable;
-	t->read_cycles = xlnx_timer_read_cycles;
-	t->trigger_next = xlnx_timer_trigger_next;
-
-	memcpy(dst, t, sizeof(struct arch_timer));
-
-	dev_set_drvdata(&dn->dev, dst); /* update it */
-
-	/* acts as system's ticktimer */
-	set_ticktimer(dst);
-
-	return 0;
+	return timer_register_default(dn, &xlnx_timer, &xlnx_timer_ops);
 }
 DECLARE_TIMER(xlnx_timer, "xlnx,xps-timer", xlnx_timer_init);

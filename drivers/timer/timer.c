@@ -116,24 +116,20 @@ void timer_down(void)
  */
 void timer_init(void)
 {
-	int cpu = percpu_id();
 	struct arch_timer *t = ticktimer;
 
 	if (!ticktimer)
 		EMSG("no ticktimer - check defconfig/dts\n");
 
-	list_for_each_entry(t, &timers, node) {
-		/*
-		 * enable the percpu timers
-		 */
-		if (!t->is_global)
-			t->enable(t);
-		/*
-		 * enable the GLOBAL (not percpu) timers
-		 */
-		else if (cpu == 0)
-			t->enable(t);
-	}
+	/*
+	 * every registered timer provides the tick of the calling CPU:
+	 * all supported timer blocks expose a per-CPU comparator or a
+	 * per-CPU interrupt bank (the ARM global timer, despite its name,
+	 * only shares the counter), so there is no shared tick source to
+	 * skip here.
+	 */
+	list_for_each_entry(t, &timers, node)
+		t->enable(t);
 
 	sync_time();
 }
@@ -175,6 +171,28 @@ static int __init timer_parse_dts(struct device_node *dn,
 }
 
 /*
+ * Parse the DT node into t and install its callbacks.
+ */
+int __init timer_register_default(struct device_node *dn, struct arch_timer *t,
+	const struct timer_ops *ops)
+{
+	int ret = 0;
+
+	ret = timer_parse_dts(dn, t);
+	if (ret != 0)
+		return ret;
+
+	t->enable = ops->enable;
+	t->disable = ops->disable;
+	t->read_cycles = ops->read_cycles;
+	t->trigger_next = ops->trigger_next;
+
+	dev_set_drvdata(&dn->dev, t);
+
+	return 0;
+}
+
+/*
  * parse the DTS, init the timer callbacks
  */
 void __init timer_early_init(void)
@@ -184,7 +202,7 @@ void __init timer_early_init(void)
 	struct of_compat_init *end = NULL;
 	struct of_compat_init *oci = NULL;
 	struct device_node *dn = NULL;
-	struct arch_timer timerdesc, *t = NULL;
+	struct arch_timer *t = NULL;
 
 	start = __timer_init_start();
 	end = __timer_init_end();
@@ -194,24 +212,19 @@ void __init timer_early_init(void)
 		if (!dn)
 			continue;
 
-		memset(&timerdesc, 0, sizeof(timerdesc));
-
-		ret = timer_parse_dts(dn, &timerdesc);
-		if (ret != 0)
-			continue;
-
-		dev_set_drvdata(&dn->dev, &timerdesc);
-
 		ret = oci->init(dn);
 		if (ret != 0) {
 			EMSG("failed to initialize %s - %d\n", oci->compat, ret);
 			continue;
 		}
 
-		/* declared timers should update the timer_desc */
+		/* the driver handed its descriptor over via dev_set_drvdata() */
 		t = dev_get_drvdata(&dn->dev);
 		list_add_tail(&t->node, &timers);
 
 		timer_calc_const(t);
+
+		/* acts as system's ticktimer */
+		set_ticktimer(t);
 	}
 }

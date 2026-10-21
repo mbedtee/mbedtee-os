@@ -95,16 +95,22 @@ static void riscv_timer_disable(struct arch_timer *t)
 	irq_unregister(t->irq);
 }
 
+static const struct timer_ops riscv_timer_ops = {
+	.enable = riscv_timer_enable,
+	.disable = riscv_timer_disable,
+	.read_cycles = riscv_read_cycles,
+	.trigger_next = riscv_trigger_next,
+};
+
 static int __init riscv_timer_init(struct device_node *dn)
 {
 	struct device_node *clint = NULL;
-	struct arch_timer *dst = &riscv_timer;
-	struct arch_timer *t = dev_get_drvdata(&dn->dev);
+	struct arch_timer *t = &riscv_timer;
+	int ret = 0;
 
-	t->enable = riscv_timer_enable;
-	t->disable = riscv_timer_disable;
-	t->read_cycles = riscv_read_cycles;
-	t->trigger_next = riscv_trigger_next;
+	ret = timer_register_default(dn, t, &riscv_timer_ops);
+	if (ret != 0)
+		return ret;
 
 	/*
 	 * if Sstc extension does not present, just get the
@@ -136,13 +142,6 @@ static int __init riscv_timer_init(struct device_node *dn)
 			mtimecmp_base = (uintptr_t)t->base + 8;
 		}
 	}
-
-	memcpy(dst, t, sizeof(struct arch_timer));
-
-	dev_set_drvdata(&dn->dev, dst); /* update it */
-
-	/* acts as system's ticktimer */
-	set_ticktimer(dst);
 
 	return 0;
 }

@@ -34,7 +34,6 @@ struct arch_timer {
 
 	struct list_head node;
 
-	bool is_global; /* opposite: is percpu */
 	unsigned int frq;
 
 	unsigned int irq;
@@ -51,6 +50,11 @@ struct arch_timer {
 	unsigned int usecs_per_cycles;
 };
 
+/*
+ * name only tags the section entry (__of_timer_##name). The timer
+ * descriptor itself is the driver's own static struct arch_timer,
+ * which the init function passes to timer_register_default().
+ */
 #define DECLARE_TIMER(name, compatible, initfn)                 \
 	static const struct of_compat_init __of_timer_##name        \
 	  __of_timerinit = {.compat = (compatible), .init = (initfn)}
@@ -190,6 +194,23 @@ static inline void set_ticktimer(struct arch_timer *t)
 {
 	ticktimer = t;
 }
+
+/*
+ * Low level callbacks of a timer implementation.
+ */
+struct timer_ops {
+	void (*enable)(struct arch_timer *t);
+	void (*disable)(struct arch_timer *t);
+	uint64_t (*read_cycles)(void);
+	void (*trigger_next)(uint64_t cycles);
+};
+
+/*
+ * Parse the DT node into t and install ops, then hand t to the framework.
+ * t is the driver's own static struct arch_timer.
+ */
+int __init timer_register_default(struct device_node *dn,
+	struct arch_timer *t, const struct timer_ops *ops);
 
 /*
  * read the cycles of the tick timer

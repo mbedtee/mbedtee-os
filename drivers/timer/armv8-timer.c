@@ -134,23 +134,15 @@ static void armv8_timer_disable(struct arch_timer *t)
 	irq_unregister(t->irq);
 }
 
+static const struct timer_ops armv8_timer_ops = {
+	.enable = armv8_timer_enable,
+	.disable = armv8_timer_disable,
+	.read_cycles = armv8_read_cycles,
+	.trigger_next = armv8_trigger_next,
+};
+
 static int __init armv8_timer_init(struct device_node *dn)
 {
-	struct arch_timer *dst = &armv8_timer;
-	struct arch_timer *t = dev_get_drvdata(&dn->dev);
-
-	t->enable = armv8_timer_enable;
-	t->disable = armv8_timer_disable;
-	t->read_cycles = armv8_read_cycles;
-	t->trigger_next = armv8_trigger_next;
-
-	memcpy(dst, t, sizeof(struct arch_timer));
-
-	dev_set_drvdata(&dn->dev, dst); /* update it */
-
-	/* acts as system's ticktimer */
-	set_ticktimer(dst);
-
-	return 0;
+	return timer_register_default(dn, &armv8_timer, &armv8_timer_ops);
 }
 DECLARE_TIMER(armv8_timer, "arm,armv8-timer", armv8_timer_init);

@@ -2,6 +2,16 @@
 /*
  * Copyright (c) 2019 Xing Loong <xing.xl.loong@gmail.com>
  * AArch32@ARMV7-A Global Timer
+ *
+ * The name only refers to the counter: the 64-bit free running counter
+ * (and its TIMER_ENABLE bit) are shared by the whole cluster, while the
+ * comparator value, the auto-increment value, the comparator/IRQ enable
+ * bits and the interrupt status are banked per processor. The interrupt
+ * is a PPI, so every processor that enables it gets its own copy.
+ *
+ * That is exactly what a per-CPU tick needs: enable() and
+ * trigger_next() are called once per CPU and always touch that CPU's
+ * own bank of the shared counter.
  */
 
 #include <io.h>
@@ -110,23 +120,15 @@ static void armv7_timer_disable(struct arch_timer *t)
 	irq_unregister(t->irq);
 }
 
+static const struct timer_ops armv7_timer_ops = {
+	.enable = armv7_timer_enable,
+	.disable = armv7_timer_disable,
+	.read_cycles = armv7_read_cycles,
+	.trigger_next = armv7_trigger_next,
+};
+
 static int __init armv7_timer_init(struct device_node *dn)
 {
-	struct arch_timer *dst = &armv7_timer;
-	struct arch_timer *t = dev_get_drvdata(&dn->dev);
-
-	t->enable = armv7_timer_enable;
-	t->disable = armv7_timer_disable;
-	t->read_cycles = armv7_read_cycles;
-	t->trigger_next = armv7_trigger_next;
-
-	memcpy(dst, t, sizeof(struct arch_timer));
-
-	dev_set_drvdata(&dn->dev, dst); /* update it */
-
-	/* acts as system's ticktimer */
-	set_ticktimer(dst);
-
-	return 0;
+	return timer_register_default(dn, &armv7_timer, &armv7_timer_ops);
 }
 DECLARE_TIMER(armv7_timer, "arm,armv7-global-timer", armv7_timer_init);

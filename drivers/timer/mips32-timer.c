@@ -102,24 +102,15 @@ static void mips32_timer_disable(struct arch_timer *t)
 	irq_unregister(t->irq);
 }
 
+static const struct timer_ops mips32_timer_ops = {
+	.enable = mips32_timer_enable,
+	.disable = mips32_timer_disable,
+	.read_cycles = mips32_read_cycles,
+	.trigger_next = mips32_trigger_next,
+};
+
 static int __init mips32_timer_init(struct device_node *dn)
 {
-	struct arch_timer *dst = &mips32_timer;
-	struct arch_timer *t = dev_get_drvdata(&dn->dev);
-
-	t->enable = mips32_timer_enable;
-	t->disable = mips32_timer_disable;
-	t->read_cycles = mips32_read_cycles;
-	t->trigger_next = mips32_trigger_next;
-
-	memcpy(dst, t, sizeof(struct arch_timer));
-
-	/* update it */
-	dev_set_drvdata(&dn->dev, dst);
-
-	/* acts as system's ticktimer */
-	set_ticktimer(dst);
-
-	return 0;
+	return timer_register_default(dn, &mips32_timer, &mips32_timer_ops);
 }
 DECLARE_TIMER(mips32_timer, "mips32,cp0-timer", mips32_timer_init);
