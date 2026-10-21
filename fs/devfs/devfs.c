@@ -157,9 +157,14 @@ static struct devfs_node *devfs_get_node(
 		p++;
 
 	for (;;) {
-		if (*p && *p != '/')
+		if (*p && *p != '/') {
+			/* leave room for the terminating NUL */
+			if (len >= DEV_MAX_NAME - 1) {
+				n = NULL;
+				break;
+			}
 			name[len++] = *p++;
-		else {
+		} else {
 			if (len == 0)
 				break;
 			name[len] = 0;
