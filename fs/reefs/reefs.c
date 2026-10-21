@@ -766,7 +766,7 @@ static int reefs_close(struct file *f)
 	return 0;
 }
 
-static ssize_t reefs_read(struct file *f, void *buf, size_t cnt)
+static ssize_t reefs_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 {
 	ssize_t ret = -1, residue = 0;
 	size_t offset = 0, rdbytes = 0, fpos = 0;
@@ -800,18 +800,18 @@ static ssize_t reefs_read(struct file *f, void *buf, size_t cnt)
 
 	hdr = &fdesc->inode->hdr;
 
-	if ((uint64_t)f->pos >= hdr->length) {
+	if ((uint64_t)*pos >= hdr->length) {
 		ret = 0;  /* EOF - return 0, not error */
 		goto out;
 	}
 
-	cnt = min(hdr->length - (uint64_t)f->pos, (uint64_t)cnt);
+	cnt = min(hdr->length - (uint64_t)*pos, (uint64_t)cnt);
 
 	while (offset < cnt) {
 		if (fpos == 0) {
 			/* convert TEE pos to REE file pos */
-			fpos = reefs_pos(f->pos);
-			residue = f->pos % sizeof(block->payload);
+			fpos = reefs_pos(*pos);
+			residue = *pos % sizeof(block->payload);
 		} else {
 			fpos += sizeof(struct reefs_block);
 			residue = 0;
@@ -825,7 +825,7 @@ static ssize_t reefs_read(struct file *f, void *buf, size_t cnt)
 		rdbytes = min(cnt - offset, sizeof(block->payload) - residue);
 		memcpy(buf + offset, &block->payload[residue], rdbytes);
 		offset += rdbytes;
-		f->pos += rdbytes;
+		*pos += rdbytes;
 	}
 
 	ret = offset;
@@ -846,6 +846,18 @@ out:
 	memset(block, 0, sizeof(struct reefs_block));
 	kfree(block);
 	return ret;
+}
+
+static ssize_t reefs_read(struct file *f, void *buf, size_t cnt)
+{
+	return reefs_read_at(f, buf, cnt, &f->pos);
+}
+
+static ssize_t reefs_pread(struct file *f, void *buf, size_t cnt, off_t off)
+{
+	off_t pos = off;
+
+	return reefs_read_at(f, buf, cnt, &pos);
 }
 
 static int reefs_fill_seekhole(
@@ -873,7 +885,8 @@ static int reefs_fill_seekhole(
 	return 0;
 }
 
-static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
+static ssize_t reefs_write_at(struct file *f, const void *buf, size_t cnt,
+	off_t *pos, bool append)
 {
 	ssize_t ret = -1;
 	size_t residue = 0, block_len = 0;
@@ -911,21 +924,21 @@ static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
 
 	hdr = &fdesc->inode->hdr;
 
-	if (f->flags & O_APPEND)
-		f->pos = hdr->length;
+	if (append && (f->flags & O_APPEND))
+		*pos = hdr->length;
 
-	if ((uint64_t)f->pos + cnt > REEFS_MAX_FILE_SIZE) {
+	if ((uint64_t)*pos + cnt > REEFS_MAX_FILE_SIZE) {
 		ret = -EFBIG;
 		goto out;
 	}
 
 	/* fill the seek hole */
-	if ((uint64_t)f->pos > hdr->length) {
-		if ((uint64_t)f->pos - hdr->length > REEFS_MAX_HOLE_SIZE) {
+	if ((uint64_t)*pos > hdr->length) {
+		if ((uint64_t)*pos - hdr->length > REEFS_MAX_HOLE_SIZE) {
 			ret = -EFBIG;
 			goto out;
 		}
-		ret = reefs_fill_seekhole(fdesc, block, hdr->length, f->pos);
+		ret = reefs_fill_seekhole(fdesc, block, hdr->length, *pos);
 		if (ret < 0)
 			goto out;
 	}
@@ -935,8 +948,8 @@ static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
 	while (offset < cnt) {
 		if (fpos == 0) {
 			/* convert TEE pos to REE file pos */
-			fpos = reefs_pos(f->pos);
-			residue = f->pos % block_len;
+			fpos = reefs_pos(*pos);
+			residue = *pos % block_len;
 		} else {
 			fpos += sizeof(struct reefs_block);
 			residue = 0;
@@ -951,7 +964,7 @@ static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
 		 */
 		if (residue > 0 ||
 		    (wrbytes < block_len &&
-		     (f->pos + offset - residue) < hdr->length)) {
+		     (*pos + offset - residue) < hdr->length)) {
 			ret = reefs_read_block(fdesc, fpos, block);
 			if (ret < 0)
 				goto out;
@@ -969,8 +982,8 @@ static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
 		offset += wrbytes;
 	}
 
-	if ((uint64_t)f->pos + offset > hdr->length) {
-		hdr->length = f->pos + offset;
+	if ((uint64_t)*pos + offset > hdr->length) {
+		hdr->length = *pos + offset;
 		fdesc->inode->dirty = 1;
 	}
 
@@ -983,7 +996,7 @@ static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
 			goto out;
 	}
 
-	f->pos += offset;
+	*pos += offset;
 	ret = offset;
 
 out:
@@ -992,6 +1005,19 @@ out:
 	memset(block, 0, sizeof(struct reefs_block));
 	kfree(block);
 	return ret;
+}
+
+static ssize_t reefs_write(struct file *f, const void *buf, size_t cnt)
+{
+	return reefs_write_at(f, buf, cnt, &f->pos, true);
+}
+
+static ssize_t reefs_pwrite(struct file *f, const void *buf, size_t cnt,
+	off_t off)
+{
+	off_t pos = off;
+
+	return reefs_write_at(f, buf, cnt, &pos, false);
 }
 
 static off_t reefs_lseek(struct file *f, off_t offset, int whence)
@@ -1454,6 +1480,8 @@ static const struct file_operations reefs_fops = {
 	.close = reefs_close,
 	.read = reefs_read,
 	.write = reefs_write,
+	.pread = reefs_pread,
+	.pwrite = reefs_pwrite,
 	.mmap = NULL,
 	.ioctl = NULL,
 	.poll = NULL,

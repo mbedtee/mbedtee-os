@@ -1415,7 +1415,7 @@ static int fat_close(struct file *f)
 	return 0;
 }
 
-static ssize_t fat_read(struct file *f, void *buf, size_t cnt)
+static ssize_t __fat_read(struct file *f, void *buf, size_t cnt)
 {
 	char *mem = NULL;
 	off_t rd_off = 0, clst = 0;
@@ -1431,8 +1431,6 @@ static ssize_t fat_read(struct file *f, void *buf, size_t cnt)
 
 	if (!buf)
 		return -EINVAL;
-
-	lock_fatfs(fs);
 
 	/*
 	 * Sync fi->clst with the inode's sclst when reading from offset 0.
@@ -1481,8 +1479,50 @@ out:
 	if (rd_off > 0)
 		fatfs_update_time(&fi->dir->adate, NULL);
 
-	unlock_fatfs(fs);
 	return rd_off;
+}
+
+static ssize_t fat_read(struct file *f, void *buf, size_t cnt)
+{
+	struct fatfs *fs = file2fatfs(f);
+	ssize_t ret = 0;
+
+	lock_fatfs(fs);
+	ret = __fat_read(f, buf, cnt);
+	unlock_fatfs(fs);
+
+	return ret;
+}
+
+/*
+ * Positional read: walk the same way as __fat_read(), but from a temporary
+ * position so the one shared through dup() is left untouched.
+ */
+static ssize_t fat_pread(struct file *f, void *buf, size_t cnt, off_t off)
+{
+	struct fatfs *fs = file2fatfs(f);
+	struct f_info *fi = f->priv;
+	off_t ret = 0;
+	int saved_off = 0, saved_clst = 0;
+
+	if (!fi)
+		return -EBADF;
+
+	lock_fatfs(fs);
+
+	saved_off = fi->offset;
+	saved_clst = fi->clst;
+
+	ret = file_seek(fi, off, SEEK_SET);
+	if (ret >= 0)
+		ret = __fat_read(f, buf, cnt);
+
+	fi->offset = saved_off;
+	fi->clst = saved_clst;
+
+	unlock_fatfs(fs);
+
+	return ret;
 }
 
 /*
@@ -1531,7 +1571,8 @@ static void clear_cluster_tail(struct f_info *fi,
 		memset(mem + start, 0, zlen);
 }
 
-static ssize_t fat_write(struct file *f, const void *buf, size_t cnt)
+static ssize_t __fat_write(struct file *f, const void *buf, size_t cnt,
+	bool append)
 {
 	ssize_t wr_off = 0;
 	size_t wr_bytes = 0, unalign = 0;
@@ -1549,11 +1590,9 @@ static ssize_t fat_write(struct file *f, const void *buf, size_t cnt)
 	if (!buf)
 		return -EINVAL;
 
-	lock_fatfs(fs);
-
 	old_size = fi->dir->filesize;
 
-	if (f->flags & O_APPEND)
+	if (append && (f->flags & O_APPEND))
 		file_append(fi);
 	else if (fi->clst == 0) {
 		if (fi->offset == 0)
@@ -1612,8 +1651,51 @@ out:
 			fi->dir->filesize = fi->offset;
 		fatfs_update_time(&fi->dir->date, &fi->dir->time);
 	}
-	unlock_fatfs(fs);
 	return wr_off;
+}
+
+static ssize_t fat_write(struct file *f, const void *buf, size_t cnt)
+{
+	struct fatfs *fs = file2fatfs(f);
+	ssize_t ret = 0;
+
+	lock_fatfs(fs);
+	ret = __fat_write(f, buf, cnt, true);
+	unlock_fatfs(fs);
+
+	return ret;
+}
+
+/*
+ * Positional write: walk the same way as __fat_write(), but from a temporary
+ * position so the one shared through dup() is left untouched.
+ */
+static ssize_t fat_pwrite(struct file *f, const void *buf, size_t cnt,
+	off_t off)
+{
+	struct fatfs *fs = file2fatfs(f);
+	struct f_info *fi = f->priv;
+	off_t ret = 0;
+	int saved_off = 0, saved_clst = 0;
+
+	if (!fi)
+		return -EBADF;
+
+	lock_fatfs(fs);
+
+	saved_off = fi->offset;
+	saved_clst = fi->clst;
+
+	ret = file_seek(fi, off, SEEK_SET);
+	if (ret >= 0)
+		ret = __fat_write(f, buf, cnt, false);
+
+	fi->offset = saved_off;
+	fi->clst = saved_clst;
+
+	unlock_fatfs(fs);
+
+	return ret;
 }
 
 static off_t dir_seek(struct f_info *fi, off_t off, int whence)
@@ -2080,6 +2162,8 @@ static const struct file_operations fatfs_ops = {
 	.close = fat_close,
 	.read = fat_read,
 	.write = fat_write,
+	.pread = fat_pread,
+	.pwrite = fat_pwrite,
 	.mmap = NULL,
 	.ioctl = NULL,
 	.poll = NULL,

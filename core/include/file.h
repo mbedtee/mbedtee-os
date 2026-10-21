@@ -102,6 +102,14 @@ struct file_operations {
 	int (*close)(struct file *filp);
 	ssize_t (*read)(struct file *filp, void *buf, size_t cnt);
 	ssize_t (*write)(struct file *filp, const void *buf, size_t cnt);
+	/*
+	 * Positional I/O: access @off without moving the file position, so
+	 * two users of the same 'struct file' need no lock around it. A
+	 * backend that owns a position should provide these; sys_pread()
+	 * and sys_pwrite() fall back to lseek()+read()/write() otherwise.
+	 */
+	ssize_t (*pread)(struct file *filp, void *buf, size_t cnt, off_t off);
+	ssize_t (*pwrite)(struct file *filp, const void *buf, size_t cnt, off_t off);
 	int (*mmap)(struct file *filp, struct vm_struct *vm);
 	int (*ioctl)(struct file *filp, int cmd, unsigned long arg);
 	int (*poll)(struct file *filp, struct poll_table *pt);

@@ -1213,13 +1213,17 @@ ssize_t sys_pread(int fd, void *buf, size_t cnt, off_t offset)
 	struct file_desc *d = NULL;
 	struct file *f = NULL;
 
+	if (offset < 0)
+		return -EINVAL;
+
 	d = fdesc_get(fd);
 	if (!d)
 		return ret;
 
 	f = d->file;
 
-	if (!f->fops->read || !f->fops->lseek) {
+	/* positional I/O needs either the backend op or a lseek to fake it */
+	if (!f->fops->pread && (!f->fops->read || !f->fops->lseek)) {
 		ret = -ENXIO;
 		goto out;
 	}
@@ -1236,10 +1240,27 @@ ssize_t sys_pread(int fd, void *buf, size_t cnt, off_t offset)
 		goto out;
 	}
 
-	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
-	if (saved_pos < 0)
+	if (f->fops->pread) {
+		ret = f->fops->pread(f, buf, cnt, offset);
 		goto out;
-	f->fops->lseek(f, offset, SEEK_SET);
+	}
+
+	/*
+	 * The backend has no positional read: move the shared position around
+	 * it. That is not atomic against another user of the same file, which
+	 * is why a backend owning a position implements .pread instead.
+	 */
+	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
+	if (saved_pos < 0) {
+		ret = saved_pos;
+		goto out;
+	}
+
+	if (f->fops->lseek(f, offset, SEEK_SET) < 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	ret = f->fops->read(f, buf, cnt);
 	f->fops->lseek(f, saved_pos, SEEK_SET);
 
@@ -1259,13 +1280,17 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 	struct file_desc *d = NULL;
 	struct file *f = NULL;
 
+	if (offset < 0)
+		return -EINVAL;
+
 	d = fdesc_get(fd);
 	if (!d)
 		return ret;
 
 	f = d->file;
 
-	if (!f->fops->write || !f->fops->lseek) {
+	/* positional I/O needs either the backend op or a lseek to fake it */
+	if (!f->fops->pwrite && (!f->fops->write || !f->fops->lseek)) {
 		ret = -ENXIO;
 		goto out;
 	}
@@ -1282,10 +1307,27 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 		goto out;
 	}
 
-	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
-	if (saved_pos < 0)
+	if (f->fops->pwrite) {
+		ret = f->fops->pwrite(f, buf, cnt, offset);
 		goto out;
-	f->fops->lseek(f, offset, SEEK_SET);
+	}
+
+	/*
+	 * The backend has no positional write: move the shared position around
+	 * it. That is not atomic against another user of the same file, which
+	 * is why a backend owning a position implements .pwrite instead.
+	 */
+	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
+	if (saved_pos < 0) {
+		ret = saved_pos;
+		goto out;
+	}
+
+	if (f->fops->lseek(f, offset, SEEK_SET) < 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	ret = f->fops->write(f, buf, cnt);
 	f->fops->lseek(f, saved_pos, SEEK_SET);
 
