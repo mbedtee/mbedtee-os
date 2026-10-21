@@ -2298,7 +2298,7 @@ static int rpmb_close(struct file *f)
 	return 0;
 }
 
-static ssize_t rpmb_read(struct file *f, void *buf, size_t cnt)
+static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 {
 	struct rpmb_fs *fs = file2rpmb(f);
 	struct rpmb_file *rf = f->priv;
@@ -2319,32 +2319,32 @@ static ssize_t rpmb_read(struct file *f, void *buf, size_t cnt)
 	entry = rf->entry;
 
 	DMSG("READ: pos=%d rdbytes=%zu filesz=%d version=%d\n",
-		(int)f->pos, cnt, (int)entry->size, (int)entry->version);
+		(int)(*pos), cnt, (int)entry->size, (int)entry->version);
 
 	if (entry->flags != RPMB_ENT_FILE) {
 		mutex_unlock(&fs->mlock);
 		return -EBADF;
 	}
 
-	if (f->pos + cnt < f->pos) {
+	if ((*pos) + cnt < (*pos)) {
 		mutex_unlock(&fs->mlock);
 		return -EINVAL;
 	}
 
-	if (f->pos >= entry->size) {
+	if ((*pos) >= entry->size) {
 		mutex_unlock(&fs->mlock);
 		return 0;
 	}
 
-	if (cnt > entry->size - f->pos)
-		cnt = entry->size - f->pos;
+	if (cnt > entry->size - (*pos))
+		cnt = entry->size - (*pos);
 
 	/*
 	 * Optimize: Batch read RPMB frames to reduce RPC calls
 	 * Allocate rpmb_frame buffer (larger but eliminates extra copy)
 	 */
-	start_blk = f->pos / RPMB_BLOCK_PAYLOAD;
-	end_blk = (f->pos + cnt - 1) / RPMB_BLOCK_PAYLOAD;
+	start_blk = (*pos) / RPMB_BLOCK_PAYLOAD;
+	end_blk = ((*pos) + cnt - 1) / RPMB_BLOCK_PAYLOAD;
 	total_blocks = end_blk - start_blk + 1;
 
 	/* Allocate buffer for batched RPMB frames (includes encrypted data + MAC info) */
@@ -2374,7 +2374,7 @@ static ssize_t rpmb_read(struct file *f, void *buf, size_t cnt)
 			blk_idx = start_blk + i;
 
 			/* Calculate offset and copy size for this block */
-			byte_off = (f->pos + read_sz) % RPMB_BLOCK_PAYLOAD;
+			byte_off = ((*pos) + read_sz) % RPMB_BLOCK_PAYLOAD;
 			copy_sz = RPMB_BLOCK_PAYLOAD - byte_off;
 			if (copy_sz > cnt - read_sz)
 				copy_sz = cnt - read_sz;
@@ -2396,8 +2396,8 @@ static ssize_t rpmb_read(struct file *f, void *buf, size_t cnt)
 		start_blk += cur_batch;
 	}
 
-	f->pos += read_sz;
-	DMSG("READ: returned %zu bytes, new pos=%d\n", read_sz, (int)f->pos);
+	(*pos) += read_sz;
+	DMSG("READ: returned %zu bytes, new pos=%d\n", read_sz, (int)(*pos));
 	ret = read_sz;
 
 out:
@@ -2407,7 +2407,8 @@ out:
 	return (ret < 0 && read_sz > 0) ? (ssize_t)read_sz : ret;
 }
 
-static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
+static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
+	off_t *pos, bool append)
 {
 	struct rpmb_fs *fs = file2rpmb(f);
 	struct rpmb_file *rf = f->priv;
@@ -2429,7 +2430,7 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 	if (cnt == 0)
 		return 0;
 
-	if (f->pos + cnt < f->pos)
+	if ((*pos) + cnt < (*pos))
 		return -EFBIG;
 
 	frame = kmalloc(sizeof(*frame));
@@ -2450,13 +2451,13 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 	}
 
 	/* Handle O_APPEND: always write to end of file */
-	if (f->flags & O_APPEND)
-		f->pos = entry->size;
+	if (append && (f->flags & O_APPEND))
+		*pos = entry->size;
 
 	DMSG("WRITE: pos=%d wrbytes=%zu filesz=%d version=%d\n",
-		(int)f->pos, cnt, (int)entry->size, (int)entry->version);
+		(int)(*pos), cnt, (int)entry->size, (int)entry->version);
 
-	write_end = f->pos + cnt;
+	write_end = (*pos) + cnt;
 	new_size_sz = max(write_end, (size_t)entry->size);
 
 	if (new_size_sz > UINT32_MAX) {
@@ -2466,15 +2467,15 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 	new_size = new_size_sz;
 
 	/* Save checkpoint EARLY - before any modifications */
-	rpmb_save_checkpoint(&checkpoint, entry, f->pos);
+	rpmb_save_checkpoint(&checkpoint, entry, (*pos));
 
 	/* Calculate old_blocks (preserve during CoW) and new_blocks (final size) */
 	old_blocks = rpmb_blocks_for_size(entry->size);
 	new_blocks = rpmb_blocks_for_size(new_size);
 
 	/* Decide strategy: force relocation only when overwrite is not atomic */
-	if (f->pos < entry->size && write_end <= entry->size) {
-		if (!rpmb_write_is_atomic(fs, f->pos, cnt)) {
+	if ((*pos) < entry->size && write_end <= entry->size) {
+		if (!rpmb_write_is_atomic(fs, (*pos), cnt)) {
 			DMSG("WRITE: Non-atomic overwrite, using CoW relocation\n");
 			force_relocate = true;
 		}
@@ -2500,18 +2501,18 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 			goto out;
 	}
 
-	/* Fill sparse file hole [checkpoint.size, f->pos) with zeros */
-	if (f->pos > checkpoint.size) {
+	/* Fill sparse file hole [checkpoint.size, (*pos)) with zeros */
+	if ((*pos) > checkpoint.size) {
 		ret = rpmb_fill_hole_range(rf, entry->start_addr,
-				checkpoint.size, f->pos, &fs->write_counter);
+				checkpoint.size, (*pos), &fs->write_counter);
 		if (ret != 0)
 			goto out;
 	}
 
 	/* RMW loop: batch buffer already allocated early (reused by CoW if needed) */
 	while (written_sz < cnt) {
-		blk_idx = (f->pos + written_sz) / RPMB_BLOCK_PAYLOAD;
-		byte_off = (f->pos + written_sz) % RPMB_BLOCK_PAYLOAD;
+		blk_idx = ((*pos) + written_sz) / RPMB_BLOCK_PAYLOAD;
+		byte_off = ((*pos) + written_sz) % RPMB_BLOCK_PAYLOAD;
 		copy_sz = RPMB_BLOCK_PAYLOAD - byte_off;
 		if (copy_sz > cnt - written_sz)
 			copy_sz = cnt - written_sz;
@@ -2566,9 +2567,9 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 	}
 
 	/* Update file metadata */
-	f->pos += written_sz;
-	if (f->pos > entry->size)
-		entry->size = f->pos;
+	(*pos) += written_sz;
+	if ((*pos) > entry->size)
+		entry->size = (*pos);
 	entry->version++;  /* Increment version */
 
 	/* Single atomic FAT write */
@@ -2582,7 +2583,7 @@ static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
 			rpmb_fs_free_blocks(fs, alloc_start, alloc_blocks);
 
 		/* Rollback in-memory state */
-		rpmb_restore_checkpoint(&checkpoint, entry, &f->pos);
+		rpmb_restore_checkpoint(&checkpoint, entry, pos);
 
 		ret = -EIO;
 		/* Skip general cleanup at 'out' - already handled here */
@@ -2607,7 +2608,7 @@ out:
 		if (alloc_blocks > 0)
 			rpmb_fs_free_blocks(fs, alloc_start, alloc_blocks);
 		/* Ensure in-memory state reflects rollback */
-		rpmb_restore_checkpoint(&checkpoint, entry, &f->pos);
+		rpmb_restore_checkpoint(&checkpoint, entry, pos);
 	}
 
 	memset(decrypted, 0, sizeof(decrypted));
@@ -2616,6 +2617,31 @@ out:
 	mutex_unlock(&fs->mlock);
 	kfree(frame);
 	return ret;
+}
+
+static ssize_t rpmb_read(struct file *f, void *buf, size_t cnt)
+{
+	return rpmb_read_at(f, buf, cnt, &f->pos);
+}
+
+static ssize_t rpmb_pread(struct file *f, void *buf, size_t cnt, off_t off)
+{
+	off_t pos = off;
+
+	return rpmb_read_at(f, buf, cnt, &pos);
+}
+
+static ssize_t rpmb_write(struct file *f, const void *buf, size_t cnt)
+{
+	return rpmb_write_at(f, buf, cnt, &f->pos, true);
+}
+
+static ssize_t rpmb_pwrite(struct file *f, const void *buf, size_t cnt,
+	off_t off)
+{
+	off_t pos = off;
+
+	return rpmb_write_at(f, buf, cnt, &pos, false);
 }
 
 static int rpmb_ftruncate(struct file *f, off_t length)
@@ -3294,6 +3320,8 @@ static const struct file_operations rpmb_fops = {
 	.close = rpmb_close,
 	.read = rpmb_read,
 	.write = rpmb_write,
+	.pread = rpmb_pread,
+	.pwrite = rpmb_pwrite,
 	.unlink = rpmb_unlink,
 	.ioctl = rpmb_ioctl,
 	.readdir = rpmb_readdir,

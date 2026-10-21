@@ -91,7 +91,7 @@ static int shm_do_open(struct file *f, mode_t, void *)
 	return ret;
 }
 
-static ssize_t shm_read(struct file *f, void *buf, size_t cnt)
+static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 {
 	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
@@ -108,19 +108,19 @@ static ssize_t shm_read(struct file *f, void *buf, size_t cnt)
 
 	tfs_lock_node(n);
 
-	if (fn->filesize <= (size_t)f->pos)
+	if (fn->filesize <= (size_t)(*pos))
 		goto out;
 
-	remain = min(fn->filesize - (size_t)f->pos, cnt);
+	remain = min(fn->filesize - (size_t)(*pos), cnt);
 	if (remain == 0)
 		goto out;
 
 	list_for_each_entry(sp, &fn->pages, node) {
 		pgoff += PAGE_SIZE;
-		if (pgoff <= f->pos)
+		if (pgoff <= (*pos))
 			continue;
 
-		unalign = f->pos % PAGE_SIZE;
+		unalign = (*pos) % PAGE_SIZE;
 		rd_bytes = min((size_t)PAGE_SIZE - unalign, remain);
 
 		va = page_address(sp->page);
@@ -135,7 +135,7 @@ static ssize_t shm_read(struct file *f, void *buf, size_t cnt)
 
 		remain -= rd_bytes;
 		rd_off += rd_bytes;
-		f->pos += rd_bytes;
+		(*pos) += rd_bytes;
 
 		if (remain == 0)
 			break;
@@ -148,7 +148,20 @@ out:
 	return rd_off;
 }
 
-static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
+static ssize_t shm_read(struct file *f, void *buf, size_t cnt)
+{
+	return shm_read_at(f, buf, cnt, &f->pos);
+}
+
+static ssize_t shm_pread(struct file *f, void *buf, size_t cnt, off_t off)
+{
+	off_t pos = off;
+
+	return shm_read_at(f, buf, cnt, &pos);
+}
+
+static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
+	off_t *pos, bool append)
 {
 	ssize_t ret = -1;
 	struct tfs_node *n = f->fs_priv;
@@ -168,11 +181,11 @@ static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
 
 	tfs_lock_node(n);
 
-	if (f->flags & O_APPEND)
-		f->pos = fn->filesize;
+	if (append && (f->flags & O_APPEND))
+		*pos = fn->filesize;
 
-	/* allocate pages to cover [0, f->pos + cnt] */
-	total = roundup(f->pos + cnt, PAGE_SIZE) >> PAGE_SHIFT;
+	/* allocate pages to cover [0, (*pos) + cnt] */
+	total = roundup((*pos) + cnt, PAGE_SIZE) >> PAGE_SHIFT;
 	if (total > fn->nr_pages) {
 		newpages = total - fn->nr_pages;
 		ret = pages_list_alloc(&fn->pages, newpages);
@@ -187,10 +200,10 @@ static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
 
 	list_for_each_entry(sp, &fn->pages, node) {
 		pgoff += PAGE_SIZE;
-		if (pgoff <= f->pos)
+		if (pgoff <= (*pos))
 			continue;
 
-		unalign = f->pos % PAGE_SIZE;
+		unalign = (*pos) % PAGE_SIZE;
 		wr_bytes = min((size_t)PAGE_SIZE - unalign, remain);
 
 		va = page_address(sp->page);
@@ -205,7 +218,7 @@ static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
 
 		remain -= wr_bytes;
 		wr_off += wr_bytes;
-		f->pos += wr_bytes;
+		(*pos) += wr_bytes;
 
 		if (remain == 0)
 			break;
@@ -213,8 +226,8 @@ static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
 
 out:
 	if (wr_off > 0) {
-		if (fn->filesize < f->pos)
-			fn->filesize = f->pos;
+		if (fn->filesize < (*pos))
+			fn->filesize = (*pos);
 		tfs_update_time(NULL, &n->mtime, &n->ctime);
 	} else {
 		if (newpages != 0)
@@ -222,6 +235,18 @@ out:
 	}
 	tfs_unlock_node(n);
 	return wr_off;
+}
+
+static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
+{
+	return shm_write_at(f, buf, cnt, &f->pos, true);
+}
+
+static ssize_t shm_pwrite(struct file *f, const void *buf, size_t cnt, off_t off)
+{
+	off_t pos = off;
+
+	return shm_write_at(f, buf, cnt, &pos, false);
 }
 
 static void shm_munmap(struct vm_struct *vm)
@@ -400,6 +425,8 @@ static const struct file_operations shm_fops = {
 	.close = tfs_close,
 	.read = shm_read,
 	.write = shm_write,
+	.pread = shm_pread,
+	.pwrite = shm_pwrite,
 	.mmap = shm_mmap,
 
 	.lseek = shm_lseek,
