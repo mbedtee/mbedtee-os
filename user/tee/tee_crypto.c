@@ -612,7 +612,7 @@ TEE_Result TEE_GetOperationInfoMultiple(
 		(!operationInfoMultiple) ||
 		(!operationSize)) {
 		ret = -EINVAL;
-		goto out;
+		TEE_Panic(ret);
 	}
 
 	object_lock();
