@@ -27,44 +27,125 @@ static struct of_device_id of_uart_port_ids[UART_MAX_PORT] = {{0}};
 
 #define for_each_uart_port(p) list_for_each_entry(p, &uart_ports, node)
 
+/*
+ * Send cnt bytes, '\n' is expanded to "\r\n" for the console.
+ */
+static void uart_send(struct uart_port *p, const char *buf, size_t cnt)
+{
+	size_t i = 0;
+	unsigned long flags = 0;
+
+	if (cnt == 0)
+		return;
+
+	spin_lock_irqsave(&p->tx_lock, flags);
+
+	for (i = 0; i < cnt; i++) {
+		if (buf[i] == '\n')
+			p->ops->putc(p, '\r');
+		p->ops->putc(p, buf[i]);
+	}
+
+	spin_unlock_irqrestore(&p->tx_lock, flags);
+}
+
+/*
+ * Take up to cnt bytes received by the driver (ring buffer).
+ */
+static ssize_t uart_recv(struct uart_port *p, char *buf, size_t cnt)
+{
+	size_t pos = 0;
+	unsigned long flags = 0;
+
+	if (cnt == 0)
+		return 0;
+
+	spin_lock_irqsave(&p->rx_lock, flags);
+
+	while ((p->rd != p->wr) && (pos < cnt)) {
+		buf[pos++] = p->buf[p->rd++];
+		if (p->rd == sizeof(p->buf))
+			p->rd = 0;
+	}
+
+	spin_unlock_irqrestore(&p->rx_lock, flags);
+
+	return pos;
+}
+
+ssize_t uart_rx_poll(struct uart_port *p)
+{
+	ssize_t cnt = 0;
+	int c = 0;
+	unsigned int next = 0;
+	unsigned long flags = 0;
+
+	spin_lock_irqsave(&p->rx_lock, flags);
+
+	/*
+	 * Always drain the source, otherwise a level triggered RX
+	 * interrupt would be raised again forever.
+	 */
+	while ((c = p->ops->getc(p)) >= 0) {
+		next = p->wr + 1;
+		if (next == sizeof(p->buf))
+			next = 0;
+
+		/* ring buffer is full, drop the byte */
+		if (next == p->rd)
+			continue;
+
+		p->buf[p->wr] = c;
+		p->wr = next;
+		cnt++;
+	}
+
+	spin_unlock_irqrestore(&p->rx_lock, flags);
+
+	return cnt;
+}
+
 void uart_early_puts(const char *str, size_t cnt)
 {
 	struct uart_port *p = list_first_entry_or_null(
 			&uart_ports, struct uart_port, node);
 
 	if (p)
-		p->ops->tx(p, str, cnt);
+		uart_send(p, str, cnt);
 }
 
 int uart_register(struct uart_port *p)
 {
+	struct uart_port *ep = NULL;
 	int i = 0;
 
 	/*
 	 * of course there is no race condition
 	 */
-	struct uart_port *ep = NULL;
-
 	for_each_uart_port(ep) {
 		if (ep->iobase == p->iobase)
 			return -EEXIST;
 	}
-	list_add_tail(&p->node, &uart_ports);
 
+	/*
+	 * Fill the driver match table and only then publish the port, so a
+	 * port that cannot be matched later is never visible to the console
+	 * or to of_uart_port().
+	 */
 	for (i = 0; i < UART_MAX_PORT; i++) {
-		if (of_uart_port_ids[i].name &&
-			of_name_equal(p->dn, of_uart_port_ids[i].name) &&
-			of_compatible_equal(p->dn, of_uart_port_ids[i].compat))
-			return 0;
-	}
-
-	for (i = 0; i < UART_MAX_PORT; i++) {
-		if (!of_uart_port_ids[i].name) {
-			p->idx = i;
-			memcpy(&of_uart_port_ids[i], &p->dn->id, sizeof(p->dn->id));
+		if (!of_uart_port_ids[i].name)
 			break;
-		}
+
+		if (of_name_equal(p->dn, of_uart_port_ids[i].name) &&
+			of_compatible_equal(p->dn, of_uart_port_ids[i].compat))
+			return -EEXIST;
 	}
+
+	if (i == UART_MAX_PORT)
+		return -ENOSPC;
+
+	memcpy(&of_uart_port_ids[i], &p->dn->id, sizeof(p->dn->id));
+	list_add_tail(&p->node, &uart_ports);
 
 	return 0;
 }
@@ -119,9 +200,6 @@ static ssize_t uart_read(struct file *f,
 	if (!buf)
 		return -EINVAL;
 
-	if (!p->ops->rx)
-		return -ENXIO;
-
 	if (count == 0)
 		return 0;
 
@@ -134,7 +212,7 @@ static ssize_t uart_read(struct file *f,
 	if (wret == -EINTR)
 		return wret;
 
-	return p->ops->rx(p, buf, count);
+	return uart_recv(p, buf, count);
 }
 
 static ssize_t uart_write(struct file *f,
@@ -148,13 +226,10 @@ static ssize_t uart_write(struct file *f,
 	if (!buf)
 		return -EINVAL;
 
-	if (!p->ops->tx)
-		return -ENXIO;
-
 	if (count == 0)
 		return 0;
 
-	p->ops->tx(p, buf, count);
+	uart_send(p, buf, count);
 
 	return count;
 }
@@ -175,12 +250,31 @@ static int uart_poll(struct file *f, struct poll_table *wait)
 	return events;
 }
 
+static void uart_start_poll_timer(struct uart_port *p)
+{
+	struct timespec ts = {0, 30000000};
+
+	if (IS_ENABLED(CONFIG_UART_POLL))
+		tevent_start(&p->tevent, &ts);
+}
+
+/*
+ * Stop the fallback poller before the port is powered down, otherwise it
+ * keeps touching the registers every 30ms while the port is suspended.
+ */
+static void uart_stop_poll_timer(struct uart_port *p)
+{
+	if (IS_ENABLED(CONFIG_UART_POLL))
+		tevent_stop(&p->tevent);
+}
+
 static int uart_suspend(struct device *dev)
 {
 	struct uart_port *p = dev_get_drvdata(dev);
 
 	if (p && p->ops) {
-		p->ops->suspend(p);
+		uart_stop_poll_timer(p);
+		p->ops->detach(p);
 		return 0;
 	}
 
@@ -192,7 +286,8 @@ static int uart_resume(struct device *dev)
 	struct uart_port *p = dev_get_drvdata(dev);
 
 	if (p && p->ops) {
-		p->ops->resume(p);
+		p->ops->attach(p);
+		uart_start_poll_timer(p);
 		return 0;
 	}
 
@@ -216,6 +311,10 @@ static void uart_remove(struct device *dev)
 {
 	struct uart_port *p = dev_get_drvdata(dev);
 
+	if (!p || !p->ops)
+		return;
+
+	uart_stop_poll_timer(p);
 	p->ops->detach(p);
 }
 
@@ -225,18 +324,12 @@ static void uart_remove(struct device *dev)
  */
 static void uart_poll_timer_event(struct tevent *t)
 {
-	if (IS_ENABLED(CONFIG_UART_POLL)) {
-		ssize_t rdbytes = 0;
-		struct uart_port *p = t->data;
-		struct timespec ts = {0, 30000000};
+	struct uart_port *p = t->data;
 
-		rdbytes = p->ops->poll_rx(p);
+	if (uart_rx_poll(p))
+		wakeup(&p->wait_queue);
 
-		tevent_start(&p->tevent, &ts);
-
-		if (rdbytes != 0)
-			wakeup(&p->wait_queue);
-	}
+	uart_start_poll_timer(p);
 }
 
 /*
@@ -245,11 +338,9 @@ static void uart_poll_timer_event(struct tevent *t)
  */
 static void uart_setup_poll_timer(struct uart_port *p)
 {
-	struct timespec ts = {0, 30000000};
-
-	if (IS_ENABLED(CONFIG_UART_POLL) && p->ops->poll_rx) {
+	if (IS_ENABLED(CONFIG_UART_POLL)) {
 		tevent_init(&p->tevent, uart_poll_timer_event, p);
-		tevent_start(&p->tevent, &ts);
+		uart_start_poll_timer(p);
 	}
 }
 
@@ -301,6 +392,8 @@ static int __init uart_parse_dts(struct uart_port *p,
 		return ret;
 
 	p->membase = iomap(p->iobase, p->iosize);
+	if (!p->membase)
+		return -ENOMEM;
 
 	return 0;
 }
@@ -336,21 +429,25 @@ void __init uart_early_init(void)
 				continue;
 			}
 
-			spin_lock_init(&p->lock);
+			spin_lock_init(&p->tx_lock);
+			spin_lock_init(&p->rx_lock);
 			waitqueue_init(&p->wait_queue);
 			dev_set_drvdata(&child->dev, p);
 
 			ret = oci->init(child);
 			if (ret != 0) {
 				EMSG("failed to initialize %s - %d\n", oci->compat, ret);
+				dev_set_drvdata(&child->dev, NULL);
 				kfree(p);
 				continue;
 			}
 
-			if (uart_register(p) != 0)
+			if (uart_register(p) != 0) {
+				dev_set_drvdata(&child->dev, NULL);
 				kfree(p);
-			else
+			} else {
 				IMSG("%s\n", child->id.name);
+			}
 		}
 	}
 }

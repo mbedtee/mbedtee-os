@@ -61,68 +61,19 @@ static void uart_sifive_putc(struct uart_port *p, const char c)
 	uart_sifive_iowrite(p, UART_TXFIFO, c);
 }
 
-static void uart_sifive_puts(struct uart_port *p, const char *str, size_t count)
+static int uart_sifive_getc(struct uart_port *p)
 {
-	size_t i = 0;
-	unsigned long flags = 0;
+	unsigned int rx = uart_sifive_ioread(p, UART_RXFIFO);
 
-	if (count == 0)
-		return;
+	if (rx & UART_RXEMPTY)
+		return -1;
 
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((str[i] != 0) &&	(i != count)) {
-		if (str[i] == '\n')
-			uart_sifive_putc(p, '\r');
-		uart_sifive_putc(p, str[i++]);
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-}
-
-static ssize_t uart_sifive_gets(struct uart_port *p, char *buf, size_t count)
-{
-	size_t pos = 0;
-	unsigned long flags = 0;
-
-	if (count == 0)
-		return 0;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((p->rd != p->wr) && (pos < count)) {
-		buf[pos++] = p->buf[p->rd++];
-		if (p->rd == sizeof(p->buf))
-			p->rd = 0;
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-	return pos;
-}
-
-static ssize_t uart_sifive_poll_rx(struct uart_port *p)
-{
-	unsigned int rdbytes = 0, rxval = 0;
-	unsigned long flags = 0;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while (!((rxval = uart_sifive_ioread(p, UART_RXFIFO))
-			& UART_RXEMPTY)) {
-		p->buf[p->wr] = rxval & 0xff;
-		if (++p->wr == sizeof(p->buf))
-			p->wr = 0;
-		rdbytes++;
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-
-	return rdbytes;
+	return rx & 0xff;
 }
 
 static void uart_sifive_irq_handler(struct uart_port *p)
 {
-	unsigned int ip = 0, rdbytes = 0;
+	unsigned int ip = 0;
 
 	ip = uart_sifive_ioread(p, UART_IP);
 	if (ip == 0) /* no interrupt */
@@ -131,9 +82,7 @@ static void uart_sifive_irq_handler(struct uart_port *p)
 	if (!(ip & UART_IPRX)) /* not for Rx */
 		return;
 
-	rdbytes = uart_sifive_poll_rx(p);
-
-	if (rdbytes)
+	if (uart_rx_poll(p))
 		wakeup(&p->wait_queue);
 }
 
@@ -143,8 +92,7 @@ static void uart_sifive_disable(struct uart_port *p)
 
 	irq_unregister(p->irq);
 
-	uart_sifive_irq_handler(p);
-	uart_sifive_poll_rx(p);
+	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
 }
 
@@ -176,7 +124,7 @@ static void uart_sifive_setup(struct uart_port *p)
 	unsigned long flags = 0;
 	unsigned int div = uart_sifive_divisor(p->clk, p->baudrate);
 
-	spin_lock_irqsave(&p->lock, flags);
+	spin_lock_irqsave(&p->tx_lock, flags);
 
 	/* disable interrupt */
 	uart_sifive_iowrite(p, UART_IE, 0);
@@ -187,7 +135,7 @@ static void uart_sifive_setup(struct uart_port *p)
 	/* Enable Tx */
 	uart_sifive_iowrite(p, UART_TXCTRL, UART_TXEN);
 
-	spin_unlock_irqrestore(&p->lock, flags);
+	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
 static void uart_sifive_attach(struct uart_port *p)
@@ -208,22 +156,9 @@ static void uart_sifive_detach(struct uart_port *p)
 	uart_sifive_disable(p);
 }
 
-static void uart_sifive_suspend(struct uart_port *p)
-{
-	uart_sifive_disable(p);
-}
-
-static void uart_sifive_resume(struct uart_port *p)
-{
-	uart_sifive_attach(p);
-}
-
 static const struct uart_ops uart_sifive_port_ops = {
-	.tx = uart_sifive_puts,
-	.rx = uart_sifive_gets,
-	.poll_rx = uart_sifive_poll_rx,
-	.suspend = uart_sifive_suspend,
-	.resume = uart_sifive_resume,
+	.putc = uart_sifive_putc,
+	.getc = uart_sifive_getc,
 	.attach = uart_sifive_attach,
 	.detach = uart_sifive_detach,
 };

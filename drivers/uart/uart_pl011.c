@@ -23,75 +23,21 @@ static void pl011_putc(struct uart_port *p, const char c)
 		;
 
 	iowrite32(c, p->membase + PL011_DR);
-
-	while (ioread32(p->membase + PL011_FR) & PL011_FR_BUSY)
-		;
 }
 
-static void pl011_puts(struct uart_port *p, const char *str, size_t count)
+static int pl011_getc(struct uart_port *p)
 {
-	size_t i = 0;
-	unsigned long flags = 0;
+	if (ioread32(p->membase + PL011_FR) & PL011_FR_RXFE)
+		return -1;
 
-	if (count == 0)
-		return;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((str[i] != 0) && (i != count)) {
-		if (str[i] == '\n')
-			pl011_putc(p, '\r');
-		pl011_putc(p, str[i++]);
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-}
-
-static ssize_t pl011_gets(struct uart_port *p, char *buf, size_t count)
-{
-	size_t pos = 0;
-	unsigned long flags = 0;
-
-	if (count == 0)
-		return 0;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((p->rd != p->wr) && (pos < count)) {
-		buf[pos++] = p->buf[p->rd++];
-		if (p->rd == sizeof(p->buf))
-			p->rd = 0;
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-	return pos;
-}
-
-static ssize_t pl011_poll_rx(struct uart_port *p)
-{
-	uint32_t rdbytes = 0, c = 0;
-	unsigned long flags = 0;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	/* Try to get data from FIFO */
-	while (!(ioread32(p->membase + PL011_FR) & PL011_FR_RXFE)) {
-		c = ioread32(p->membase + PL011_DR);
-		p->buf[p->wr++] = c & 0xff;
-		if (p->wr == sizeof(p->buf))
-			p->wr = 0;
-		rdbytes++;
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-
-	return rdbytes;
+	return ioread32(p->membase + PL011_DR) & 0xff;
 }
 
 static void pl011_irq_handler(struct uart_port *p)
 {
 	uint32_t imsc = 0;
-	uint32_t stat = 0, rdbytes = 0;
+	uint32_t stat = 0;
+	ssize_t rdbytes = 0;
 
 	imsc = ioread32(p->membase + PL011_IMSC);
 	stat = ioread32(p->membase + PL011_RIS) & imsc;
@@ -103,8 +49,7 @@ static void pl011_irq_handler(struct uart_port *p)
 		iowrite32(stat & ~(PL011_RTIC | PL011_RXIC),
 				p->membase + PL011_ICR);
 
-		/* Try to get data from FIFO */
-		rdbytes += pl011_poll_rx(p);
+		rdbytes += uart_rx_poll(p);
 
 		stat = ioread32(p->membase + PL011_RIS) & imsc;
 	} while (stat);
@@ -121,8 +66,7 @@ static void pl011_disable(struct uart_port *p)
 	iowrite32(0, p->membase + PL011_CR);
 	irq_unregister(p->irq);
 
-	pl011_irq_handler(p);
-	pl011_poll_rx(p);
+	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
 }
 
@@ -132,7 +76,7 @@ static void pl011_setup(struct uart_port *p)
 	uint32_t brd_f = 0;
 	unsigned long flags = 0;
 
-	spin_lock_irqsave(&p->lock, flags);
+	spin_lock_irqsave(&p->tx_lock, flags);
 
 	/*
 	 * Disable all
@@ -170,7 +114,7 @@ static void pl011_setup(struct uart_port *p)
 	iowrite32(PL011_CR_UARTEN | PL011_CR_TXE,
 				p->membase + PL011_CR);
 
-	spin_unlock_irqrestore(&p->lock, flags);
+	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
 static void pl011_attach(struct uart_port *p)
@@ -193,22 +137,9 @@ static void pl011_detach(struct uart_port *p)
 	pl011_disable(p);
 }
 
-static void pl011_suspend(struct uart_port *p)
-{
-	pl011_disable(p);
-}
-
-static void pl011_resume(struct uart_port *p)
-{
-	pl011_attach(p);
-}
-
 static const struct uart_ops pl011_port_ops = {
-	.tx = pl011_puts,
-	.rx = pl011_gets,
-	.poll_rx = pl011_poll_rx,
-	.suspend = pl011_suspend,
-	.resume = pl011_resume,
+	.putc = pl011_putc,
+	.getc = pl011_getc,
 	.attach = pl011_attach,
 	.detach = pl011_detach,
 };

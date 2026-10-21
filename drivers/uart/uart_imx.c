@@ -25,74 +25,24 @@ static void imx_putc(struct uart_port *p, const char c)
 	iowrite32(c, p->membase + IMX_TX);
 }
 
-static void imx_puts(struct uart_port *p, const char *str, size_t count)
+static int imx_getc(struct uart_port *p)
 {
-	size_t i = 0;
-	unsigned long flags = 0;
-
-	if (count == 0)
-		return;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((str[i] != 0) && (i != count)) {
-		if (str[i] == '\n')
-			imx_putc(p, '\r');
-		imx_putc(p, str[i++]);
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-}
-
-static ssize_t imx_gets(struct uart_port *p, char *buf, size_t count)
-{
-	size_t pos = 0;
-	unsigned long flags = 0;
-
-	if (count == 0)
-		return 0;
-
-	spin_lock_irqsave(&p->lock, flags);
-
-	while ((p->rd != p->wr) && (pos < count)) {
-		buf[pos++] = p->buf[p->rd++];
-		if (p->rd == sizeof(p->buf))
-			p->rd = 0;
-	}
-
-	spin_unlock_irqrestore(&p->lock, flags);
-	return pos;
-}
-
-static ssize_t imx_poll_rx(struct uart_port *p)
-{
-	uint32_t rx = 0, rdbytes = 0;
-	unsigned long flags = 0;
-
-	spin_lock_irqsave(&p->lock, flags);
+	uint32_t rx = 0;
 
 	while ((rx = ioread32(p->membase + IMX_RX)) & IMX_RX_CHARRDY) {
-		if (!unlikely(rx & IMX_RX_ERR)) {
-			p->buf[p->wr++] = rx & 0xff;
-			if (p->wr == sizeof(p->buf))
-				p->wr = 0;
+		/* drop the byte with a parity/framing error */
+		if (rx & IMX_RX_ERR)
+			continue;
 
-			rdbytes++;
-		}
+		return rx & 0xff;
 	}
 
-	spin_unlock_irqrestore(&p->lock, flags);
-
-	return rdbytes;
+	return -1;
 }
 
 static void imx_irq_handler(struct uart_port *p)
 {
-	uint32_t rdbytes = 0;
-
-	rdbytes = imx_poll_rx(p);
-
-	if (rdbytes)
+	if (uart_rx_poll(p))
 		wakeup(&p->wait_queue);
 }
 
@@ -109,7 +59,8 @@ static void imx_disable(struct uart_port *p)
 
 	irq_unregister(p->irq);
 
-	imx_irq_handler(p);
+	uart_rx_poll(p);
+	wakeup(&p->wait_queue);
 }
 
 static void imx_setup(struct uart_port *p)
@@ -117,7 +68,7 @@ static void imx_setup(struct uart_port *p)
 	int div = 0;
 	unsigned long flags = 0;
 
-	spin_lock_irqsave(&p->lock, flags);
+	spin_lock_irqsave(&p->tx_lock, flags);
 
 	/*
 	 * Disable all
@@ -152,7 +103,7 @@ static void imx_setup(struct uart_port *p)
 	 */
 	iowrite32(IMX_UCR1_UARTEN, p->membase + IMX_UCR1);
 
-	spin_unlock_irqrestore(&p->lock, flags);
+	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
 static void imx_attach(struct uart_port *p)
@@ -174,22 +125,9 @@ static void imx_detach(struct uart_port *p)
 	imx_disable(p);
 }
 
-static void imx_suspend(struct uart_port *p)
-{
-	imx_disable(p);
-}
-
-static void imx_resume(struct uart_port *p)
-{
-	imx_attach(p);
-}
-
 static const struct uart_ops imx_port_ops = {
-	.tx = imx_puts,
-	.rx = imx_gets,
-	.poll_rx = imx_poll_rx,
-	.suspend = imx_suspend,
-	.resume = imx_resume,
+	.putc = imx_putc,
+	.getc = imx_getc,
 	.attach = imx_attach,
 	.detach = imx_detach,
 };

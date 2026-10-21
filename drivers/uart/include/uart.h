@@ -20,14 +20,14 @@ extern "C" {
 #define UART_BUFFER_SIZE (800)
 
 struct uart_port {
-	int idx;
 	unsigned int irq;
 	unsigned int clk;
 	unsigned int divisor;
 	unsigned int baudrate;
 	unsigned char regshift;
 	unsigned char regiowidth;
-	struct spinlock lock;
+	struct spinlock tx_lock;
+	struct spinlock rx_lock;
 	unsigned int rd, wr;
 	void *membase;
 	unsigned long iobase;
@@ -41,11 +41,10 @@ struct uart_port {
 };
 
 struct uart_ops {
-	void (*tx)(struct uart_port *p, const char *str, size_t cnt);
-	ssize_t (*rx)(struct uart_port *p, char *str, size_t cnt);
-	ssize_t (*poll_rx)(struct uart_port *p);
-	void (*suspend)(struct uart_port *p);
-	void (*resume)(struct uart_port *p);
+	/* send one char, wait until the TX FIFO has room for it */
+	void (*putc)(struct uart_port *p, const char c);
+	/* take one char from the RX FIFO, -1 if there is none */
+	int (*getc)(struct uart_port *p);
 	void (*attach)(struct uart_port *p);
 	void (*detach)(struct uart_port *p);
 };
@@ -54,11 +53,21 @@ struct uart_ops {
 	static const struct of_compat_init __of_uart_##name        \
 		__of_uartinit = {.compat = (compatible), .init = (initfn)}
 
+/*
+ * Early console backend, wired up by core's console_init()/console_puts().
+ */
 void uart_early_init(void);
 void uart_early_puts(const char *str, size_t cnt);
 
 int uart_register(struct uart_port *p);
 void uart_unregister(struct uart_port *p);
+
+/*
+ * Drain the driver's RX FIFO into the port's ring buffer.
+ * Returns the number of bytes buffered, to be called by the driver's
+ * interrupt handler (or by the polling timer).
+ */
+ssize_t uart_rx_poll(struct uart_port *p);
 
 #ifdef __cplusplus
 }
