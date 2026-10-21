@@ -25,6 +25,14 @@ struct shm_fnode {
 	struct list_head pages; /* page list */
 	size_t filesize;	/* real size */
 	size_t nr_pages; /* page aligned size */
+	/*
+	 * Resume hint for sequential I/O: the page holding hint_off, so a
+	 * forward read/write does not walk the list from the head every time.
+	 * It must be cleared whenever pages are freed; the readers also reject
+	 * an offset past nr_pages as a second line of defence.
+	 */
+	struct scatter_page *hint_page;
+	size_t hint_off;
 };
 
 #define shm_fnode_of(n) container_of(n, struct shm_fnode, node)
@@ -34,6 +42,7 @@ static void shm_trunc_node(struct shm_fnode *fn)
 	pages_list_free(&fn->pages, fn->nr_pages);
 	fn->filesize = 0;
 	fn->nr_pages = 0;
+	fn->hint_page = NULL;
 }
 
 /*
@@ -115,7 +124,15 @@ static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 	if (remain == 0)
 		goto out;
 
-	list_for_each_entry(sp, &fn->pages, node) {
+	sp = fn->hint_page;
+	pgoff = fn->hint_off;
+	if (!sp || (*pos) < pgoff || pgoff >= fn->nr_pages * PAGE_SIZE) {
+		sp = list_first_entry_or_null(&fn->pages,
+			struct scatter_page, node);
+		pgoff = 0;
+	}
+
+	for (; sp && (&sp->node != &fn->pages); sp = list_next_entry(sp, node)) {
 		pgoff += PAGE_SIZE;
 		if (pgoff <= (*pos))
 			continue;
@@ -136,6 +153,9 @@ static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 		remain -= rd_bytes;
 		rd_off += rd_bytes;
 		(*pos) += rd_bytes;
+
+		fn->hint_page = sp;
+		fn->hint_off = pgoff - PAGE_SIZE;
 
 		if (remain == 0)
 			break;
@@ -198,7 +218,15 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 
 	remain = cnt;
 
-	list_for_each_entry(sp, &fn->pages, node) {
+	sp = fn->hint_page;
+	pgoff = fn->hint_off;
+	if (!sp || (*pos) < pgoff || pgoff >= fn->nr_pages * PAGE_SIZE) {
+		sp = list_first_entry_or_null(&fn->pages,
+			struct scatter_page, node);
+		pgoff = 0;
+	}
+
+	for (; sp && (&sp->node != &fn->pages); sp = list_next_entry(sp, node)) {
 		pgoff += PAGE_SIZE;
 		if (pgoff <= (*pos))
 			continue;
@@ -220,6 +248,9 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 		wr_off += wr_bytes;
 		(*pos) += wr_bytes;
 
+		fn->hint_page = sp;
+		fn->hint_off = pgoff - PAGE_SIZE;
+
 		if (remain == 0)
 			break;
 	}
@@ -230,8 +261,10 @@ out:
 			fn->filesize = (*pos);
 		tfs_update_time(NULL, &n->mtime, &n->ctime);
 	} else {
-		if (newpages != 0)
+		if (newpages != 0) {
 			pages_list_free(&fn->pages, newpages);
+			fn->hint_page = NULL;
+		}
 	}
 	tfs_unlock_node(n);
 	return wr_off;
@@ -373,6 +406,7 @@ static int shm_ftruncate(struct file *f, off_t length)
 		if (fn->nr_pages > needed) {
 			pages_list_free(&fn->pages, fn->nr_pages - needed);
 			fn->nr_pages = needed;
+			fn->hint_page = NULL;
 		}
 	} else {
 		/* extend pages */
