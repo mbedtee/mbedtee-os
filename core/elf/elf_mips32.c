@@ -13,51 +13,30 @@
 
 #include "elf_priv.h"
 
-static const unsigned char __elf_ident[EI_NIDENT] = {
-	[EI_MAG0] = ELFMAG0, [EI_MAG1] = ELFMAG1,
-	[EI_MAG2] = ELFMAG2, [EI_MAG3] = ELFMAG3,
-	[EI_CLASS] = ELFCLASS32, [EI_DATA] = ELFDATA2LSB,
-	[EI_VERSION] = EV_CURRENT, [EI_OSABI] = ELFOSABI_SYSV,
-	[EI_ABIVERSION] = 0
-};
-
 /*
- * Verify the ELF header
+ * Find a dynamic entry by tag
  */
-int elf_verify_header(Elf32_Ehdr *hdr)
-{
-	unsigned char *e_ident = hdr->e_ident;
-
-	if (hdr->e_machine != EM_MIPS)
-		return -ENOTSUP;
-
-	if (hdr->e_version != EV_CURRENT)
-		return -ENOTSUP;
-
-	if ((hdr->e_type != ET_EXEC) &&
-		(hdr->e_type != ET_DYN))
-		return -ENOTSUP;
-
-	if (memcmp(&__elf_ident, e_ident, EI_ABIVERSION))
-		return -ENOTSUP;
-
-	return 0;
-}
-
-/*
- * Get the .got addr
- */
-static off_t elf_get_got_addr(struct elf_obj *obj)
+static Elf32_Dyn *elf_dyn_find(struct elf_obj *obj, Elf32_Sword tag)
 {
 	Elf32_Dyn *d = NULL, *dhdr = obj->dynamic;
 	size_t d_nr = obj->dynamic_size / sizeof(Elf32_Dyn);
 
 	for (d = dhdr; d < dhdr + d_nr; d++) {
-		if (d->d_tag == DT_PLTGOT)
-			return d->d_un.d_ptr;
+		if (d->d_tag == tag)
+			return d;
 	}
 
-	return 0;
+	return NULL;
+}
+
+/*
+ * Get the .got addr
+ */
+static Elf32_Addr elf_get_got_addr(struct elf_obj *obj)
+{
+	Elf32_Dyn *d = elf_dyn_find(obj, DT_PLTGOT);
+
+	return d ? d->d_un.d_ptr : 0;
 }
 
 /*
@@ -82,15 +61,9 @@ static size_t elf_get_got_size(struct elf_obj *obj)
  */
 static size_t elf_get_got_localno(struct elf_obj *obj)
 {
-	Elf32_Dyn *d = NULL, *dhdr = obj->dynamic;
-	size_t d_nr = obj->dynamic_size / sizeof(Elf32_Dyn);
+	Elf32_Dyn *d = elf_dyn_find(obj, DT_MIPS_LOCAL_GOTNO);
 
-	for (d = dhdr; d < dhdr + d_nr; d++) {
-		if (d->d_tag == DT_MIPS_LOCAL_GOTNO)
-			return d->d_un.d_val;
-	}
-
-	return 0;
+	return d ? d->d_un.d_val : 0;
 }
 
 /*
@@ -99,15 +72,9 @@ static size_t elf_get_got_localno(struct elf_obj *obj)
  */
 static size_t elf_get_got_symno(struct elf_obj *obj)
 {
-	Elf32_Dyn *d = NULL, *dhdr = obj->dynamic;
-	size_t d_nr = obj->dynamic_size / sizeof(Elf32_Dyn);
+	Elf32_Dyn *d = elf_dyn_find(obj, DT_MIPS_GOTSYM);
 
-	for (d = dhdr; d < dhdr + d_nr; d++) {
-		if (d->d_tag == DT_MIPS_GOTSYM)
-			return d->d_un.d_val;
-	}
-
-	return 0;
+	return d ? d->d_un.d_val : 0;
 }
 
 static int elf_relocate_sym(struct elf_obj *obj,

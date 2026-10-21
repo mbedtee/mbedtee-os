@@ -28,6 +28,56 @@
 #include "elf_priv.h"
 
 /*
+ * The expected identification is fully determined by the build: all
+ * supported targets are little endian, and the ELF class follows
+ * CONFIG_64BIT.
+ */
+static const unsigned char __elf_ident[EI_NIDENT] = {
+	[EI_MAG0] = ELFMAG0, [EI_MAG1] = ELFMAG1,
+	[EI_MAG2] = ELFMAG2, [EI_MAG3] = ELFMAG3,
+#if defined(CONFIG_64BIT)
+	[EI_CLASS] = ELFCLASS64,
+#else
+	[EI_CLASS] = ELFCLASS32,
+#endif
+	[EI_DATA] = ELFDATA2LSB,
+	[EI_VERSION] = EV_CURRENT, [EI_OSABI] = ELFOSABI_SYSV,
+	[EI_ABIVERSION] = 0
+};
+
+#if defined(CONFIG_AARCH32)
+#define ELF_MACHINE		EM_ARM
+#elif defined(CONFIG_AARCH64)
+#define ELF_MACHINE		EM_AARCH64
+#elif defined(CONFIG_MIPS32)
+#define ELF_MACHINE		EM_MIPS
+#elif defined(CONFIG_RISCV)
+#define ELF_MACHINE		EM_RISCV
+#else
+#error "no ELF machine defined for this architecture"
+#endif
+
+/*
+ * Verify the ELF header
+ */
+int elf_verify_header(Elf_Ehdr *hdr)
+{
+	if (hdr->e_machine != ELF_MACHINE)
+		return -ENOTSUP;
+
+	if (hdr->e_version != EV_CURRENT)
+		return -ENOTSUP;
+
+	if ((hdr->e_type != ET_EXEC) && (hdr->e_type != ET_DYN))
+		return -ENOTSUP;
+
+	if (memcmp(__elf_ident, hdr->e_ident, EI_ABIVERSION))
+		return -ENOTSUP;
+
+	return 0;
+}
+
+/*
  * Loaded dynamic shared objects list
  */
 static LIST_HEAD(dsolist);

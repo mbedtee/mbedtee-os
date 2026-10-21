@@ -13,37 +13,6 @@
 
 #include "elf_priv.h"
 
-static const unsigned char __elf_ident[EI_NIDENT] = {
-	[EI_MAG0] = ELFMAG0, [EI_MAG1] = ELFMAG1,
-	[EI_MAG2] = ELFMAG2, [EI_MAG3] = ELFMAG3,
-	[EI_CLASS] = ELFCLASS32, [EI_DATA] = ELFDATA2LSB,
-	[EI_VERSION] = EV_CURRENT, [EI_OSABI] = ELFOSABI_SYSV,
-	[EI_ABIVERSION] = 0
-};
-
-/*
- * Verify the ELF header
- */
-int elf_verify_header(Elf32_Ehdr *hdr)
-{
-	unsigned char *e_ident = hdr->e_ident;
-
-	if (hdr->e_machine != EM_ARM)
-		return -ENOTSUP;
-
-	if (hdr->e_version != EV_CURRENT)
-		return -ENOTSUP;
-
-	if ((hdr->e_type != ET_EXEC) &&
-		(hdr->e_type != ET_DYN))
-		return -ENOTSUP;
-
-	if (memcmp(&__elf_ident, e_ident, EI_ABIVERSION))
-		return -ENOTSUP;
-
-	return 0;
-}
-
 /*
  * relocate the shared or executable object to l_addr
  * kva is process's own mapping of the obj LOAD which contains .got and .data.rel.ro
@@ -110,46 +79,6 @@ int elf_relocate(struct elf_obj *obj, struct elf_obj *scope,
 				}
 			}
 		}
-/*
- *		else if (sh->sh_type == SHT_RELA) {
-			Elf32_Rela *rela = NULL;
-			Elf32_Rela *relatab = NULL;
-
-			relatab = obj->kva + sh->sh_offset;
-			relnr = sh->sh_size / sizeof(Elf32_Rela);
-
-			for (rela = relatab; rela < relatab + relnr; rela++) {
-				symndx = ELF32_R_SYM(rela->r_info);
-				symtyp = ELF32_R_TYPE(rela->r_info);
-				sym = &dynsym[symndx];
-
-				reloc_addr = kva + rela->r_offset;
-				switch (symtyp) {
-				case R_ARM_RELATIVE:
-					*reloc_addr += (Elf32_Addr)l_addr + rela->r_addend;
-					break;
-				case R_ARM_GLOB_DAT:
-				case R_ARM_JUMP_SLOT:
-					if ((sym->st_shndx == SHN_UNDEF) ||
-						(sym->st_shndx >= hdr->e_shnum))
-						*reloc_addr = elf_dynsym(scope,
-								obj->dynstr + sym->st_name) + rela->r_addend;
-					else
-						*reloc_addr = l_addr + sym->st_value + rela->r_addend;
-					break;
-				case R_ARM_ABS32:
-					*reloc_addr += (Elf32_Addr)l_addr + sym->st_value + rela->r_addend;
-					break;
-				case R_ARM_COPY:
-					memcpy(reloc_addr, obj->kva + sym->st_value, sym->st_size);
-					break;
-				default:
-					EMSG("undefined symbol type %d\n", symtyp);
-					return -EINVAL;
-				}
-			}
-		}
-*/
 	}
 
 	return 0;
