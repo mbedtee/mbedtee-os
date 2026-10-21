@@ -17,6 +17,17 @@ extern "C" {
 struct device;
 
 /*
+ * The very last step of a system suspend: hand the SoC over to the PMU so
+ * that it can cut the power rails. It does not return when it succeeded,
+ * the SoC comes back through the warm-boot path in main().
+ *
+ * The symbol is weak on purpose: no platform provides a PMU driver yet, so
+ * a NULL address means "this platform cannot power down" and lets
+ * str_suspend() refuse the operation before touching any state.
+ */
+extern int power_down(void) __attribute__((weak));
+
+/*
  * STR ops structrue for the modularized devices
  */
 struct str_operations {
@@ -74,11 +85,22 @@ struct str_declaration {
 
 /*
  * Suspend entry
+ *
+ * Suspends the devices and then the registered modules, and finally asks
+ * the PMU to cut the power rails. On success it does not return, the SoC
+ * comes back through the warm-boot path in main().
+ *
+ * An error is returned only when the platform cannot power down or the
+ * PMU refused; in that case everything has been resumed again and the TEE
+ * is fully alive.
  */
-void str_suspend(void);
+int str_suspend(void);
 
 /*
  * Resume all the registered modules
+ *
+ * Called from main() on the CPU that observed the warm-boot flag. It does
+ * not return either, the resume finishes in the resume kthread.
  */
 void str_resume(void);
 

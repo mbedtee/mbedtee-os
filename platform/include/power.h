@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Copyright (c) 2019 Xing Loong <xing.xl.loong@gmail.com>
- * Secondary CPUs PowerUp/PowerDown
+ * Platform CPU power: turning secondary CPUs on and off (hotplug).
+ *
+ * This is not the SoC power management entry - a system suspend is driven
+ * by the STR framework in core/str.c, which owns the final power-down step.
  */
 
 #ifndef _CPU_POWER_H

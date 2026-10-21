@@ -46,7 +46,7 @@ long rpc_fastcall_handler(unsigned long fn,
 		break;
 
 	case MBEDTEE_RPC_SYSTEM_SUSPEND:
-		str_suspend();
+		ret = str_suspend();
 		break;
 
 #if CONFIG_NR_CPUS > 1
