@@ -682,12 +682,6 @@ static long syscall_pipe(struct thread_ctx *regs)
 	int *ufds = (void *)regs->r[ARG_REG + 1];
 	int flags = regs->r[ARG_REG + 2];
 
-	if (!ufds)
-		return -EFAULT;
-
-	if (!access_ok(ufds, sizeof(kfds)))
-		return -EFAULT;
-
 	ret = IS_ENABLED(CONFIG_IPC_PIPE) ? sys_pipe2(kfds, flags) : -ENOSYS;
 	if (ret != 0)
 		return ret;
@@ -720,10 +714,6 @@ static long syscall_sem_init(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -748,10 +738,6 @@ static long syscall_sem_destroy(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -772,10 +758,6 @@ static long syscall_sem_post(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -789,10 +771,6 @@ static long syscall_sem_wait(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -806,10 +784,6 @@ static long syscall_sem_trywait(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -825,13 +799,7 @@ static long syscall_sem_timedwait(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem || !uts)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
-		return -EFAULT;
-	if (!access_ok(uts, sizeof(ts)))
 		return -EFAULT;
 	if (copy_from_user(&ts, uts, sizeof(ts)))
 		return -EFAULT;
@@ -849,12 +817,6 @@ static long syscall_sem_getvalue(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem || !usval)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
-	if (!access_ok(usval, sizeof(int)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 
@@ -881,10 +843,6 @@ static long syscall_sem_open(struct thread_ctx *regs)
 		return -EFAULT;
 
 	usem_out = (sem_t *)args[4];
-	if (!usem_out)
-		return -EFAULT;
-	if (!access_ok(usem_out, sizeof(ksem)))
-		return -EFAULT;
 
 	n = strncpy_from_user(name, (const char *)args[0], SEM_NAME_MAX + 1);
 	if (n < 0)
@@ -919,10 +877,6 @@ static long syscall_sem_close(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!usem)
-		return -EFAULT;
-	if (!access_ok(usem, sizeof(ksem)))
-		return -EFAULT;
 	if (copy_from_user(&ksem, usem, sizeof(ksem)))
 		return -EFAULT;
 

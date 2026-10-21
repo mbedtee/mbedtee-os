@@ -440,8 +440,6 @@ long syscall_posix_spawn(struct thread_ctx *regs)
 		return ret;
 
 	if (ufa) {
-		if (!access_ok(ufa, sizeof(*ufa)))
-			return -EFAULT;
 		if (copy_from_user(&kfa, (void *)ufa, sizeof(kfa)))
 			return -EFAULT;
 

@@ -182,9 +182,6 @@ long syscall_waitpid(struct thread_ctx *regs)
 	if (options != 0 && !nohang)
 		return -ENOTSUP;
 
-	if (ustatus && !access_ok(ustatus, sizeof(*ustatus)))
-		return -EFAULT;
-
 	r = kwaitpid(pid, &status, options);
 	if (r < 0)
 		return r;
