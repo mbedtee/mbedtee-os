@@ -6,7 +6,7 @@
 
 #include <io.h>
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <kmap.h>
 #include <unistd.h>
 #include <trace.h>
@@ -66,7 +66,7 @@ static int platform_resume(void *data)
 	platform_pinctrl();
 	return 0;
 }
-DECLARE_STR_ROOT(plat, NULL, platform_resume, NULL);
+DECLARE_POWER_ROOT(plat, NULL, platform_resume, NULL);
 
 static void __init platform_init(void)
 {

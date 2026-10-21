@@ -7,7 +7,7 @@
 #include <of.h>
 #include <trace.h>
 #include <percpu.h>
-#include <power.h>
+#include <cpu-power.h>
 
 #include <init.h>
 #include <kvma.h>

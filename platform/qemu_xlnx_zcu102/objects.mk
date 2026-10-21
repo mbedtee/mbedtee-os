@@ -3,4 +3,4 @@
 
 platform-qemu_xlnx_zcu102-cflags-y +=
 
-platform-qemu_xlnx_zcu102-$(CONFIG_QEMU_XLNX_ZCU102) += power.o
+platform-qemu_xlnx_zcu102-$(CONFIG_QEMU_XLNX_ZCU102) += cpu-power.o

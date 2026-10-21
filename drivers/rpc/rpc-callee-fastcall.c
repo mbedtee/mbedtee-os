@@ -16,8 +16,8 @@
 #include <kmalloc.h>
 #include <delay.h>
 #include <device.h>
+#include <cpu-power.h>
 #include <power.h>
-#include <str.h>
 #include <kvma.h>
 #include <version.h>
 
@@ -46,7 +46,7 @@ long rpc_fastcall_handler(unsigned long fn,
 		break;
 
 	case MBEDTEE_RPC_SYSTEM_SUSPEND:
-		ret = str_suspend();
+		ret = power_suspend();
 		break;
 
 #if CONFIG_NR_CPUS > 1

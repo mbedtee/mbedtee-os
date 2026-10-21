@@ -8,7 +8,7 @@
 #include <ree.h>
 #include <trace.h>
 #include <sleep.h>
-#include <power.h>
+#include <cpu-power.h>
 #include <percpu.h>
 #include <interrupt.h>
 

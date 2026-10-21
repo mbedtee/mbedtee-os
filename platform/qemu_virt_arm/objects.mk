@@ -3,4 +3,4 @@
 
 platform-qemu_virt_arm-cflags-y +=
 
-platform-qemu_virt_arm-$(CONFIG_QEMU_VIRT_ARM) += power.o
+platform-qemu_virt_arm-$(CONFIG_QEMU_VIRT_ARM) += cpu-power.o

@@ -4,7 +4,7 @@
  */
 
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <kmap.h>
 #include <timer.h>
 #include <trace.h>
@@ -100,7 +100,7 @@ static int timer_resume(void *data)
 
 	return 0;
 }
-DECLARE_STR_CORE(timer, timer_suspend, timer_resume, NULL);
+DECLARE_POWER_CORE(timer, timer_suspend, timer_resume, NULL);
 
 /*
  * For CPU Hot-Plug (percpu)

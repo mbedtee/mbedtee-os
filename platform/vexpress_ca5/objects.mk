@@ -3,4 +3,4 @@
 
 platform-vexpress_ca5-cflags-y +=
 
-platform-vexpress_ca5-$(CONFIG_VEXPRESS_CA5) += power.o
+platform-vexpress_ca5-$(CONFIG_VEXPRESS_CA5) += cpu-power.o

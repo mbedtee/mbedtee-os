@@ -3,4 +3,4 @@
 
 platform-qemu_imx8mp-cflags-y +=
 
-platform-qemu_imx8mp-$(CONFIG_QEMU_IMX8MP) += power.o
+platform-qemu_imx8mp-$(CONFIG_QEMU_IMX8MP) += cpu-power.o

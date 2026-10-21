@@ -12,7 +12,7 @@
 #include <trace.h>
 #include <timer.h>
 
-#include <power.h>
+#include <cpu-power.h>
 #include <ree.h>
 
 #define REE_SPSR	(SVC_MODE | IRQ_MASK | ASYNC_ABT_MASK)

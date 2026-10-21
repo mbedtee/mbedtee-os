@@ -5,7 +5,7 @@
  */
 
 #include <cpu.h>
-#include <str.h>
+#include <power.h>
 #include <string.h>
 #include <sleep.h>
 #include <trace.h>

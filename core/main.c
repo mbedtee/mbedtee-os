@@ -21,7 +21,7 @@
 #include <ctx.h>
 #include <vma.h>
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <timer.h>
 #include <delay.h>
 #include <kvma.h>
@@ -172,7 +172,7 @@ int __nosprot main(void)
 	set_current(kthread());
 
 	/* check warm-boot flag */
-	str_resume();
+	power_resume();
 
 	/*
 	 * early_init_once() performs the

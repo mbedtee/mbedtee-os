@@ -3,4 +3,4 @@
 
 platform-qemu_imx7d-cflags-y +=
 
-platform-qemu_imx7d-$(CONFIG_QEMU_IMX7D) += power.o
+platform-qemu_imx7d-$(CONFIG_QEMU_IMX7D) += cpu-power.o

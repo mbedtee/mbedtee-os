@@ -3,4 +3,4 @@
 
 platform-qemu_xiangshan_kmh-cflags-y +=
 
-platform-qemu_xiangshan_kmh-$(CONFIG_QEMU_XIANGSHAN_KMH) += power.o
+platform-qemu_xiangshan_kmh-$(CONFIG_QEMU_XIANGSHAN_KMH) += cpu-power.o

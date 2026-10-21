@@ -3,4 +3,4 @@
 
 platform-qemu_andes_ae350_riscv32-cflags-y +=
 
-platform-qemu_andes_ae350_riscv32-$(CONFIG_QEMU_ANDES_AE350_RISCV32) += power.o
+platform-qemu_andes_ae350_riscv32-$(CONFIG_QEMU_ANDES_AE350_RISCV32) += cpu-power.o

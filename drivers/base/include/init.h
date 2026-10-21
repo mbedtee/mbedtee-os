@@ -57,18 +57,19 @@
 	__UART_INIT_END = .;
 
 /*
- * callbacks for Suspend-to-RAM (STR)
+ * power management callbacks, called low to high priority
+ * on resume and in the exact reverse order on suspend
  */
-#define STR_SECTIONS			\
+#define POWER_SECTIONS			\
 	. = ALIGN(BYTES_PER_LONG);	\
-	__STR_START = .;			\
-	KEEP(*(.str_root))			\
-	KEEP(*(.str_arch))			\
-	KEEP(*(.str_core))			\
-	KEEP(*(.str_sys))			\
-	KEEP(*(.str_normal))		\
-	KEEP(*(.str_late))			\
-	__STR_END = .;
+	__POWER_START = .;			\
+	KEEP(*(.power_root))		\
+	KEEP(*(.power_arch))		\
+	KEEP(*(.power_core))		\
+	KEEP(*(.power_sys))			\
+	KEEP(*(.power_normal))		\
+	KEEP(*(.power_late))		\
+	__POWER_END = .;
 
 /*
  * callbacks for process resource reclaim

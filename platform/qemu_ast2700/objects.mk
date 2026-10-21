@@ -3,4 +3,4 @@
 
 platform-qemu_ast2700-cflags-y +=
 
-platform-qemu_ast2700-$(CONFIG_QEMU_AST2700) += power.o
+platform-qemu_ast2700-$(CONFIG_QEMU_AST2700) += cpu-power.o

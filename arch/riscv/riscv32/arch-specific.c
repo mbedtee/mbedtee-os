@@ -7,7 +7,7 @@
 #include <of.h>
 #include <cpu.h>
 #include <trace.h>
-#include <power.h>
+#include <cpu-power.h>
 #include <percpu.h>
 #include <interrupt.h>
 

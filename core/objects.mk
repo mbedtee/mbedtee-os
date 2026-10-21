@@ -4,7 +4,7 @@
 core-cflags-y += -Wstack-usage=1024
 
 core-y += main.o ida.o interrupt.o mem.o page.o \
-	of_dtb.o of.o tevent.o ipi.o str.o kproc.o kthread.o \
+	of_dtb.o of.o tevent.o ipi.o power.o kproc.o kthread.o \
 	mutex.o semaphore.o assert.o workqueue.o \
 	wait.o bitops.o buddy.o sleep.o delay.o
 

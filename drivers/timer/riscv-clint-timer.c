@@ -6,7 +6,7 @@
 
 #include <of.h>
 #include <io.h>
-#include <str.h>
+#include <power.h>
 #include <kmap.h>
 #include <timer.h>
 #include <trace.h>

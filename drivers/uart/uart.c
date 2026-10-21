@@ -6,7 +6,7 @@
 
 #include <io.h>
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <kmap.h>
 #include <list.h>
 #include <uart.h>
@@ -302,7 +302,7 @@ static const struct file_operations uart_fops = {
 	.poll = uart_poll
 };
 
-static const struct str_operations uart_str = {
+static const struct power_operations uart_str = {
 	.suspend = uart_suspend,
 	.resume = uart_resume,
 };

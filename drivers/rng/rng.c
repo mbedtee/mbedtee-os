@@ -7,7 +7,7 @@
 #include <io.h>
 #include <of.h>
 #include <rng.h>
-#include <str.h>
+#include <power.h>
 #include <list.h>
 #include <sched.h>
 #include <trace.h>
@@ -96,7 +96,7 @@ static const struct file_operations rng_fops = {
 	.read = rng_read,
 };
 
-static const struct str_operations rng_str = {
+static const struct power_operations rng_str = {
 	.suspend = rng_suspend,
 	.resume = rng_resume,
 };

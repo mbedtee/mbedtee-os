@@ -12,7 +12,7 @@
 #include <interrupt.h>
 #include <sections.h>
 #include <percpu.h>
-#include <power.h>
+#include <cpu-power.h>
 
 #include "riscv-tlb.h"
 

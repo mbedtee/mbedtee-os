@@ -653,7 +653,7 @@ int irq_set_affinity(unsigned int irq,
 }
 
 /*
- * For STR, suspend the IRQ-controllers and IRQs
+ * For suspend, save the IRQ-controllers and IRQs
  */
 static int irq_suspend(void *data)
 {
@@ -674,7 +674,7 @@ static int irq_suspend(void *data)
 }
 
 /*
- * For STR, resume the IRQ-controllers and IRQs
+ * For resume, restore the IRQ-controllers and IRQs
  */
 static int irq_resume(void *data)
 {
@@ -693,7 +693,7 @@ static int irq_resume(void *data)
 
 	return 0;
 }
-DECLARE_STR_ARCH(irq, irq_suspend, irq_resume, NULL);
+DECLARE_POWER_ARCH(irq, irq_suspend, irq_resume, NULL);
 
 /*
  * For CPU Hot-Plug

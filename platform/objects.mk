@@ -3,4 +3,4 @@
 
 platform-cflags-y +=
 
-platform-y += platform.o power.o
+platform-y += platform.o cpu-power.o

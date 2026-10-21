@@ -5,7 +5,7 @@
  */
 
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <timer.h>
 #include <trace.h>
 #include <tevent.h>

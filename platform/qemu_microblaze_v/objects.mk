@@ -3,4 +3,4 @@
 
 platform-qemu_microblaze_v-cflags-y +=
 
-platform-qemu_microblaze_v-$(CONFIG_QEMU_MICROBLAZE_V_RISCV32)$(CONFIG_QEMU_MICROBLAZE_V_RISCV64) += power.o
+platform-qemu_microblaze_v-$(CONFIG_QEMU_MICROBLAZE_V_RISCV32)$(CONFIG_QEMU_MICROBLAZE_V_RISCV64) += cpu-power.o

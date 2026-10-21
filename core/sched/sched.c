@@ -5,7 +5,7 @@
  */
 
 #include <cpu.h>
-#include <str.h>
+#include <power.h>
 #include <string.h>
 #include <sleep.h>
 #include <trace.h>
@@ -1249,7 +1249,7 @@ int sched_getaffinity(pid_t id,
 /*
  * always executes on CPU 0
  */
-static int sched_str_suspend(void *data)
+static int sched_power_suspend(void *data)
 {
 	struct sched_priv *sp = sched_priv();
 
@@ -1269,7 +1269,7 @@ static int sched_str_suspend(void *data)
 	return 0;
 }
 
-static int sched_str_resume(void *data)
+static int sched_power_resume(void *data)
 {
 	struct sched *s = NULL;
 	struct sched_gd *gd = data;
@@ -1526,4 +1526,4 @@ void sched_down(void)
 	sched_tasklet_deinit(sp);
 	sched_arch_deinit(sp);
 }
-DECLARE_STR(sched, sched_str_suspend, sched_str_resume, &__sched_gd);
+DECLARE_POWER(sched, sched_power_suspend, sched_power_resume, &__sched_gd);

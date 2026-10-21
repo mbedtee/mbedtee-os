@@ -3,4 +3,4 @@
 
 platform-qemu_virt_riscv64_thead_c906-cflags-y +=
 
-platform-qemu_virt_riscv64_thead_c906-$(CONFIG_QEMU_VIRT_RISCV64_THEAD_C906) += power.o
+platform-qemu_virt_riscv64_thead_c906-$(CONFIG_QEMU_VIRT_RISCV64_THEAD_C906) += cpu-power.o

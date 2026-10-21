@@ -3,4 +3,4 @@
 
 platform-qemu_xlnx_versal_virt-cflags-y +=
 
-platform-qemu_xlnx_versal_virt-$(CONFIG_QEMU_XLNX_VERSAL_VIRT) += power.o
+platform-qemu_xlnx_versal_virt-$(CONFIG_QEMU_XLNX_VERSAL_VIRT) += cpu-power.o

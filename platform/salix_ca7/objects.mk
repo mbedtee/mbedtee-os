@@ -3,4 +3,4 @@
 
 platform-salix_ca7-cflags-y +=
 
-platform-salix_ca7-$(CONFIG_SALIX_CA7) += power.o
+platform-salix_ca7-$(CONFIG_SALIX_CA7) += cpu-power.o

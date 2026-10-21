@@ -65,7 +65,7 @@ static int cci_enable(void *data)
 
 	return ret;
 }
-DECLARE_STR_ROOT(cci, NULL, cci_enable, NULL);
+DECLARE_POWER_ROOT(cci, NULL, cci_enable, NULL);
 
 static int __init cci_probe(struct device *dev)
 {

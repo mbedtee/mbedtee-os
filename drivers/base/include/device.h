@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #include <fs.h>
-#include <str.h>
+#include <power.h>
 #include <init.h>
 #include <list.h>
 #include <stdint.h>
@@ -22,7 +22,7 @@ extern "C" {
 struct device {
 	const char *path;
 	const struct file_operations *fops;
-	const struct str_operations *sops;
+	const struct power_operations *sops;
 
 	const struct device_driver *driver;
 	void *driver_data;

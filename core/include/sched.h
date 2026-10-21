@@ -13,7 +13,7 @@ extern "C" {
 #include <ctx.h>
 #include <cpuset.h>
 #include <percpu.h>
-#include <power.h>
+#include <cpu-power.h>
 #include <sys/types.h>
 #include <sys/sched.h>
 #include <spinlock.h>

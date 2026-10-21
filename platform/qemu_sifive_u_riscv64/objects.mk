@@ -3,4 +3,4 @@
 
 platform-qemu_sifive_u_riscv64-cflags-y +=
 
-platform-qemu_sifive_u_riscv64-$(CONFIG_QEMU_SIFIVE_U_RISCV64) += power.o
+platform-qemu_sifive_u_riscv64-$(CONFIG_QEMU_SIFIVE_U_RISCV64) += cpu-power.o

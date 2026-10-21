@@ -3,4 +3,4 @@
 
 platform-vexpress_ca17x4_ca7x4-cflags-y +=
 
-platform-vexpress_ca17x4_ca7x4-$(CONFIG_VEXPRESS_CA17_CA7) += power.o
+platform-vexpress_ca17x4_ca7x4-$(CONFIG_VEXPRESS_CA17_CA7) += cpu-power.o

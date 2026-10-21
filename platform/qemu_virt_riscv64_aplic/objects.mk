@@ -3,4 +3,4 @@
 
 platform-qemu_virt_riscv64_aplic-cflags-y +=
 
-platform-qemu_virt_riscv64_aplic-$(CONFIG_QEMU_VIRT_RISCV64_APLIC) += power.o
+platform-qemu_virt_riscv64_aplic-$(CONFIG_QEMU_VIRT_RISCV64_APLIC) += cpu-power.o

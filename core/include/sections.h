@@ -28,8 +28,8 @@ extern unsigned long __PROCESS_CLEANUP_END[];
 extern unsigned long __THREAD_CLEANUP_START[];
 extern unsigned long __THREAD_CLEANUP_END[];
 
-extern unsigned long __STR_START[];
-extern unsigned long __STR_END[];
+extern unsigned long __POWER_START[];
+extern unsigned long __POWER_END[];
 
 extern unsigned long __DATA_START[];
 extern unsigned long __DATA_END[];
@@ -131,14 +131,14 @@ static inline unsigned long __thread_cleanup_end(void)
 	return (unsigned long)&__THREAD_CLEANUP_END;
 }
 
-static inline unsigned long __str_start(void)
+static inline unsigned long __power_start(void)
 {
-	return (unsigned long)&__STR_START;
+	return (unsigned long)&__POWER_START;
 }
 
-static inline unsigned long __str_end(void)
+static inline unsigned long __power_end(void)
 {
-	return (unsigned long)&__STR_END;
+	return (unsigned long)&__POWER_END;
 }
 
 static inline unsigned long __dtb_start(void)

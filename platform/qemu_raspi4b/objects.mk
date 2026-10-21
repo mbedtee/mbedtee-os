@@ -3,4 +3,4 @@
 
 platform-qemu_raspi4b-cflags-y +=
 
-platform-qemu_raspi4b-$(CONFIG_QEMU_RASPI4B) += power.o
+platform-qemu_raspi4b-$(CONFIG_QEMU_RASPI4B) += cpu-power.o

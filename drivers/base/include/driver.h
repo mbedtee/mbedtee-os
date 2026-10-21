@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #include <of.h>
-#include <str.h>
+#include <power.h>
 #include <init.h>
 #include <device.h>
 
