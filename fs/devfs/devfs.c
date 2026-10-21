@@ -683,62 +683,6 @@ out:
 	return init_cnt - count;
 }
 
-static inline int devfs_mkdir(struct file_system *pfs, const char *path, mode_t mode)
-{
-	int ret = -1;
-	struct devfs *fs = pfs->priv;
-	struct devfs_node *n = NULL;
-
-	lock_devfs(fs);
-
-	ret = devfs_mknodes(fs, path, &n, true);
-
-	unlock_devfs(fs);
-	return ret;
-}
-
-static inline int devfs_rmdir(struct file_system *pfs, const char *path)
-{
-	int ret = -1;
-	struct devfs *fs = pfs->priv;
-	struct devfs_node *n = NULL;
-
-	if (!path)
-		return -EINVAL;
-
-	lock_devfs(fs);
-
-	n = devfs_get_node(fs, path);
-	if (!n) {
-		ret = -ENOENT;
-		goto out;
-	}
-
-	if (!(n->attr & DEVFS_ATTR_DIR)) {
-		ret = -ENOTDIR;
-		goto out;
-	}
-
-	/* check current DIR empty or not */
-	if (!list_empty(&n->nodes)) {
-		ret = -ENOTEMPTY;
-		goto out;
-	}
-
-	/* mount point is not removable */
-	if (n->attr & DEVFS_ATTR_VOL) {
-		ret = -EBUSY;
-		goto out;
-	}
-
-	devfs_put_node(fs, n);
-
-out:
-	devfs_put_node(fs, n);
-	unlock_devfs(fs);
-	return ret;
-}
-
 static const struct file_operations devfs_ops = {
 	.open = devfs_open,
 	.close = devfs_close,
@@ -755,10 +699,6 @@ static const struct file_operations devfs_ops = {
 	.unlink = NULL,
 
 	.readdir = devfs_readdir,
-	/*
-	 * .mkdir = devfs_mkdir,
-	 * .rmdir = devfs_rmdir,
-	 */
 	.mkdir = NULL,
 	.rmdir = NULL,
 };
