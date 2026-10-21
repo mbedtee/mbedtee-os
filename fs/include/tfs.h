@@ -17,7 +17,6 @@ extern "C" {
 #define TFS_ATTR_VOL		0x08
 #define TFS_ATTR_DIR		0x10
 #define TFS_ATTR_ARC		0x20
-#define TFS_ATTR_MASK		0x3F
 
 #define tfs_lock(fs) mutex_lock(&((fs)->lock))
 #define tfs_unlock(fs) mutex_unlock(&((fs)->lock))
@@ -32,8 +31,6 @@ struct tfs_node {
 	/* current reference counter */
 	int refc;
 	short attr;
-	/* number of sub-nodes (for directory only) */
-	short sub_nodes;
 	/* idx @ its directory */
 	unsigned long idx;
 
@@ -58,50 +55,78 @@ struct tfs_node {
 };
 
 struct tfs {
-	/*
-	 * Private Node operations for each fs instance
-	 */
-	struct tfs_node *(*alloc)(struct tfs *tfs);
+	/* node allocation for each fs instance */
+	struct tfs_node *(*alloc)(void);
 	void (*free)(struct tfs_node *n);
-	int (*security_check)(struct tfs_node *n);
 
 	struct mutex lock;
 
 	struct tfs_node *root;
 };
 
-struct tfs_node *tfs_lookup_node(struct tfs_node *dir,
-	const char *name);
 struct tfs_node *tfs_get_node(struct tfs *fs, const char *p);
-int tfs_put_node(struct tfs *fs, struct tfs_node *n);
+void tfs_put_node(struct tfs *fs, struct tfs_node *n);
 int tfs_make_node(struct tfs *fs, const char *p,
 	struct tfs_node **ppn, int isdir);
-ssize_t tfs_readdir(struct tfs *fs, struct tfs_node *dir,
-	off_t *pos,	struct dirent *d, size_t cnt);
-off_t tfs_seekdir(struct tfs *fs, struct tfs_node *dir,
-	off_t *pos, off_t off, int whence);
-int tfs_unlink(struct tfs *fs, const char *path);
-int tfs_rmdir(struct tfs *fs, const char *path);
-int tfs_rename(struct tfs *fs, const char *oldpath, const char *newpath);
 
 /*
- * default common security check, each
- * instance can use itself check routine
+ * Open paths for the tfs-backed pseudo filesystems.
+ * The caller must hold fs->lock.
+ *
+ * tfs_open()   looks f->path up, -ENOENT if it does not exist
+ * tfs_create() creates f->path and opens it
+ */
+int tfs_open(struct file *f);
+int tfs_create(struct file *f);
+
+/*
+ * Standard file_operations for the tfs-backed pseudo filesystems.
+ * They take fs->lock internally.
+ */
+int tfs_close(struct file *f);
+int tfs_unlink(struct file_system *pfs, const char *path);
+int tfs_mkdir(struct file_system *pfs, const char *path, mode_t mode);
+int tfs_rmdir(struct file_system *pfs, const char *path);
+int tfs_rename(struct file_system *pfs, const char *oldpath,
+	const char *newpath);
+off_t tfs_seekdir(struct file *f, off_t off, int whence);
+ssize_t tfs_readdir(struct file *f, struct dirent *d, size_t cnt);
+
+/* fill the stat fields shared by all tfs-backed fstat() implementations */
+void tfs_fill_stat(struct tfs_node *n, struct stat *st);
+
+/*
+ * IPC ownership check applied to every node access:
+ * only the owner, a privileged process, or a peer granted in the
+ * owner's ipc_acl may pass.
  */
 int tfs_check(struct tfs_node *n);
 
 int tfs_mount(struct file_system *fs);
 int tfs_umount(struct file_system *fs);
 
-/* TMP FS path handling  */
+/* path handling for the private per-process namespace */
 int tfs_getpath(struct file_path *p);
 void tfs_putpath(struct file_path *p);
 
-static inline int tfs_security_check(struct tfs *fs,
-	struct tfs_node *n)
-{
-	return fs->security_check(n);
-}
+/*
+ * Everything a tfs-backed filesystem installs in struct file_system:
+ *
+ *	static struct tfs xxx_tfs = {...};
+ *	static const struct file_operations xxx_fops = {...};
+ *	static struct file_system xxx_fs = {
+ *		.name = "xxx",
+ *		.mnt = {...},
+ *		TFS_FS_OPS(&xxx_fops, &xxx_tfs),
+ *	};
+ */
+#define TFS_FS_OPS(_fops, _tfs)		\
+	.mount = tfs_mount,			\
+	.umount = tfs_umount,			\
+	.getpath = tfs_getpath,			\
+	.putpath = tfs_putpath,			\
+	.fops = (_fops),			\
+	.priv = (_tfs)
 
 static inline struct tfs *file2tfs(struct file *f)
 {

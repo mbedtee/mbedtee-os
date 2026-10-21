@@ -25,7 +25,7 @@
 
 static struct tfs debugfs_tfs;
 
-static struct tfs_node *debugfs_alloc_node(struct tfs *fs)
+static struct tfs_node *debugfs_alloc_node(void)
 {
 	struct debugfs_fnode *d = kzalloc(sizeof(*d));
 
@@ -67,49 +67,11 @@ static void debugfs_free(struct debugfs_file *d)
 	d->buf = NULL;
 }
 
-static int debugfs_do_open(struct tfs *fs,
-	struct tfs_node *n, int isdir, struct file *f)
-{
-	int ret = -1;
-	int flags = f->flags;
-
-	tfs_lock_node(n);
-
-	if (flags & O_EXCL) {
-		ret = -EEXIST;
-		goto out;
-	}
-
-	if (n->attr & TFS_ATTR_DIR) {
-		if (flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
-			goto out;
-		}
-
-		if (flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto out;
-		}
-		f->flags |= O_DIRECTORY;
-	} else if (isdir || (flags & O_DIRECTORY)) {
-		ret = -ENOTDIR;
-		goto out;
-	}
-
-	ret = tfs_security_check(fs, n);
-	if (ret != 0)
-		goto out;
-
-out:
-	tfs_unlock_node(n);
-	return ret;
-}
-
-static int debugfs_open(struct file *f,
-	mode_t mode, void *unused)
+static int debugfs_open(struct file *f, mode_t, void *)
 {
 	int ret = -1;
 	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = NULL;
 	struct debugfs_file *df = NULL;
 	struct debugfs_fnode *dn = NULL;
 
@@ -122,18 +84,13 @@ static int debugfs_open(struct file *f,
 
 	tfs_lock(fs);
 
-	df->n = tfs_get_node(fs, f->path);
-	if (!df->n) {
-		ret = -ENOENT;
-		goto out;
-	}
-
-	ret = debugfs_do_open(fs, df->n, fspath_isdir(f->path), f);
+	ret = tfs_open(f);
 	if (ret != 0)
 		goto out;
 
-	if (df->n->attr & TFS_ATTR_ARC) {
-		dn = debugfs_fnode_of(df->n);
+	n = f->fs_priv;
+	if (n->attr & TFS_ATTR_ARC) {
+		dn = debugfs_fnode_of(n);
 		if (dn->fops->open) {
 			ret = dn->fops->open(df);
 			if (ret != 0)
@@ -147,7 +104,7 @@ static int debugfs_open(struct file *f,
 out:
 	tfs_unlock(fs);
 	if (ret != 0) {
-		tfs_put_node(fs, df->n);
+		tfs_put_node(fs, n);
 		kfree(df);
 	}
 	return ret;
@@ -156,18 +113,19 @@ out:
 static int debugfs_close(struct file *f)
 {
 	struct debugfs_file *df = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct debugfs_fnode *dn = NULL;
 	struct tfs *fs = file2tfs(f);
 
-	if (df->n->attr & TFS_ATTR_ARC) {
-		dn = debugfs_fnode_of(df->n);
+	if (n->attr & TFS_ATTR_ARC) {
+		dn = debugfs_fnode_of(n);
 		if (dn->fops->close)
 			dn->fops->close(df);
 	}
 
 	tfs_lock(fs);
 	debugfs_free(df);
-	tfs_put_node(fs, df->n);
+	tfs_put_node(fs, n);
 	tfs_unlock(fs);
 
 	kfree(df);
@@ -177,27 +135,15 @@ static int debugfs_close(struct file *f)
 static void debugfs_rmdir(struct tfs *fs,
 	struct tfs_node *dir)
 {
-	struct tfs_node *n = NULL;
-	off_t pos = 0, rdbytes = 0;
-	unsigned char dbuf[512];  /* Larger buffer for flexible array dirent */
-	struct dirent *d = (struct dirent *)dbuf;
+	struct tfs_node *n = NULL, *tmp = NULL;
 
-	rdbytes = tfs_readdir(fs, dir, &pos, d, sizeof(dbuf));
-
-	while (rdbytes > 0) {
-		n = tfs_lookup_node(dir, d->d_name);
-
-		assert(n);
-
+	list_for_each_entry_safe(n, tmp, &dir->nodes, node) {
 		if (n->attr & TFS_ATTR_ARC) {
 			list_del(&n->node);
 			tfs_put_node(fs, n);
 		} else {
 			debugfs_rmdir(fs, n);
 		}
-
-		rdbytes -= d->d_reclen;
-		d = (void *)d + d->d_reclen;
 	}
 
 	list_del(&dir->node);
@@ -304,7 +250,7 @@ static ssize_t debugfs_read(struct file *f, void *buf, size_t cnt)
 {
 	ssize_t ret = 0;
 	struct debugfs_file *d = f->priv;
-	struct tfs_node *n = d->n;
+	struct tfs_node *n = f->fs_priv;
 	struct debugfs_fnode *dn = debugfs_fnode_of(n);
 
 	if (!buf)
@@ -374,7 +320,7 @@ static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 {
 	ssize_t ret = -EINVAL;
 	struct debugfs_file *d = f->priv;
-	struct tfs_node *n = d->n;
+	struct tfs_node *n = f->fs_priv;
 	struct debugfs_fnode *dn = debugfs_fnode_of(n);
 
 	if (!buf)
@@ -397,7 +343,7 @@ static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 static int debugfs_fstat(struct file *f, struct stat *st)
 {
 	struct debugfs_file *df = f->priv;
-	struct tfs_node *n = df->n;
+	struct tfs_node *n = f->fs_priv;
 
 	if (!st)
 		return -EINVAL;
@@ -407,47 +353,10 @@ static int debugfs_fstat(struct file *f, struct stat *st)
 	st->st_blksize = 1;
 	st->st_blocks = df->cnt;
 	st->st_size = df->cnt;
-
-	if (n->attr & TFS_ATTR_DIR)
-		st->st_mode = S_IFDIR;
-	else
-		st->st_mode = S_IFREG;
-
-	st->st_atime = n->atime;
-	st->st_mtime = n->mtime;
-	st->st_ctime = n->ctime;
+	tfs_fill_stat(n, st);
 
 	tfs_unlock_node(n);
 	return 0;
-}
-
-static off_t debugfs_seekdir(struct file *f, off_t off, int whence)
-{
-	int ret = -EINVAL;
-	struct tfs *fs = file2tfs(f);
-	struct debugfs_file *df = f->priv;
-
-	tfs_lock(fs);
-	ret = tfs_seekdir(fs, df->n, &f->pos, off, whence);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static ssize_t debugfs_readdir(struct file *f, struct dirent *d, size_t cnt)
-{
-	ssize_t rdbytes = -1;
-	struct tfs *fs = file2tfs(f);
-	struct debugfs_file *df = f->priv;
-
-	if (!d)
-		return -EINVAL;
-
-	tfs_lock(fs);
-	rdbytes = tfs_readdir(fs, df->n, &f->pos, d, cnt);
-	tfs_unlock(fs);
-
-	return rdbytes;
 }
 
 static const struct file_operations debugfs_fnode_ops = {
@@ -457,28 +366,20 @@ static const struct file_operations debugfs_fnode_ops = {
 	.write = debugfs_write,
 
 	.fstat = debugfs_fstat,
-	.readdir = debugfs_readdir,
-	.lseek = debugfs_seekdir
+	.readdir = tfs_readdir,
+	.lseek = tfs_seekdir
 };
 
 static struct tfs debugfs_tfs = {
 	.alloc = debugfs_alloc_node,
-	.free = debugfs_free_node,
-	.security_check = tfs_check
+	.free = debugfs_free_node
 };
 
 static struct file_system debugfs_fs = {
 	/* based on the tmpfs */
 	.name = "dbgfs",
 	.mnt = {"/debug", 0, 0},
-	.mount = tfs_mount,
-	.umount = tfs_umount,
-	.getpath = tfs_getpath,
-	.putpath = tfs_putpath,
-	.fops = &debugfs_fnode_ops,
-
-	/* independent tmpfs instance */
-	.priv = &debugfs_tfs,
+	TFS_FS_OPS(&debugfs_fnode_ops, &debugfs_tfs),
 };
 
 static void __init debugfs_init(void)

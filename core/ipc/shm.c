@@ -27,16 +27,6 @@ struct shm_fnode {
 	size_t nr_pages; /* page aligned size */
 };
 
-/*
- * shm file information
- * lifecycle: open -> close
- */
-struct shm_finfo {
-	struct file *f;
-
-	struct tfs_node *n; /* tfs node */
-};
-
 #define shm_fnode_of(n) container_of(n, struct shm_fnode, node)
 
 static void shm_trunc_node(struct shm_fnode *fn)
@@ -46,8 +36,25 @@ static void shm_trunc_node(struct shm_fnode *fn)
 	fn->nr_pages = 0;
 }
 
-static struct tfs_node *shm_alloc_node(
-	struct tfs *fs)
+/*
+ * O_TRUNC on an already existing file: drop the pages under the node
+ * lock so that it cannot interleave with read/write/ftruncate.
+ */
+static void shm_trunc_on_open(struct file *f)
+{
+	int flags = f->flags;
+	struct tfs_node *n = f->fs_priv;
+
+	if (!(flags & O_ACCMODE) || !(flags & O_TRUNC))
+		return;
+
+	tfs_lock_node(n);
+	shm_trunc_node(shm_fnode_of(n));
+	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	tfs_unlock_node(n);
+}
+
+static struct tfs_node *shm_alloc_node(void)
 {
 	struct shm_fnode *fn = kzalloc(sizeof(*fn));
 
@@ -67,138 +74,26 @@ static void shm_free_node(struct tfs_node *n)
 	kfree(fn);
 }
 
-static int shm_openfile(struct tfs *fs,
-	struct shm_finfo *fi, int isdir, struct file *f)
+static int shm_do_open(struct file *f, mode_t, void *)
 {
 	int ret = -1;
-	int flags = f->flags;
-	struct tfs_node *n = fi->n;
-	int wrflag = flags & O_ACCMODE;
-
-	tfs_lock_node(n);
-
-	if (flags & O_EXCL) {
-		ret = -EEXIST;
-		goto out;
-	}
-
-	if (n->attr & TFS_ATTR_DIR) {
-		if (flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
-			goto out;
-		}
-
-		if (flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto out;
-		}
-		f->flags |= O_DIRECTORY;
-	} else if (isdir | (flags & O_DIRECTORY)) {
-		ret = -ENOTDIR;
-		goto out;
-	}
-
-	ret = tfs_security_check(fs, n);
-	if (ret != 0)
-		goto out;
-
-	if (wrflag != 0 && (flags & O_TRUNC)) {
-		shm_trunc_node(shm_fnode_of(n));
-		tfs_update_time(NULL, &n->mtime, &n->ctime);
-	}
-
-	fi->f = f;
-
-out:
-	tfs_unlock_node(n);
-	return ret;
-}
-
-static int shm_mkfile(struct tfs *fs,
-	struct shm_finfo *fi, int isdir,
-	struct file *f, mode_t mode)
-{
-	int ret = -1;
-	int flags = f->flags;
-	struct tfs_node *n = NULL;
-
-	if (!(flags & O_CREAT))
-		return -ENOENT;
-
-	if (isdir)
-		return -EISDIR;
-
-	if (flags & O_DIRECTORY)
-		return -ENOTDIR;
-
-	ret = tfs_make_node(fs, f->path, &n, false);
-	if (ret != 0)
-		return ret;
-
-	n->refc++;
-
-	fi->n = n;
-	fi->f = f;
-
-	return ret;
-}
-
-static int shm_do_open(struct file *f, mode_t mode, void *arg)
-{
-	int ret = -1;
-	struct shm_finfo *fi = NULL;
 	struct tfs *fs = file2tfs(f);
-	int isdir = fspath_isdir(f->path);
-
-	fi = kzalloc(sizeof(struct shm_finfo));
-	if (!fi)
-		return -ENOMEM;
 
 	tfs_lock(fs);
 
-	fi->n = tfs_get_node(fs, f->path);
+	ret = tfs_open(f);
+	if (ret == -ENOENT)
+		ret = tfs_create(f);
+	else if (ret == 0)
+		shm_trunc_on_open(f);
 
-	if (fi->n) {
-		ret = shm_openfile(fs, fi, isdir, f);
-		if (ret != 0) {
-			tfs_put_node(fs, fi->n);
-			goto out;
-		}
-	} else {
-		ret = shm_mkfile(fs, fi, isdir, f, mode);
-		if (ret != 0)
-			goto out;
-	}
-
-	f->priv = fi;
-	ret = 0;
-
-out:
 	tfs_unlock(fs);
-	if (ret != 0)
-		kfree(fi);
 	return ret;
-}
-
-static int shm_close(struct file *f)
-{
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
-	struct tfs *fs = file2tfs(f);
-
-	kfree(fi);
-
-	tfs_lock(fs);
-	tfs_put_node(fs, n);
-	tfs_unlock(fs);
-
-	return 0;
 }
 
 static ssize_t shm_read(struct file *f, void *buf, size_t cnt)
 {
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
+	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
 	struct scatter_page *sp = NULL;
 	off_t rd_off = 0, pgoff = 0;
@@ -256,8 +151,7 @@ out:
 static ssize_t shm_write(struct file *f, const void *buf, size_t cnt)
 {
 	ssize_t ret = -1;
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
+	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
 	struct scatter_page *sp = NULL;
 	off_t wr_off = 0, pgoff = 0;
@@ -388,36 +282,20 @@ static const struct vm_operations shm_vm_ops = {
 
 static int shm_mmap(struct file *f, struct vm_struct *vm)
 {
-	struct shm_finfo *fi = f->priv;
-
 	vm->vm_ops = &shm_vm_ops;
-	vm->private_data = fi->n;
+	vm->private_data = f->fs_priv;
 
 	return 0;
-}
-
-static off_t shm_seekdir(struct file *f, off_t off, int whence)
-{
-	int ret = -EINVAL;
-	struct tfs *fs = file2tfs(f);
-	struct shm_finfo *fi = f->priv;
-
-	tfs_lock(fs);
-	ret = tfs_seekdir(fs, fi->n, &f->pos, off, whence);
-	tfs_unlock(fs);
-
-	return ret;
 }
 
 static off_t shm_lseek(struct file *f, off_t off, int whence)
 {
 	off_t ret = -1;
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
+	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
 
 	if (n->attr & TFS_ATTR_DIR)
-		return shm_seekdir(f, off, whence);
+		return tfs_seekdir(f, off, whence);
 
 	tfs_lock_node(n);
 
@@ -450,8 +328,7 @@ out:
 static int shm_ftruncate(struct file *f, off_t length)
 {
 	int ret = -1;
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
+	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
 	size_t needed = 0;
 
@@ -494,8 +371,7 @@ out:
 
 static int shm_fstat(struct file *f, struct stat *st)
 {
-	struct shm_finfo *fi = f->priv;
-	struct tfs_node *n = fi->n;
+	struct tfs_node *n = f->fs_priv;
 	struct shm_fnode *fn = shm_fnode_of(n);
 
 	if (!st)
@@ -504,94 +380,24 @@ static int shm_fstat(struct file *f, struct stat *st)
 	tfs_lock_node(n);
 
 	if (n->attr & TFS_ATTR_DIR) {
-		st->st_mode = S_IFDIR;
 		st->st_blocks = 1;
 		st->st_size = sizeof(struct tfs_node);
 		st->st_blksize = st->st_size;
 	} else {
-		st->st_mode = S_IFREG;
 		st->st_blocks = fn->nr_pages;
 		st->st_size = fn->filesize;
 		st->st_blksize = PAGE_SIZE;
 	}
 
-	st->st_atime = n->atime;
-	st->st_mtime = n->mtime;
-	st->st_ctime = n->ctime;
+	tfs_fill_stat(n, st);
 
 	tfs_unlock_node(n);
 	return 0;
 }
 
-static int shm_rename(struct file_system *pfs,
-	const char *oldpath, const char *newpath)
-{
-	int ret = -1;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_rename(fs, oldpath, newpath);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static int shm_do_unlink(struct file_system *pfs, const char *path)
-{
-	int ret = -1;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_unlink(fs, path);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static ssize_t shm_readdir(struct file *f, struct dirent *d, size_t count)
-{
-	ssize_t rdbytes = -1;
-	struct tfs *fs = file2tfs(f);
-	struct shm_finfo *fi = f->priv;
-
-	if (!d)
-		return -EINVAL;
-
-	tfs_lock(fs);
-	rdbytes = tfs_readdir(fs, fi->n, &f->pos, d, count);
-	tfs_unlock(fs);
-
-	return rdbytes;
-}
-
-static int shm_mkdir(struct file_system *pfs, const char *path, mode_t mode)
-{
-	int ret = -1;
-	struct tfs_node *n = NULL;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_make_node(fs, path, &n, true);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static int shm_rmdir(struct file_system *pfs, const char *path)
-{
-	int ret = -1;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_rmdir(fs, path);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
 static const struct file_operations shm_fops = {
 	.open = shm_do_open,
-	.close = shm_close,
+	.close = tfs_close,
 	.read = shm_read,
 	.write = shm_write,
 	.mmap = shm_mmap,
@@ -599,34 +405,25 @@ static const struct file_operations shm_fops = {
 	.lseek = shm_lseek,
 	.ftruncate = shm_ftruncate,
 	.fstat = shm_fstat,
-	.rename = shm_rename,
-	.unlink = shm_do_unlink,
+	.rename = tfs_rename,
+	.unlink = tfs_unlink,
 
-	.readdir = shm_readdir,
-	.mkdir = shm_mkdir,
-	.rmdir = shm_rmdir,
+	.readdir = tfs_readdir,
+	.mkdir = tfs_mkdir,
+	.rmdir = tfs_rmdir,
 };
 
 /* based on the tmpfs */
 static struct tfs shm_tfs = {
 	.alloc = shm_alloc_node,
 	.free = shm_free_node,
-	.security_check = tfs_check,
 };
 
 static struct file_system shm_fs = {
 	/* based on the tmpfs */
 	.name = "shm",
 	.mnt = {"/shm", 0, 0},
-	.mount = tfs_mount,
-	.umount = tfs_umount,
-	.getpath = tfs_getpath,
-	.putpath = tfs_putpath,
-
-	.fops = &shm_fops,
-
-	/* independent tmpfs instance */
-	.priv = &shm_tfs,
+	TFS_FS_OPS(&shm_fops, &shm_tfs),
 };
 
 static void __init shm_init(void)

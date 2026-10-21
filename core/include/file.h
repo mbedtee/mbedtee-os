@@ -47,6 +47,8 @@ struct file {
 	void *dev;
 	/* file private data */
 	void *priv;
+	/* filesystem private data */
+	void *fs_priv;
 	const struct file_operations *fops;
 	/* current position, FS or device driver may not use it */
 	off_t pos;

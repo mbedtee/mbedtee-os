@@ -495,7 +495,6 @@ static int sem_open_into(sem_t *sem, const char *name,
 	struct sem_fnode *sn = NULL;
 	struct sem_handle *h = NULL;
 	char path[SEM_NAME_MAX + 2] = {0};
-	int isdir = false;
 	int len = 0;
 
 	if (!sem || !name)
@@ -523,7 +522,7 @@ static int sem_open_into(sem_t *sem, const char *name,
 
 	n = tfs_get_node(fs, path);
 	if (n) {
-		ret = tfs_security_check(fs, n);
+		ret = tfs_check(n);
 		if (ret != 0) {
 			tfs_put_node(fs, n);
 			goto out;
@@ -542,7 +541,7 @@ static int sem_open_into(sem_t *sem, const char *name,
 		}
 
 		/* refc is 1 after creation */
-		ret = tfs_make_node(fs, path, &n, isdir);
+		ret = tfs_make_node(fs, path, &n, false);
 		if (ret != 0)
 			goto out;
 
@@ -643,7 +642,7 @@ int sem_unlink(const char *name)
 	return sys_unlink(path);
 }
 
-static struct tfs_node *sem_alloc_node(struct tfs *)
+static struct tfs_node *sem_alloc_node(void)
 {
 	struct sem_fnode *sn = NULL;
 
@@ -672,69 +671,17 @@ static int sem_open_file(struct file *f, mode_t, void *)
 {
 	int ret = -1;
 	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = NULL;
-	int isdir = fspath_isdir(f->path);
 
 	tfs_lock(fs);
-	n = tfs_get_node(fs, f->path);
-	if (!n) {
-		ret = -ENOENT;
-		goto out;
-	}
-
-	ret = tfs_security_check(fs, n);
-	if (ret != 0) {
-		tfs_put_node(fs, n);
-		goto out;
-	}
-
-	tfs_lock_node(n);
-	if (n->attr & TFS_ATTR_DIR) {
-		if (f->flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
-			goto outn;
-		}
-
-		if (f->flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto outn;
-		}
-
-		f->flags |= O_DIRECTORY;
-	} else if (isdir | (f->flags & O_DIRECTORY)) {
-		ret = -ENOTDIR;
-		goto outn;
-	}
-
-	tfs_unlock_node(n);
-
-	f->priv = n;
-	ret = 0;
-	goto out;
-
-outn:
-	tfs_unlock_node(n);
-	tfs_put_node(fs, n);
-
-out:
+	ret = tfs_open(f);
 	tfs_unlock(fs);
+
 	return ret;
-}
-
-static int sem_close_file(struct file *f)
-{
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	tfs_lock(fs);
-	tfs_put_node(fs, n);
-	tfs_unlock(fs);
-	return 0;
 }
 
 static ssize_t sem_read_file(struct file *f, void *buf, size_t cnt)
 {
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct sem_obj *o = &sem_fnode_of(n)->obj;
 	char info[128];
 	size_t l = 0;
@@ -758,7 +705,7 @@ static ssize_t sem_read_file(struct file *f, void *buf, size_t cnt)
 
 static int sem_fstat_file(struct file *f, struct stat *st)
 {
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 
 	if (!st)
 		return -EINVAL;
@@ -766,52 +713,9 @@ static int sem_fstat_file(struct file *f, struct stat *st)
 	st->st_size = 0;
 	st->st_blksize = PAGE_SIZE;
 	st->st_blocks = 0;
-	if (n->attr & TFS_ATTR_DIR)
-		st->st_mode = S_IFDIR;
-	else
-		st->st_mode = S_IFREG;
-	st->st_atime = n->atime;
-	st->st_mtime = n->mtime;
-	st->st_ctime = n->ctime;
+	tfs_fill_stat(n, st);
+
 	return 0;
-}
-
-static off_t sem_seekdir(struct file *f, off_t off, int whence)
-{
-	int ret = -EINVAL;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	tfs_lock(fs);
-	ret = tfs_seekdir(fs, n, &f->pos, off, whence);
-	tfs_unlock(fs);
-	return ret;
-}
-
-static ssize_t sem_readdir(struct file *f, struct dirent *d, size_t count)
-{
-	ssize_t rdbytes = -1;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	if (!d)
-		return -EINVAL;
-
-	tfs_lock(fs);
-	rdbytes = tfs_readdir(fs, n, &f->pos, d, count);
-	tfs_unlock(fs);
-	return rdbytes;
-}
-
-static int sem_unlink_file(struct file_system *pfs, const char *path)
-{
-	struct tfs *fs = pfs->priv;
-	int ret = -1;
-
-	tfs_lock(fs);
-	ret = tfs_unlink(fs, path);
-	tfs_unlock(fs);
-	return ret;
 }
 
 /*
@@ -847,28 +751,22 @@ DECLARE_CLEANUP_LOW(sem_process_cleanup);
 static struct tfs sem_tfs = {
 	.alloc = sem_alloc_node,
 	.free = sem_free_node,
-	.security_check = tfs_check,
 };
 
 static const struct file_operations sem_fops = {
 	.open = sem_open_file,
-	.close = sem_close_file,
+	.close = tfs_close,
 	.read = sem_read_file,
 	.fstat = sem_fstat_file,
-	.unlink = sem_unlink_file,
-	.readdir = sem_readdir,
-	.lseek = sem_seekdir,
+	.unlink = tfs_unlink,
+	.readdir = tfs_readdir,
+	.lseek = tfs_seekdir,
 };
 
 static struct file_system sem_fs = {
 	.name = "sema",
 	.mnt = {SEM_FS_MOUNT, 0, 0},
-	.mount = tfs_mount,
-	.umount = tfs_umount,
-	.getpath = tfs_getpath,
-	.putpath = tfs_putpath,
-	.fops = &sem_fops,
-	.priv = &sem_tfs,
+	TFS_FS_OPS(&sem_fops, &sem_tfs),
 };
 
 static void __init sem_fs_init(void)

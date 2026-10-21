@@ -41,8 +41,6 @@ struct debugfs_file {
 /* content fully generated; next read at cnt==0 returns EOF(0) */
 	int eof;
 
-/* link to tfs node @ debugfs_fnode */
-	struct tfs_node *n;
 /* private data pointer assigned by each debugfs_open() instance */
 	void *priv;
 };

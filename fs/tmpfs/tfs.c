@@ -17,8 +17,7 @@
 
 #include <tfs.h>
 
-struct tfs_node *tfs_lookup_node(
-	struct tfs_node *dir,
+static struct tfs_node *__tfs_lookup_node(struct tfs_node *dir,
 	const char *name)
 {
 	struct tfs_node *n = NULL;
@@ -54,7 +53,6 @@ static int tfs_init_node(
 	strlcpy(n->name, name, namel);
 
 	dir->refc++;
-	dir->sub_nodes++;
 	tfs_update_time(&n->atime, &n->mtime, &n->ctime);
 
 	t = list_last_entry_or_null(&dir->nodes, struct tfs_node, node);
@@ -85,43 +83,44 @@ static int tfs_init_node(
 	return 0;
 }
 
-int tfs_put_node(struct tfs *fs, struct tfs_node *n)
+void tfs_put_node(struct tfs *fs, struct tfs_node *n)
 {
 	struct tfs_node *dir = NULL;
 
-	if (n && (n != fs->root) && (--n->refc == 0)) {
-		list_del(&n->node);
-		dir = n->parent;
-		dir->sub_nodes--;
+	if (!n || (n == fs->root))
+		return;
 
-		mutex_destroy(&n->lock);
+	if (--n->refc != 0)
+		return;
 
-		kfree(n->name);
+	list_del(&n->node);
+	dir = n->parent;
 
-		fs->free(n);
+	mutex_destroy(&n->lock);
+	kfree(n->name);
+	fs->free(n);
 
-		while (dir && (dir != fs->root)) {
-			n = dir->parent;
-			if (--dir->refc == 0) {
-				list_del(&dir->node);
-				mutex_destroy(&dir->lock);
-				kfree(dir->name);
-				fs->free(dir);
-				dir = n;
-				if (dir)
-					dir->sub_nodes--;
-			} else
-				break;
-		}
+	while (dir && (dir != fs->root)) {
+		n = dir->parent;
+		if (--dir->refc != 0)
+			break;
 
-		return true;
+		list_del(&dir->node);
+		mutex_destroy(&dir->lock);
+		kfree(dir->name);
+		fs->free(dir);
+		dir = n;
 	}
-
-	return false;
 }
 
-struct tfs_node *tfs_get_node(
-	struct tfs *fs, const char *p)
+/* drop the reference held by n's directory entry */
+static void __tfs_del_node(struct tfs *fs, struct tfs_node *n)
+{
+	list_del(&n->node);
+	tfs_put_node(fs, n);
+}
+
+struct tfs_node *tfs_get_node(struct tfs *fs, const char *p)
 {
 	int len = 0;
 	char name[FS_NAME_MAX];
@@ -142,7 +141,7 @@ struct tfs_node *tfs_get_node(
 			if (len == 0)
 				break;
 			name[len] = 0;
-			n = tfs_lookup_node(n, name);
+			n = __tfs_lookup_node(n, name);
 			if (!n)
 				break;
 			while (*p == '/')
@@ -189,7 +188,7 @@ int tfs_make_node(struct tfs *fs,
 
 			isfinal = (*p == 0);
 
-			n = tfs_lookup_node(dir, name);
+			n = __tfs_lookup_node(dir, name);
 
 			if (!n && !isfinal) {
 				ret = -ENOENT;
@@ -206,7 +205,7 @@ int tfs_make_node(struct tfs *fs,
 					goto out;
 				}
 
-				n = fs->alloc(fs);
+				n = fs->alloc();
 				if (!n) {
 					ret = -ENOMEM;
 					goto out;
@@ -234,8 +233,8 @@ out:
 	return ret;
 }
 
-ssize_t tfs_readdir(struct tfs *fs, struct tfs_node *dir,
-	off_t *pos, struct dirent *d, size_t count)
+static ssize_t __tfs_readdir(struct tfs_node *dir, off_t *pos,
+	struct dirent *d, size_t count)
 {
 	off_t offset = *pos;
 	size_t init_cnt = count;
@@ -276,8 +275,8 @@ ssize_t tfs_readdir(struct tfs *fs, struct tfs_node *dir,
 	return init_cnt - count;
 }
 
-off_t tfs_seekdir(struct tfs *fs, struct tfs_node *dir,
-	off_t *pos, off_t off, int whence)
+static off_t __tfs_seekdir(struct tfs_node *dir, off_t *pos,
+	off_t off, int whence)
 {
 	struct tfs_node *n = NULL;
 	int ret = -EINVAL, ops = 0;
@@ -398,7 +397,7 @@ int tfs_mount(struct file_system *pfs)
 
 	mutex_init(&fs->lock);
 
-	fs->root = fs->alloc(fs);
+	fs->root = fs->alloc();
 	if (!fs->root)
 		return -ENOMEM;
 
@@ -418,7 +417,7 @@ int tfs_mount(struct file_system *pfs)
 	return 0;
 }
 
-int tfs_unlink(struct tfs *fs, const char *path)
+static int __tfs_unlink(struct tfs *fs, const char *path)
 {
 	int ret = -1;
 	struct tfs_node *n = NULL;
@@ -442,20 +441,18 @@ int tfs_unlink(struct tfs *fs, const char *path)
 		goto out;
 	}
 
-	ret = tfs_security_check(fs, n);
+	ret = tfs_check(n);
 	if (ret != 0)
 		goto out;
 
-	list_del(&n->node);
-
-	tfs_put_node(fs, n);
+	__tfs_del_node(fs, n);
 
 out:
 	tfs_put_node(fs, n);
 	return ret;
 }
 
-int tfs_rmdir(struct tfs *fs, const char *path)
+static int __tfs_rmdir(struct tfs *fs, const char *path)
 {
 	int ret = -1;
 	struct tfs_node *n = NULL;
@@ -486,20 +483,19 @@ int tfs_rmdir(struct tfs *fs, const char *path)
 		goto out;
 	}
 
-	ret = tfs_security_check(fs, n);
+	ret = tfs_check(n);
 	if (ret != 0)
 		goto out;
 
-	list_del(&n->node);
-
-	tfs_put_node(fs, n);
+	__tfs_del_node(fs, n);
 
 out:
 	tfs_put_node(fs, n);
 	return ret;
 }
 
-int tfs_rename(struct tfs *fs, const char *oldpath, const char *newpath)
+static int __tfs_rename(struct tfs *fs, const char *oldpath,
+	const char *newpath)
 {
 	int ret = -1, name_l = 0;
 	struct tfs_node *oldn = NULL, *newn = NULL, *dir = NULL, *n = NULL;
@@ -580,13 +576,12 @@ int tfs_rename(struct tfs *fs, const char *oldpath, const char *newpath)
 			goto out;
 		}
 
-		ret = tfs_security_check(fs, newn);
+		ret = tfs_check(newn);
 		if (ret != 0)
 			goto out;
 
 		/* All checks passed - now safe to delete target */
-		list_del(&newn->node);
-		tfs_put_node(fs, newn);
+		__tfs_del_node(fs, newn);
 		tfs_put_node(fs, newn);
 		newn = NULL;
 	}
@@ -617,7 +612,6 @@ int tfs_rename(struct tfs *fs, const char *oldpath, const char *newpath)
 		/* Detach from old directory list and attach to destination */
 		list_del(&oldn->node);
 		old_parent->refc--;
-		old_parent->sub_nodes--;
 
 		last = list_last_entry_or_null(&dir->nodes, struct tfs_node, node);
 		oldn->idx = last ? (last->idx + 1) : 0;
@@ -625,7 +619,6 @@ int tfs_rename(struct tfs *fs, const char *oldpath, const char *newpath)
 
 		oldn->parent = dir;
 		dir->refc++;
-		dir->sub_nodes++;
 	}
 
 	tfs_update_time(NULL, NULL, &oldn->ctime);
@@ -637,4 +630,186 @@ out:
 	tfs_put_node(fs, oldn);
 	/* newn already put if deleted */
 	return ret;
+}
+/*
+ * Common open() checks, shared by all tfs-backed pseudo filesystems.
+ * The caller must hold fs->lock.
+ */
+static int __tfs_open_node(struct file *f, struct tfs_node *n)
+{
+	int flags = f->flags;
+	int isdir = fspath_isdir(f->path);
+	int ret = 0;
+
+	/* O_CREAT | O_EXCL: the entry must not exist, but it does */
+	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+		return -EEXIST;
+
+	if (n->attr & TFS_ATTR_DIR) {
+		if (flags & (O_ACCMODE | O_CREAT))
+			return -EISDIR;
+
+		if (flags & (O_TRUNC | O_APPEND))
+			return -EISDIR;
+
+		f->flags |= O_DIRECTORY;
+	} else if (isdir || (flags & O_DIRECTORY))
+		return -ENOTDIR;
+
+	ret = tfs_check(n);
+	if (ret == 0)
+		f->fs_priv = n;
+
+	return ret;
+}
+
+/*
+ * Common create() path for the tfs-backed pseudo filesystems.
+ * The caller must hold fs->lock.
+ */
+int tfs_create(struct file *f)
+{
+	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = NULL;
+	int flags = f->flags;
+	int ret = 0;
+
+	if (!(flags & O_CREAT))
+		return -ENOENT;
+
+	if (fspath_isdir(f->path))
+		return -EISDIR;
+
+	if (flags & O_DIRECTORY)
+		return -ENOTDIR;
+
+	ret = tfs_make_node(fs, f->path, &n, false);
+	if (ret != 0)
+		return ret;
+
+	/* the directory holds one reference, the open holds another */
+	n->refc++;
+	f->fs_priv = n;
+
+	return 0;
+}
+
+int tfs_open(struct file *f)
+{
+	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = NULL;
+	int ret = 0;
+
+	n = tfs_get_node(fs, f->path);
+	if (!n)
+		return -ENOENT;
+
+	ret = __tfs_open_node(f, n);
+	if (ret != 0)
+		tfs_put_node(fs, n);
+
+	return ret;
+}
+
+int tfs_close(struct file *f)
+{
+	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = f->fs_priv;
+
+	tfs_lock(fs);
+	tfs_put_node(fs, n);
+	tfs_unlock(fs);
+
+	return 0;
+}
+
+int tfs_unlink(struct file_system *pfs, const char *path)
+{
+	struct tfs *fs = pfs->priv;
+	int ret = -1;
+
+	tfs_lock(fs);
+	ret = __tfs_unlink(fs, path);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+int tfs_mkdir(struct file_system *pfs, const char *path, mode_t mode)
+{
+	struct tfs *fs = pfs->priv;
+	struct tfs_node *n = NULL;
+	int ret = -1;
+
+	tfs_lock(fs);
+	ret = tfs_make_node(fs, path, &n, true);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+int tfs_rmdir(struct file_system *pfs, const char *path)
+{
+	struct tfs *fs = pfs->priv;
+	int ret = -1;
+
+	tfs_lock(fs);
+	ret = __tfs_rmdir(fs, path);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+int tfs_rename(struct file_system *pfs, const char *oldpath,
+	const char *newpath)
+{
+	struct tfs *fs = pfs->priv;
+	int ret = -1;
+
+	tfs_lock(fs);
+	ret = __tfs_rename(fs, oldpath, newpath);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+off_t tfs_seekdir(struct file *f, off_t off, int whence)
+{
+	off_t ret = -EINVAL;
+	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = f->fs_priv;
+
+	tfs_lock(fs);
+	ret = __tfs_seekdir(n, &f->pos, off, whence);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+ssize_t tfs_readdir(struct file *f, struct dirent *d, size_t cnt)
+{
+	ssize_t ret = -1;
+	struct tfs *fs = file2tfs(f);
+	struct tfs_node *n = f->fs_priv;
+
+	if (!d)
+		return -EINVAL;
+
+	tfs_lock(fs);
+	ret = __tfs_readdir(n, &f->pos, d, cnt);
+	tfs_unlock(fs);
+
+	return ret;
+}
+
+void tfs_fill_stat(struct tfs_node *n, struct stat *st)
+{
+	if (n->attr & TFS_ATTR_DIR)
+		st->st_mode = S_IFDIR;
+	else
+		st->st_mode = S_IFREG;
+
+	st->st_atime = n->atime;
+	st->st_mtime = n->mtime;
+	st->st_ctime = n->ctime;
 }

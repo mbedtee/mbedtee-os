@@ -95,31 +95,7 @@ struct msgq_fd {
 	pid_t owner_pid;
 };
 
-static int msgq_close(struct file *f)
-{
-	struct tfs_node *n = f->priv;
-	struct tfs *fs = file2tfs(f);
-
-	tfs_lock(fs);
-	tfs_put_node(fs, n);
-	tfs_unlock(fs);
-
-	return 0;
-}
-
-static int msgq_unlink(struct file_system *pfs, const char *path)
-{
-	int ret = -1;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_unlink(fs, path);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static struct tfs_node *msgq_alloc_node(struct tfs *fs)
+static struct tfs_node *msgq_alloc_node(void)
 {
 	struct msgq_fnode *msgn = kzalloc(sizeof(*msgn));
 
@@ -170,88 +146,17 @@ static void msgq_free_node(struct tfs_node *n)
 	kfree(msgn);
 }
 
-static int msgq_do_open(struct tfs *fs,
-	struct tfs_node *n, int isdir, struct file *f)
-{
-	int ret = -1;
-	int flags = f->flags;
-
-	tfs_lock_node(n);
-
-	/* bare O_EXCL is ignored (Linux); EEXIST only for O_CREAT|O_EXCL */
-	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
-		ret = -EEXIST;
-		goto out;
-	}
-
-	if (n->attr & TFS_ATTR_DIR) {
-		if (flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
-			goto out;
-		}
-
-		if (flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto out;
-		}
-		f->flags |= O_DIRECTORY;
-	} else if (isdir | (flags & O_DIRECTORY)) {
-		ret = -ENOTDIR;
-		goto out;
-	}
-
-	ret = tfs_security_check(fs, n);
-	if (ret != 0)
-		goto out;
-
-out:
-	tfs_unlock_node(n);
-	return ret;
-}
-
-static int msgq_do_create(struct tfs *fs,
-	struct tfs_node **n, int isdir,
-	struct file *f, mode_t mode)
-{
-	int ret = -1;
-	int flags = f->flags;
-
-	if (!(flags & O_CREAT))
-		return -ENOENT;
-
-	if (isdir)
-		return -EISDIR;
-
-	if (flags & O_DIRECTORY)
-		return -ENOTDIR;
-
-	ret = tfs_make_node(fs, f->path, n, false);
-	if (ret != 0)
-		return ret;
-
-	return ret;
-}
-
 static int msgq_open(struct file *f,
-	mode_t mode, struct mq_attr *attr)
+	mode_t, struct mq_attr *attr)
 {
 	int ret = -1;
 	struct msgq_fnode *msgn = NULL;
-	struct tfs_node *n = NULL;
 	struct tfs *fs = file2tfs(f);
-	int isdir = fspath_isdir(f->path);
 
 	tfs_lock(fs);
 
-	n = tfs_get_node(fs, f->path);
-
-	if (n) {
-		ret = msgq_do_open(fs, n, isdir, f);
-		if (ret != 0) {
-			tfs_put_node(fs, n);
-			goto out;
-		}
-	} else {
+	ret = tfs_open(f);
+	if (ret == -ENOENT) {
 		/* attr only matters on create; existing queue ignores it (Linux) */
 		if ((f->flags & O_CREAT) && attr &&
 			((attr->mq_maxmsg > MQ_MSGMAX) ||
@@ -262,12 +167,11 @@ static int msgq_open(struct file *f,
 			goto out;
 		}
 
-		/* refc is 1 after creation */
-		ret = msgq_do_create(fs, &n, isdir, f, mode);
+		ret = tfs_create(f);
 		if (ret != 0)
 			goto out;
 
-		msgn = msgq_fnode_of(n);
+		msgn = msgq_fnode_of(f->fs_priv);
 		if (attr) {
 			msgn->attr.mq_maxmsg = attr->mq_maxmsg;
 			msgn->attr.mq_msgsize = attr->mq_msgsize;
@@ -275,13 +179,7 @@ static int msgq_open(struct file *f,
 			msgn->attr.mq_maxmsg = MQ_DFT_MSGMAX;
 			msgn->attr.mq_msgsize = MQ_DFT_MSGSIZEMAX;
 		}
-
-		/* increase refc for open */
-		n->refc++;
 	}
-
-	f->priv = n;
-	ret = 0;
 
 out:
 	tfs_unlock(fs);
@@ -497,7 +395,7 @@ int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
 		goto outf;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	if (msg_len > msgn->attr.mq_msgsize) {
@@ -635,7 +533,7 @@ ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr,
 		goto outf;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	/* short buffer ? */
@@ -704,7 +602,7 @@ int mq_notify(mqd_t mqdes, const struct sigevent *evp)
 		goto outf;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	tfs_lock_node(n);
@@ -786,7 +684,7 @@ int mq_send_fd(mqd_t mqdes, int fd)
 		goto outf;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	src = fdesc_get(fd);
@@ -873,7 +771,7 @@ int mq_receive_fd(mqd_t mqdes, int *pfd)
 		goto outf;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	tfs_lock_node(n);
@@ -933,7 +831,7 @@ int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat,
 		return -EBADF;
 	}
 
-	n = d->file->priv;
+	n = d->file->fs_priv;
 	msgn = msgq_fnode_of(n);
 
 	if (omqstat) {
@@ -967,7 +865,7 @@ int mq_getattr(mqd_t mqdes, struct mq_attr *mqstat)
 static ssize_t msgq_read(struct file *f, void *buf, size_t cnt)
 {
 	size_t l = 0;
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct msgq_fnode *msgn = msgq_fnode_of(n);
 	char info[128];
 
@@ -993,7 +891,7 @@ static ssize_t msgq_read(struct file *f, void *buf, size_t cnt)
 
 static int msgq_fstat(struct file *f, struct stat *st)
 {
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct msgq_fnode *msgn = msgq_fnode_of(n);
 
 	if (!st)
@@ -1004,80 +902,33 @@ static int msgq_fstat(struct file *f, struct stat *st)
 	st->st_size = msgn->attr.mq_curmsgs;
 	st->st_blksize = PAGE_SIZE;
 	st->st_blocks = 0;
-
-	if (n->attr & TFS_ATTR_DIR)
-		st->st_mode = S_IFDIR;
-	else
-		st->st_mode = S_IFREG;
-
-	st->st_atime = n->atime;
-	st->st_mtime = n->mtime;
-	st->st_ctime = n->ctime;
+	tfs_fill_stat(n, st);
 
 	tfs_unlock_node(n);
 	return 0;
 }
 
-static off_t msgq_seekdir(struct file *f, off_t off, int whence)
-{
-	int ret = -EINVAL;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	tfs_lock(fs);
-
-	ret = tfs_seekdir(fs, n, &f->pos, off, whence);
-
-	tfs_unlock(fs);
-	return ret;
-}
-
-static ssize_t msgq_readdir(struct file *f, struct dirent *d, size_t count)
-{
-	ssize_t rdbytes = -1;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	if (!d)
-		return -EINVAL;
-
-	tfs_lock(fs);
-
-	rdbytes = tfs_readdir(fs, n, &f->pos, d, count);
-
-	tfs_unlock(fs);
-	return rdbytes;
-}
-
 static const struct file_operations msgq_fops = {
 	.open = (void *)msgq_open,
-	.close = msgq_close,
+	.close = tfs_close,
 	.read = msgq_read,
 
 	.fstat = msgq_fstat,
-	.unlink = msgq_unlink,
-	.readdir = msgq_readdir,
-	.lseek = msgq_seekdir
+	.unlink = tfs_unlink,
+	.readdir = tfs_readdir,
+	.lseek = tfs_seekdir
 };
 
 static struct tfs msgq_tfs = {
 	.alloc = msgq_alloc_node,
-	.free = msgq_free_node,
-	.security_check = tfs_check
+	.free = msgq_free_node
 };
 
 static struct file_system msgq_fs = {
 	/* based on the tmpfs */
 	.name = "msgq",
 	.mnt = {MSGQ_FS_MOUNT, 0, 0},
-	.mount = tfs_mount,
-	.umount = tfs_umount,
-	.getpath = tfs_getpath,
-	.putpath = tfs_putpath,
-	.fops = &msgq_fops,
-
-	/* independent tmpfs instance */
-	.priv = &msgq_tfs,
+	TFS_FS_OPS(&msgq_fops, &msgq_tfs),
 };
 
 static void msgq_cleanup_walk(struct tfs_node *dir, pid_t owner,

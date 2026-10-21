@@ -370,7 +370,7 @@ int epoll_ctl(int epfd, int op, int fd,
 		goto out;
 	}
 
-	n = epd->file->priv;
+	n = epd->file->fs_priv;
 	epfn = epoll_fnode_of(n);
 
 	tfs_lock_node(n);
@@ -471,7 +471,7 @@ int epoll_wait(int epfd, struct epoll_event *events,
 		goto outf;
 	}
 
-	n = epd->file->priv;
+	n = epd->file->fs_priv;
 	epfn = epoll_fnode_of(n);
 
 	tfs_lock_node(n);
@@ -510,7 +510,7 @@ outf:
 	return ret;
 }
 
-static struct tfs_node *epoll_alloc_node(struct tfs *fs)
+static struct tfs_node *epoll_alloc_node(void)
 {
 	struct epoll_fnode *epfn = kzalloc(sizeof(*epfn));
 
@@ -548,104 +548,24 @@ static void epoll_free_node(struct tfs_node *n)
 	}
 }
 
-static int epoll_do_open(struct tfs *fs,
-	struct tfs_node *n, int isdir, struct file *f)
+static int epoll_open(struct file *f, mode_t, void *)
 {
 	int ret = -1;
-	int flags = f->flags;
-
-	tfs_lock_node(n);
-
-	if (flags & O_EXCL) {
-		ret = -EEXIST;
-		goto out;
-	}
-
-	if (n->attr & TFS_ATTR_DIR) {
-		if (flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
-			goto out;
-		}
-
-		if (flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto out;
-		}
-		f->flags |= O_DIRECTORY;
-	} else if (isdir | (flags & O_DIRECTORY)) {
-		ret = -ENOTDIR;
-		goto out;
-	}
-
-	ret = tfs_security_check(fs, n);
-	if (ret != 0)
-		goto out;
-
-out:
-	tfs_unlock_node(n);
-	return ret;
-}
-
-static int epoll_do_create(struct tfs *fs,
-	struct tfs_node **n, int isdir,
-	struct file *f, mode_t mode)
-{
-	int ret = -1;
-	int flags = f->flags;
-
-	if (!(flags & O_CREAT))
-		return -ENOENT;
-
-	if (isdir)
-		return -EISDIR;
-
-	if (flags & O_DIRECTORY)
-		return -ENOTDIR;
-
-	ret = tfs_make_node(fs, f->path, n, false);
-	if (ret != 0)
-		return ret;
-
-	(*n)->refc++;
-
-	return ret;
-}
-
-static int epoll_open(struct file *f,
-	mode_t mode, void *arg)
-{
-	int ret = -1;
-	struct tfs_node *n = NULL;
 	struct tfs *fs = file2tfs(f);
-	int isdir = fspath_isdir(f->path);
 
 	tfs_lock(fs);
 
-	n = tfs_get_node(fs, f->path);
+	ret = tfs_open(f);
+	if (ret == -ENOENT)
+		ret = tfs_create(f);
 
-	if (n) {
-		ret = epoll_do_open(fs, n, isdir, f);
-		if (ret != 0) {
-			tfs_put_node(fs, n);
-			goto out;
-		}
-	} else {
-		ret = epoll_do_create(fs, &n, isdir, f, mode);
-		if (ret != 0)
-			goto out;
-	}
-
-	f->priv = n;
-	ret = 0;
-
-out:
 	tfs_unlock(fs);
 	return ret;
 }
 
 static int epoll_close(struct file *f)
 {
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct tfs *fs = file2tfs(f);
 
 	tfs_lock(fs);
@@ -656,21 +576,9 @@ static int epoll_close(struct file *f)
 	return 0;
 }
 
-static int epoll_unlink(struct file_system *pfs, const char *path)
-{
-	int ret = -1;
-	struct tfs *fs = pfs->priv;
-
-	tfs_lock(fs);
-	ret = tfs_unlink(fs, path);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
 static int epoll_fstat(struct file *f, struct stat *st)
 {
-	struct tfs_node *n = f->priv;
+	struct tfs_node *n = f->fs_priv;
 	struct epoll_fnode *epfn = epoll_fnode_of(n);
 
 	if (!st)
@@ -681,79 +589,33 @@ static int epoll_fstat(struct file *f, struct stat *st)
 	st->st_size = epfn->refc;
 	st->st_blksize = 1;
 	st->st_blocks = epfn->refc;
-
-	if (n->attr & TFS_ATTR_DIR)
-		st->st_mode = S_IFDIR;
-	else
-		st->st_mode = S_IFREG;
-
-	st->st_atime = n->atime;
-	st->st_mtime = n->mtime;
-	st->st_ctime = n->ctime;
+	tfs_fill_stat(n, st);
 
 	tfs_unlock_node(n);
 	return 0;
-}
-
-static off_t epoll_seekdir(struct file *f, off_t off, int whence)
-{
-	int ret = -EINVAL;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	tfs_lock(fs);
-	ret = tfs_seekdir(fs, n, &f->pos, off, whence);
-	tfs_unlock(fs);
-
-	return ret;
-}
-
-static ssize_t epoll_readdir(struct file *f, struct dirent *d, size_t count)
-{
-	ssize_t rdbytes = -1;
-	struct tfs *fs = file2tfs(f);
-	struct tfs_node *n = f->priv;
-
-	if (!d)
-		return -EINVAL;
-
-	tfs_lock(fs);
-	rdbytes = tfs_readdir(fs, n, &f->pos, d, count);
-	tfs_unlock(fs);
-
-	return rdbytes;
 }
 
 static const struct file_operations epoll_fops = {
 	.open = epoll_open,
 	.close = epoll_close,
 	.poll = NULL,
-	.lseek = epoll_seekdir,
-	.readdir = epoll_readdir,
+	.lseek = tfs_seekdir,
+	.readdir = tfs_readdir,
 	.fstat = epoll_fstat,
-	.unlink = epoll_unlink
+	.unlink = tfs_unlink
 };
 
 /* based on the tmpfs */
 static struct tfs epoll_tfs = {
 	.alloc = epoll_alloc_node,
 	.free = epoll_free_node,
-	.security_check = tfs_check,
 };
 
 static struct file_system epoll_fs = {
 	/* based on the tmpfs */
 	.name = "epoll",
 	.mnt = {"/epoll", 0, 0},
-	.mount = tfs_mount,
-	.umount = tfs_umount,
-	.getpath = tfs_getpath,
-	.putpath = tfs_putpath,
-
-	.fops = &epoll_fops,
-
-	/* independent tmpfs instance */
-	.priv = &epoll_tfs,
+	TFS_FS_OPS(&epoll_fops, &epoll_tfs),
 };
 
 static void __init epoll_fs_init(void)
