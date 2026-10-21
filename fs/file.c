@@ -440,25 +440,13 @@ static void fdesc_set_cloexec(struct process *proc, int fd)
 	spin_unlock_irqrestore(&fdt->lock, flags);
 }
 
-int fdesc_alloc_pseudo(struct file_desc **ppd,
-	const struct file_operations *fops, int fflags)
+static int fdesc_alloc_common(struct file_desc **ppd,
+	struct file *f, int cloexec)
 {
 	int ret = -1;
 	struct file_desc *d = NULL;
-	struct file *f = NULL;
 	struct process *proc = current->proc;
 	struct fdtab *fdt = &proc->fdt;
-	int cloexec = 0;
-	int oflags = fflags;
-
-	if (oflags & O_CLOEXEC) {
-		cloexec = 1;
-		oflags &= ~O_CLOEXEC;
-	}
-
-	ret = file_alloc_pseudo(&f, fops, oflags);
-	if (ret != 0)
-		return ret;
 
 	d = kzalloc(sizeof(struct file_desc));
 	if (!d) {
@@ -491,14 +479,31 @@ out:
 	return ret;
 }
 
+int fdesc_alloc_pseudo(struct file_desc **ppd,
+	const struct file_operations *fops, int fflags)
+{
+	int ret = -1;
+	struct file *f = NULL;
+	int cloexec = 0;
+	int oflags = fflags;
+
+	if (oflags & O_CLOEXEC) {
+		cloexec = 1;
+		oflags &= ~O_CLOEXEC;
+	}
+
+	ret = file_alloc_pseudo(&f, fops, oflags);
+	if (ret != 0)
+		return ret;
+
+	return fdesc_alloc_common(ppd, f, cloexec);
+}
+
 int fdesc_alloc(struct file_desc **ppd,
 	const char *path, int fflags)
 {
 	int ret = -1;
-	struct file_desc *d = NULL;
 	struct file *f = NULL;
-	struct process *proc = current->proc;
-	struct fdtab *fdt = &proc->fdt;
 	int cloexec = 0;
 	int oflags = fflags;
 
@@ -511,35 +516,7 @@ int fdesc_alloc(struct file_desc **ppd,
 	if (ret != 0)
 		return ret;
 
-	d = kzalloc(sizeof(struct file_desc));
-	if (!d) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	ret = fd_alloc(fdt);
-	if (ret < 0)
-		goto out;
-
-	d->fd = ret;
-	d->flags = cloexec ? FD_CLOEXEC : 0;
-	d->file = f;
-	d->proc = proc;
-	d->refc = 1;
-
-	d->atcloses = NULL;
-	rb_node_init(&d->node);
-
-	d->flags |= FD_OPENING;
-	fdesc_add(fdt, d);
-
-	*ppd = d;
-	return 0;
-
-out:
-	file_free(f);
-	kfree(d);
-	return ret;
+	return fdesc_alloc_common(ppd, f, cloexec);
 }
 
 void fdesc_register_atclose(struct file_desc *d,
