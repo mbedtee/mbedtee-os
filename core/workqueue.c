@@ -427,6 +427,27 @@ static int enqueue_work(int cpu, struct workqueue *wq, struct work *w)
 	return 0;
 }
 
+/*
+ * Pick a worker for @cpu, relaxing the affinity and finally falling
+ * back to the unbound workers if none is available.
+ * The caller must hold wq->lock.
+ */
+static struct worker *pick_worker_fallback(int cpu, struct workqueue *wq)
+{
+	struct worker *wk = NULL;
+
+	wk = pick_idle_worker(cpu, wq);
+	if (!wk)
+		wk = pick_busy_worker(cpu, wq);
+	/* ensure the wk, in case of the #cpu is not alive */
+	if (!wk)
+		wk = pick_idle_worker(WORKER_UNBIND_CPU, wq);
+	if (!wk)
+		wk = pick_busy_worker(WORKER_UNBIND_CPU, wq);
+
+	return wk;
+}
+
 bool queue_work_on(int cpu, struct workqueue *wq, struct work *w)
 {
 	bool ret = false;
@@ -448,14 +469,7 @@ bool queue_work_on(int cpu, struct workqueue *wq, struct work *w)
 			newwq = wq->prio <= SCHED_PRIO_DEFAULT ? system_wq : system_highpri_wq;
 
 			spin_lock(&newwq->lock);
-			wk = pick_idle_worker(cpu, newwq);
-			if (!wk)
-				wk = pick_busy_worker(cpu, newwq);
-			/* ensure the wk, in case of the #cpu is not alive */
-			if (!wk)
-				wk = pick_idle_worker(WORKER_UNBIND_CPU, newwq);
-			if (!wk)
-				wk = pick_busy_worker(WORKER_UNBIND_CPU, newwq);
+			wk = pick_worker_fallback(cpu, newwq);
 
 			insert_work(wk, w);
 			wakeup_worker(wk);
@@ -490,14 +504,7 @@ static void enqueue_delayed_work(
 			wq = wq->prio <= SCHED_PRIO_DEFAULT ? system_wq : system_highpri_wq;
 
 			spin_lock(&wq->lock);
-			wk = pick_idle_worker(cpu, wq);
-			if (!wk)
-				wk = pick_busy_worker(cpu, wq);
-			/* ensure the wk, in case of the #cpu is not alive */
-			if (!wk)
-				wk = pick_idle_worker(WORKER_UNBIND_CPU, wq);
-			if (!wk)
-				wk = pick_busy_worker(WORKER_UNBIND_CPU, wq);
+			wk = pick_worker_fallback(cpu, wq);
 
 			dw->wq = wq;
 			insert_work(wk, &dw->w);
@@ -934,15 +941,7 @@ static bool __schedule_work_on_noalloc(int cpu,
 	spin_lock_irqsave(&wq->lock, flags);
 
 	if (atomic_compare_set(&w->busy, &stat, 1)) {
-		wk = pick_idle_worker(cpu, wq);
-		if (!wk)
-			wk = pick_busy_worker(cpu, wq);
-
-		/* ensure the wk, in case of the #cpu is not alive */
-		if (!wk)
-			wk = pick_idle_worker(WORKER_UNBIND_CPU, wq);
-		if (!wk)
-			wk = pick_busy_worker(WORKER_UNBIND_CPU, wq);
+		wk = pick_worker_fallback(cpu, wq);
 
 		if ((cpu != WORKER_UNBIND_CPU) &&
 			(wk->cpu != cpu) && cpu_online(cpu))
@@ -984,14 +983,7 @@ static void __enqueue_delayed_work_noalloc(struct workqueue *wq,
 	if (!list_empty(&dw->node)) {
 		del_delayed_work(wq, dw);
 
-		wk = pick_idle_worker(cpu, wq);
-		if (!wk)
-			wk = pick_busy_worker(cpu, wq);
-		/* ensure the wk, in case of the #cpu is not alive */
-		if (!wk)
-			wk = pick_idle_worker(WORKER_UNBIND_CPU, wq);
-		if (!wk)
-			wk = pick_busy_worker(WORKER_UNBIND_CPU, wq);
+		wk = pick_worker_fallback(cpu, wq);
 
 		if ((cpu != WORKER_UNBIND_CPU) &&
 			(wk->cpu != cpu) && cpu_online(cpu))
