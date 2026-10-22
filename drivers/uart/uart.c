@@ -191,6 +191,7 @@ static int uart_close(struct file *f)
 static ssize_t uart_read(struct file *f,
 	void *buf, size_t count)
 {
+	ssize_t n = 0;
 	long wret = 0;
 	struct uart_port *p = f->priv;
 
@@ -203,16 +204,23 @@ static ssize_t uart_read(struct file *f,
 	if (count == 0)
 		return 0;
 
-	wret = wait_event_interruptible(&p->wait_queue,
-			(p->rd != p->wr) || (f->flags & O_NONBLOCK));
+	for (;;) {
+		wret = wait_event_interruptible(&p->wait_queue,
+				(p->rd != p->wr) || (f->flags & O_NONBLOCK));
 
-	if ((f->flags & O_NONBLOCK) && p->rd == p->wr)
-		return -EAGAIN;
+		if (wret == -EINTR)
+			return wret;
 
-	if (wret == -EINTR)
-		return wret;
+		if ((f->flags & O_NONBLOCK) && p->rd == p->wr)
+			return -EAGAIN;
 
-	return uart_recv(p, buf, count);
+		n = uart_recv(p, buf, count);
+		if (n != 0)
+			return n;
+
+		if (f->flags & O_NONBLOCK)
+			return -EAGAIN;
+	}
 }
 
 static ssize_t uart_write(struct file *f,
