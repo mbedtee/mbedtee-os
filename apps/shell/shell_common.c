@@ -5193,7 +5193,7 @@ void shell_entry(void)
 {
 	struct shell *sh = NULL;
 	int ret = -1, rdbytes = 0, room = 0;
-	int in_len = 0;
+	int in_len = 0, eof_hits = 0;
 	struct pollfd fds = {0, POLLIN, 0};
 
 	shell_build_asserts();
@@ -5235,19 +5235,14 @@ void shell_entry(void)
 			room = sizeof(sh->input_buf) - 1 - in_len;
 			if (room > 0) {
 				rdbytes = shell_read(sh->tty_fd, &sh->input_buf[in_len], room);
-				if (rdbytes > 0)
+				if (rdbytes > 0) {
 					sh->input_len += rdbytes;
-				else if (rdbytes == 0)
-					/*
-					 * read() == 0 is EOF: a regular file past
-					 * its end, a pipe whose writers are gone,
-					 * or /dev/null. A concurrent reader that
-					 * took the data reports -EAGAIN instead,
-					 * which falls through and re-polls. At EOF
-					 * the fd stays "readable" forever, so a
-					 * retry here would spin at 100% CPU.
-					 */
-					sh->eof_request = 1;
+					eof_hits = 0;
+				} else if (rdbytes == 0) {
+					/* One zero can be a race with another reader. */
+					if (++eof_hits >= 2)
+						sh->eof_request = 1;
+				}
 				if (sh->input_len >= sizeof(sh->input_buf))
 					sh->input_len = 0;
 			}
