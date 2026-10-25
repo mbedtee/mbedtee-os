@@ -50,11 +50,6 @@ static void dcache_va_range_ops(unsigned long start,
 			asm volatile ("mcr p15, 0, %0, c7, c14, 1" : : "r" (mva));
 		}
 
-		/* patch for memory write-back latency in SOC */
-		ioread32((void *)start);
-		ioread32((void *)(stop - line_len));
-		/* patch for memory write-back latency in SOC */
-
 		break;
 	case DCACHE_INV_RANGE:
 		for (mva = start; mva < stop; mva = mva + line_len) {
@@ -70,7 +65,7 @@ static void dcache_va_range_ops(unsigned long start,
 	 * make sure the above cache operations
 	 * to be finished before any later loads
 	 */
-	smp_rmb();
+	smp_mb();
 	isb();
 }
 

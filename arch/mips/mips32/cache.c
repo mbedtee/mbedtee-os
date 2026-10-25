@@ -81,7 +81,7 @@ static void dcache_va_range_ops(unsigned long start,
 	 * make sure the above cache operations
 	 * to be finished before any later loads
 	 */
-	smp_rmb();
+	smp_mb();
 }
 
 /*

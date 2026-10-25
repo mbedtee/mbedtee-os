@@ -52,12 +52,7 @@ static void andes_cctl_va_range_ops(unsigned long start,
 		write_csr(UCCTLCOMMAND, cmd);
 	}
 
-	if (range_op == DCACHE_CLEAN_INV_RANGE) {
-		ioread32((void *)start);
-		ioread32((void *)(stop - riscv_cacheline_size));
-	}
-
-	smp_rmb();
+	smp_mb();
 	isb();
 }
 
@@ -93,9 +88,6 @@ static void thead_cmo_va_range_ops(unsigned long start,
 				: : "r" (va) : "a0", "memory");
 		}
 
-		ioread32((void *)start);
-		ioread32((void *)(stop - riscv_cacheline_size));
-
 		break;
 	case DCACHE_INV_RANGE:
 		for (va = start; va < stop; va = va + riscv_cacheline_size) {
@@ -110,7 +102,7 @@ static void thead_cmo_va_range_ops(unsigned long start,
 
 	asm volatile(THEAD_SYNC_S ::: "memory");
 
-	smp_rmb();
+	smp_mb();
 	isb();
 }
 
@@ -158,10 +150,6 @@ static void dcache_va_range_ops(unsigned long start,
 				".option pop" : : "r" (va));
 		}
 
-		/* patch for memory write-back latency in SOC */
-		ioread32((void *)start);
-		ioread32((void *)(stop - line_len));
-
 		break;
 	case DCACHE_INV_RANGE:
 		for (va = start; va < stop; va = va + line_len) {
@@ -181,7 +169,7 @@ static void dcache_va_range_ops(unsigned long start,
 	 * make sure the above cache operations
 	 * to be finished before any later loads
 	 */
-	smp_rmb();
+	smp_mb();
 	isb();
 }
 
