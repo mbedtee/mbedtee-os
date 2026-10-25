@@ -36,6 +36,7 @@
 	KEEP(*(.mod_init_sys))		\
 	KEEP(*(.mod_init))			\
 	KEEP(*(.mod_init_late))		\
+	KEEP(*(.mod_init_post))		\
 	__MOD_INIT_END = .;
 
 #define IRQ_INIT_SECTIONS		\
@@ -120,6 +121,7 @@
 #define __mod_init_sys __section(".mod_init_sys") __used
 #define __mod_init __section(".mod_init") __used
 #define __mod_init_late __section(".mod_init_late") __used
+#define __mod_init_post __section(".mod_init_post") __used
 
 /*
  * OF IRQ/Timer/Uart init sections
@@ -177,6 +179,8 @@ typedef void (*exit_func_t) (void);
 	static	__mod_init init_func_t _module_##fn = fn
 #define MODULE_INIT_LATE(fn) \
 	static	__mod_init_late init_func_t _late_##fn = fn
+#define MODULE_INIT_POST(fn) \
+	static	__mod_init_post init_func_t _post_##fn = fn
 
 /*
  * exit macros
