@@ -96,7 +96,10 @@ int shell_open(const char *path, int flags, ...)
 
 int shell_close(int fd)
 {
-	return close(fd);
+	int ret = close(fd);
+
+	/* both shell backends report a close failure as -errno */
+	return ret < 0 ? -errno : 0;
 }
 
 ssize_t shell_read(int fd, void *buf, size_t count)

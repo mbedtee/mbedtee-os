@@ -41,7 +41,7 @@ struct shell_redir {
 
 static int shell_redir_parse(struct shell *sh, struct shell_redir *r);
 static int shell_redir_apply(struct shell *sh, struct shell_redir *r);
-static void shell_redir_close(struct shell_redir *r);
+static int shell_redir_close(struct shell_redir *r);
 
 /*
  * Background job bookkeeping.
@@ -1433,7 +1433,8 @@ static void cmd_cp(struct shell *sh)
 	ssize_t bufsz = 4096;
 	const char *src, *dst;
 	int srcfd = -1, dstfd = -1;
-	ssize_t rdbytes, wrbytes;
+	ssize_t rdbytes = 0, wrbytes = 0;
+	bool failed = false;
 
 	if (sh->argc < 3) {
 		shmsg_err(sh, "usage: cp <source> <dest>\n");
@@ -1487,16 +1488,29 @@ static void cmd_cp(struct shell *sh)
 			shmsg_err(sh, "cp: write error\n");
 			/* Delete corrupted destination file */
 			shell_unlink(dst);
+			failed = true;
 			goto out;
 		}
+	}
+
+	/* a read that failed is not the end of the file */
+	if (rdbytes < 0 && !sh->stop_request) {
+		shmsg_err(sh, "cp: read error: %d\n", (int)rdbytes);
+		shell_unlink(dst);
+		failed = true;
 	}
 
 out:
 	if (buf != backupbuf)
 		shell_free(buf);
 	shell_close(srcfd);
-	if (dstfd >= 0)
-		shell_close(dstfd);
+	if (dstfd >= 0) {
+		/* the last write-back of the copy can only fail here */
+		if (shell_close(dstfd) != 0 && !failed) {
+			shmsg_err(sh, "cp: write error\n");
+			shell_unlink(dst);
+		}
+	}
 }
 
 /* Ctrl+D on the tty = EOF for stdin readers; files/pipes give real EOF */
@@ -1510,7 +1524,7 @@ static void cmd_cat(struct shell *sh)
 {
 	int fd, i, in_fd = -1;
 	const char *path;
-	ssize_t rdbytes, bufsz = 4096;
+	ssize_t rdbytes = 0, bufsz = 4096;
 	struct stat st;
 	char filepath[SHELL_PATH_MAX];
 	char backupbuf[1024], *buf = NULL;
@@ -1542,6 +1556,10 @@ static void cmd_cat(struct shell *sh)
 			if (n < rdbytes)
 				break;
 		}
+
+		if (rdbytes < 0 && !sh->stop_request)
+			shmsg_err(sh, "cat: read error: %d\n", (int)rdbytes);
+
 		goto out;
 	}
 
@@ -1564,6 +1582,10 @@ static void cmd_cat(struct shell *sh)
 		shmsg_flush(sh);
 		while (!sh->stop_request && (rdbytes = shell_read(fd, buf, bufsz)) > 0)
 			shell_write(sh->io.stdout_fd, buf, rdbytes);
+
+		if (rdbytes < 0 && !sh->stop_request)
+			shmsg_err(sh, "cat: %s: read error: %d\n", sh->argv[i],
+				(int)rdbytes);
 
 		shell_close(fd);
 	}
@@ -2220,7 +2242,8 @@ static void cmd_hexdump(struct shell *sh)
 {
 	char filepath[SHELL_PATH_MAX];
 	unsigned char backupbuf[1024], *buf = NULL;
-	ssize_t bufsz = 4096, rdbytes = 0;
+	ssize_t rdbytes = 0;
+	ssize_t bufsz = 4096;
 	const char *path = NULL;
 	unsigned long offset = 0;
 	int fd = -1, i = 0, pos = 0, chunk_len = 0, lp = 0;
@@ -2295,6 +2318,9 @@ static void cmd_hexdump(struct shell *sh)
 		}
 	}
 
+	if (rdbytes < 0 && !sh->stop_request)
+		shmsg_err(sh, "hexdump: read error: %d\n", (int)rdbytes);
+
 	shmsg(sh, "%08lx\n", offset);
 	shell_close(fd);
 
@@ -2311,7 +2337,7 @@ static int mv_copy_delete(struct shell *sh, const char *src, const char *dst)
 	char backupbuf[256], *buf = NULL;
 	ssize_t bufsz = 4096;
 	int fd_src, fd_dst, ret = 0;
-	ssize_t rdbytes, wrbytes;
+	ssize_t rdbytes = 0, wrbytes = 0;
 
 	fd_src = shell_open(src, O_RDONLY);
 	if (fd_src < 0)
@@ -2337,8 +2363,14 @@ static int mv_copy_delete(struct shell *sh, const char *src, const char *dst)
 		}
 	}
 
+	/* a read that failed is not the end of the file: keep the source */
+	if (rdbytes < 0 && !sh->stop_request)
+		ret = -1;
+
 	shell_close(fd_src);
-	shell_close(fd_dst);
+	/* the last write-back of the copy can only fail here: keep the source */
+	if (shell_close(fd_dst) != 0)
+		ret = -1;
 
 	if (buf != backupbuf)
 		shell_free(buf);
@@ -3525,13 +3557,19 @@ fail:
 	return -2;
 }
 
-static void shell_redir_close(struct shell_redir *r)
+/* close() is where a deferred write-back of the redirected output fails */
+static int shell_redir_close(struct shell_redir *r)
 {
-	int i = 0;
+	int i = 0, ret = 0, err = 0;
 
-	for (i = 0; i < r->nfds; i++)
-		shell_close(r->fds[i]);
+	for (i = 0; i < r->nfds; i++) {
+		err = shell_close(r->fds[i]);
+		if (ret == 0)
+			ret = err;
+	}
 	r->nfds = 0;
+
+	return ret;
 }
 
 static void cmd_runapp(struct shell *sh)
@@ -3753,7 +3791,8 @@ static int shell_exec_single_cmdline(struct shell *sh)
 		/* Flush through the redirected fds, then restore and close. */
 		shmsg_flush(sh);
 		sh->io = sh->saved_io;
-		shell_redir_close(&redir);
+		if (shell_redir_close(&redir) != 0)
+			shmsg_err(sh, "write error\n");
 	}
 
 cleanup:

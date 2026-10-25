@@ -335,8 +335,10 @@ static void file_free(struct file *f)
 	kfree(f);
 }
 
-void file_put(struct file *f)
+int file_put(struct file *f)
 {
+	int ret = 0;
+
 	if (f && atomic_dec_return(&f->refc) == 0) {
 		/*
 		 * -- MASK the signal execution --
@@ -344,10 +346,12 @@ void file_put(struct file *f)
 		 */
 		thread_enter_critical(current);
 		if (f->fops->close)
-			f->fops->close(f);
+			ret = f->fops->close(f);
 		file_free(f);
 		thread_leave_critical(current);
 	}
+
+	return ret;
 }
 
 bool file_can_poll(struct file *f)
@@ -636,9 +640,8 @@ int fdesc_put(struct file_desc *d)
 		kfree(d);
 	}
 
-	file_put(f);
-
-	return freed;
+	/* a close error belongs to the caller that dropped the last reference */
+	return file_put(f);
 }
 
 /* lock is held outside */
@@ -852,9 +855,7 @@ int fdesc_close_to(struct process *proc, int fd)
 
 	spin_unlock_irqrestore(&fdt->lock, flags);
 
-	fdesc_put(d);
-
-	return 0;
+	return fdesc_put(d);
 }
 
 int fdesc_close_cloexec(struct process *proc)

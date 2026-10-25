@@ -213,7 +213,7 @@ static inline void file_get(struct file *f)
 	atomic_inc(&f->refc);
 }
 
-void file_put(struct file *f);
+int file_put(struct file *f);
 
 bool file_can_poll(struct file *f);
 
