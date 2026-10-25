@@ -19,6 +19,13 @@
  * 1. set to DTS "ree-ctx" content (CPU0 only)
  * 2. set to REE kernel entry (CPU0 w/o ree-ctx, or secondary CPUs)
  */
+bool ree_context_ready(struct percpu *pc)
+{
+	struct thread_ctx_el3 *rctx = pc->rctx;
+
+	return rctx && (rctx->pc != 0);
+}
+
 void setup_ree(void)
 {
 	unsigned long ree_entry = 0;

@@ -5,6 +5,7 @@
  */
 
 #include <mmu.h>
+#include <ree.h>
 #include <sched.h>
 #include <trace.h>
 #include <kthread.h>
@@ -32,13 +33,19 @@ static inline void fpu_trap_disable(void)
 		: : "r" (CPACR_FPEN_NO_TRAP) : "memory");
 }
 
-static void sched_idle(void *data)
+static void sched_idle(void *pc)
 {
 	for (;;) {
-	if (IS_ENABLED(CONFIG_REE)) /* ret to REE */
+#if defined(CONFIG_REE) /* ret to REE */
+		if (!ree_context_ready(pc)) {
+			asm volatile("wfi" : : : "memory");
+			continue;
+		}
+
 		smc_call(0, 0, 0, 0);
-	else
+#else
 		asm volatile("wfi; nop" : : : "memory", "cc");
+#endif
 	}
 }
 
@@ -181,7 +188,7 @@ static void sched_create_idle(struct sched_priv *sp)
 	struct sched_param p = {SCHED_PRIO_MIN};
 
 	id = kthread_create_on((void *)sched_idle,
-			NULL, sp->pc->id, "idle");
+			sp->pc, sp->pc->id, "idle");
 	if (id < 0) {
 		EMSG("kthread_create failed %d\n", id);
 		cpu_set_error();

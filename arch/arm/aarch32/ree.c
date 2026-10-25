@@ -17,6 +17,11 @@
 
 #define REE_SPSR	(SVC_MODE | IRQ_MASK | ASYNC_ABT_MASK)
 
+bool ree_context_ready(struct percpu *pc)
+{
+	return pc->rctx.thread_ctx.pc != 0;
+}
+
 /*
  * 2 ways for setting REE ctx
  * 1. set to DTS "ree-ctx" content (CPU0 only)
