@@ -48,6 +48,9 @@ struct arch_timer {
 	unsigned int nsecs_per_cycles;
 	unsigned int cycles_per_nsecs;
 	unsigned int usecs_per_cycles;
+
+	/* largest counter value cycles_to_nsecs() converts without overflow */
+	uint64_t max_cycles;
 };
 
 /*

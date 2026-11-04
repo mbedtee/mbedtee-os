@@ -40,15 +40,6 @@ static void poll_cpu(unsigned int cpu)
 	unsigned int intime = 15000, error = false;
 
 	do {
-		read_time(NULL);
-
-		/*
-		 * -- sync the time --
-		 * make sure the time is up to date
-		 * and visible to the peer CPU
-		 */
-		smp_mb();
-
 		if (cpu_online(cpu))
 			break;
 

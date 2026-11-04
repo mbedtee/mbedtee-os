@@ -16,71 +16,48 @@ struct arch_timer *ticktimer;
 
 static LIST_HEAD(timers);
 
-static struct percpu_tick {
-	/* last cycle stamp - nanoseconds precision */
-	uint64_t cycles_stamp;
-	/* total time since PoR - nanoseconds precision */
-	struct timespec time;
-} __percpu_tick[CONFIG_NR_CPUS] = {0};
-
-static inline struct percpu_tick *percpu_tick(void)
-{
-	return &__percpu_tick[percpu_id()];
-}
-
-static void sync_time(void)
-{
-	int cpu = percpu_id();
-	struct percpu_tick *pt = &__percpu_tick[cpu];
-	struct timespec *ts0 = &__percpu_tick[0].time;
-
-	if (cpu == 0)
-		pt->cycles_stamp = read_cycles();
-	else {
-		pt->time = *ts0;
-		while (timespeccmp(&pt->time, ts0, ==))
-			smp_mb(); /* CPU0 updates is visible to current CPU */
-
-		pt->time = *ts0;
-		pt->cycles_stamp = read_cycles();
-	}
-
-	read_time(NULL);
-}
-
+/*
+ * Time is the system counter converted once, never accumulated: the counter is
+ * shared by every CPU (ARM generic timer, ARM global timer, RISC-V mtime), so
+ * two CPUs reading the same value get the same time and no conversion error
+ * can build up.  read_cycles() stays the raw counter - that is the domain of
+ * the compare register (trigger_next()) and the seed source of prng().
+ */
 void read_time(struct timespec *val)
 {
-	uint64_t cycles_diff = 0;
-	uint64_t cycles_stamp = 0;
-	struct percpu_tick *pt = NULL;
-	unsigned long flags = 0;
-	struct timespec diff;
+	struct arch_timer *t = ticktimer;
+	struct timespec now;
+	uint64_t cycles = 0;
+	uint64_t secs = 0;
 
-	if (!ticktimer)
+	if (!t) {
+		if (val)
+			timespecclear(val);
 		return;
+	}
 
-	local_irq_save(flags);
+	cycles = t->read_cycles();
 
-	pt = percpu_tick();
-
-	cycles_stamp = read_cycles();
-
-	cycles_diff = sub_cycles(cycles_stamp, pt->cycles_stamp);
-	cycles_to_time(cycles_diff, &diff);
-	timespecadd(&pt->time, &diff, &pt->time);
-	pt->cycles_stamp = cycles_stamp;
+	/*
+	 * cycles_to_time() amplifies by (1 << 20), so converting a counter wider
+	 * than max_cycles (about 4.9 hours of uptime) would overflow 64 bits.
+	 * Past that point split the whole seconds out and convert the remainder.
+	 */
+	if (likely(cycles <= t->max_cycles)) {
+		cycles_to_time(cycles, &now);
+	} else {
+		secs = cycles / t->frq;
+		cycles_to_time(cycles - secs * t->frq, &now);
+		now.tv_sec = secs;
+	}
 
 	if (val)
-		*val = pt->time;
-
-	local_irq_restore(flags);
+		*val = now;
 }
 
 static int timer_suspend(void *data)
 {
 	struct arch_timer *t = NULL;
-
-	read_time(NULL);
 
 	list_for_each_entry(t, &timers, node)
 		t->disable(t);
@@ -95,7 +72,6 @@ static int timer_resume(void *data)
 	list_for_each_entry(t, &timers, node)
 		t->enable(t);
 
-	sync_time();
 	trigger_next(usecs_to_cycles(10));
 
 	return 0;
@@ -130,8 +106,6 @@ void timer_init(void)
 	 */
 	list_for_each_entry(t, &timers, node)
 		t->enable(t);
-
-	sync_time();
 }
 
 static void __init timer_calc_const(struct arch_timer *t)
@@ -139,11 +113,19 @@ static void __init timer_calc_const(struct arch_timer *t)
 	t->cycles_per_msecs = t->frq / 1000UL;
 	t->cycles_per_usecs = t->cycles_per_msecs / 1000UL;
 
-	t->cycles_per_nsecs = (1ULL << 20) * t->cycles_per_usecs / 1000UL;
+	/*
+	 * From frq directly: cycles_per_usecs is already truncated (62 for a
+	 * 62.5 MHz counter), and deriving this from it would shorten every
+	 * sub-second interval by that ratio.
+	 */
+	t->cycles_per_nsecs = (1ULL << 20) * t->frq / NANOSECS_PER_SEC;
 
 	t->nsecs_per_cycles = (1ULL << 20) * NANOSECS_PER_SEC / t->frq;
 
 	t->usecs_per_cycles = (1ULL << 20) / t->cycles_per_usecs;
+
+	/* largest counter value cycles_to_nsecs() converts without overflow */
+	t->max_cycles = ((uint64_t)-1) / t->nsecs_per_cycles;
 }
 
 static int __init timer_parse_dts(struct device_node *dn,
