@@ -819,6 +819,7 @@ void sched_suspend(struct thread_ctx *regs)
 	struct sched *s = sp->curr;
 	struct thread *t = s->thread;
 	unsigned long lastwords = regs->r[ARG_REG + 1];
+	int16_t kc = 0;
 
 	/*
 	 * has pending signals ? handle signals first
@@ -836,12 +837,21 @@ void sched_suspend(struct thread_ctx *regs)
 		return;
 	}
 
+	/*
+	 * Parking with KC at 0 lets a pending signal be delivered to the
+	 * saved kernel context; restore the level on resume, since this
+	 * path resumes in place instead of through sched_entry_init().
+	 */
+	kc = t->critical;
+
 	mutex_lock(&t->mlock);
 
 	thread_leave_critical(t);
 	s->pending = SCHED_PEND_SUSPEND;
 	t->join_q.notification = lastwords;
 	schedule();
+
+	t->critical = kc;
 }
 
 /*
