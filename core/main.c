@@ -42,11 +42,9 @@
 static void __init kern_info(void)
 {
 	struct tm t;
-	time_t sec = strtoul(BUILD_TIME_SEC, NULL, 10);
-	long nsec = strtoul(BUILD_TIME_NSEC, NULL, 10);
-	int tz_offset = tz_offset_secs(BUILD_TIME_ZONE);
+	time_t sec = BUILD_TIME_SEC + tz_offset_secs(BUILD_TIME_ZONE);
 
-	time2date(sec + tz_offset, &t);
+	time2date(sec, &t);
 
 	IMSG("Product: %s\n", PRODUCT_NAME);
 	IMSG("Version: %s\n", PRODUCT_VERSION);
@@ -60,7 +58,7 @@ static void __init kern_info(void)
 	IMSG("Build Time - %04d-%02d-%02d %02d:%02d:%02d.%03ld (UTC%s)\n",
 		t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
 		t.tm_hour, t.tm_min, t.tm_sec,
-		nsec / MICROSECS_PER_SEC, BUILD_TIME_ZONE);
+		(long)(BUILD_TIME_NSEC / MICROSECS_PER_SEC), BUILD_TIME_ZONE);
 
 	mem_info();
 }
@@ -135,9 +133,6 @@ static void init(void)
 
 static void __init early_init_once(void)
 {
-	time_t sec = strtoul(BUILD_TIME_SEC, NULL, 10);
-	long nsec = strtoul(BUILD_TIME_NSEC, NULL, 10);
-
 	assert(of_fdt_early_init() == 0);
 	assert(kmalloc_early_init() == 0);
 	assert(mem_early_init() == 0);
@@ -147,7 +142,7 @@ static void __init early_init_once(void)
 
 	timer_early_init();
 
-	set_systime(sec, nsec);
+	set_systime(BUILD_TIME_SEC, BUILD_TIME_NSEC);
 	set_systz(-tz_offset_secs(BUILD_TIME_ZONE) / 60);
 
 	console_init();

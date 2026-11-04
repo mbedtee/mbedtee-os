@@ -101,8 +101,10 @@ clean:
 $(BUILD_FILE):
 	@( printf '#ifndef _BUILD_H\n' ) > $@.tmp
 	@( printf '#define _BUILD_H\n' ) >> $@.tmp
-	@( printf '#define BUILD_TIME_SEC "%s"\n' `date +%s`) >> $@.tmp
-	@( printf '#define BUILD_TIME_NSEC "%s"\n' `date +%N`) >> $@.tmp
+	@( printf '#define BUILD_TIME_SEC %s\n' \
+		`date +%s | sed -e 's/^0*//' -e 's/^$$/0/'`) >> $@.tmp
+	@( printf '#define BUILD_TIME_NSEC %s\n' \
+		`date +%N | sed -e 's/^0*//' -e 's/^$$/0/'`) >> $@.tmp
 	@( printf '#define BUILD_TIME_ZONE "%s"\n' `date +%z`) >> $@.tmp
 	@( printf '#define BUILD_TAG "%s"\n' "$(BUILD_VERSION)") >> $@.tmp
 	@( printf '#endif\n' ) >> $@.tmp
