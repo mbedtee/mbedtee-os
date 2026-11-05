@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2019 Xing Loong <xing.xl.loong@gmail.com>
 
-menu "IPC"
+menu "Inter-process Communication"
 
 config IPC_PIPE
 	bool "Enable pipe()"

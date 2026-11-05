@@ -75,6 +75,8 @@ config OS_ADDR
 	help
 		Configure the OS destination link address.
 
+source "core/elf/Kconfig"
+
 choice
 	prompt "Kernel Heap Allocator"
 	default KMALLOC_SLAB
@@ -105,6 +107,26 @@ config KMALLOC_BITMAP_BUDDY
 
 endchoice
 
-source "core/elf/Kconfig"
+menu "I/O Multiplexing"
+
+config POLL
+	bool "Enable poll(), select() and pselect()"
+	default y
+	help
+		Enable the I/O multiplexing calls. select() and pselect() are
+		built on poll(), so one switch covers all three.
+		- Kernel: do_syscall_poll() and do_syscall_select().
+		- Userspace: the poll, select and pselect wrappers.
+
+config EPOLL
+	bool "Enable epoll"
+	depends on SYSCALL && TMPFS
+	help
+		Enable epoll support.
+		Requires the userspace syscall layer and tmpfs (epoll uses tfs nodes).
+
+endmenu
+
+source "core/ipc/Kconfig"
 
 endmenu

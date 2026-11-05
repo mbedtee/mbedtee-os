@@ -12,25 +12,6 @@ config FS
 
 if FS
 
-menu "I/O Multiplexing"
-
-config POLL
-	bool "Enable poll()"
-	default y
-	help
-		Enable poll() support.
-		- Kernel: provides poll() implementation (and do_syscall_poll backend).
-		- Userspace: enables the poll syscall wrapper and libc API.
-
-config EPOLL
-	bool "Enable epoll"
-	depends on SYSCALL && TMPFS
-	help
-		Enable epoll support.
-		Requires the userspace syscall layer and tmpfs (epoll uses tfs nodes).
-
-endmenu
-
 config DEVFS
 	bool "Support the devfs file system"
 	default y
