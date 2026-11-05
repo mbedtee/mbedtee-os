@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <page.h>
 #include <string.h>
 
 #include <eventfd.h>
@@ -158,7 +159,7 @@ static int eventfd_fstat(struct file *filp, struct stat *st)
 
 	st->st_mode = S_IFIFO;
 	st->st_size = used;
-	st->st_blksize = 0;
+	st->st_blksize = PAGE_SIZE;
 	st->st_blocks = 0;
 	st->st_atime = 0;
 	st->st_mtime = 0;

@@ -28,12 +28,12 @@ extern "C" {
 
 #define PROCESS_ENTRY_LEN (64)
 
-/* 32 ~ 8192 */
+/* 32 ~ 4096 */
 #define PROCESS_THREAD_MAX (sched_idx_max)
 
-/* 512 ~ (memsize in MB * 64) */
-#define PROCESS_FD_MAX ((mem_size >> 14) > NUMFD_PER_POOL ? \
-			(mem_size >> 14) : NUMFD_PER_POOL)
+#define PROCESS_FD_MAX (NUMFD_PER_POOL * 4)
+
+#define PROCESS_TIMER_MAX (64)
 
 struct argv {
 	int argc;
@@ -123,6 +123,9 @@ struct process {
 	/* Libc current heap residue size */
 	unsigned long heap_residue;
 
+	/* what this process may hold, see struct mem_account */
+	struct mem_account *acct;
+
 	/* wait queue for process-wide waiters */
 	struct waitqueue wq;
 
@@ -210,6 +213,13 @@ static inline int process_run(const char *name, char * const *argv)
 static inline int __process_create(struct process_config *c, char * const *argv)
 { return -ENOTSUP; }
 static inline void process_destroy(struct process *proc) { }
+#endif
+
+/* report every process's budget, for /debug/mem */
+#if defined(CONFIG_USER)
+void process_mem_info(struct debugfs_file *d);
+#else
+static inline void process_mem_info(struct debugfs_file *d) { }
 #endif
 
 #ifdef __cplusplus

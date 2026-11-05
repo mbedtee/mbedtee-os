@@ -274,6 +274,9 @@ static void pthread_destroy_work(struct work *w)
 
 		kfree(t->brstack);
 
+		/* what the thread holds in pages goes back to the budget */
+		mem_acct_uncharge(proc->acct, t->kstack_size >> PAGE_SHIFT);
+
 		thread_free(t);
 
 		process_put(proc);
@@ -296,6 +299,7 @@ void pthread_destroy(struct thread *t)
 	pthread_free_usp(t);
 	pthread_free_tuser(t);
 	sigt_free(t);
+	mem_acct_uncharge(proc->acct, t->kstack_size >> PAGE_SHIFT);
 	thread_free(t);
 }
 
@@ -370,6 +374,13 @@ int pthread_kcreate(struct process *proc,
 	t = thread_alloc(kstack_size);
 	if (!t)
 		return -ENOMEM;
+
+	/* the kernel stack is never mapped, so the thread pays for it */
+	ret = mem_acct_charge(proc->acct, kstack_size >> PAGE_SHIFT);
+	if (ret != 0) {
+		thread_free(t);
+		return ret;
+	}
 
 	/*
 	 * init the basic thread info

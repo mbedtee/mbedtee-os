@@ -314,8 +314,8 @@ static int process_config_validate(char *c, int size, TEE_UUID *uuid)
 		goto out;
 	}
 
-	if (strlen_of(c, "heap_size", eoc) == 0) {
-		EMSG("invalid heap_size\n");
+	if (strlen_of(c, "mem_quota", eoc) == 0) {
+		EMSG("invalid mem_quota\n");
 		goto out;
 	}
 
@@ -476,7 +476,7 @@ static int get_ta_property(struct process_config *c, const char *name, struct pr
 	} else if (strcmp(name, GPD_TA_DATASIZE) == 0) {
 		p->type = PROP_TYPE_U32;
 		strlcpy(p->name, GPD_TA_DATASIZE, PROP_SIZE_MAX);
-		memcpy(p->data, &c->heap_size, sizeof(uint32_t));
+		memcpy(p->data, &c->mem_quota, sizeof(uint32_t));
 	} else if (strcmp(name, GPD_TA_STACKSIZE) == 0) {
 		p->type = PROP_TYPE_U32;
 		strlcpy(p->name, GPD_TA_STACKSIZE, PROP_SIZE_MAX);
@@ -582,9 +582,9 @@ int process_config_set(char *config, size_t size, bool privilege)
 	str = strstr_of(config, "inst_keepalive");
 	if (str)
 		c->inst_keepalive = strtoul(str, NULL, 0);
-	str = strstr_of(config, "heap_size");
+	str = strstr_of(config, "mem_quota");
 	if (str)
-		c->heap_size = strtoul(str, NULL, 0);
+		c->mem_quota = strtoul(str, NULL, 0);
 	str = strstr_of(config, "stack_size");
 	if (str)
 		c->ustack_size = strtoul(str, NULL, 0);
@@ -655,8 +655,8 @@ int process_config_set(char *config, size_t size, bool privilege)
 	}
 
 	DMSG("%s@%s\n", c->name, c->path);
-	DMSG("stack %d, heap %ld single_instance %d version: %s\n",
-		c->ustack_size, c->heap_size, c->single_instance, c->version);
+	DMSG("stack %d, mem_quota %lu single_instance %d version: %s\n",
+		c->ustack_size, c->mem_quota, c->single_instance, c->version);
 
 	/*kdump("uuid", &uuid, 16);*/
 

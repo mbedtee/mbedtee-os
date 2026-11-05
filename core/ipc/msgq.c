@@ -67,6 +67,8 @@ struct msgq_fnode {
 	struct mq_attr attr;
 	struct list_head msgs;
 	struct list_head fds;
+	/* the budget of the process that created the queue */
+	struct mem_account *acct;
 	struct waitqueue wq_wr;
 	struct waitqueue wq_rd;
 	struct sigevent evp;
@@ -106,24 +108,39 @@ static struct tfs_node *msgq_alloc_node(void)
 	INIT_LIST_HEAD(&msgn->fds);
 	waitqueue_init(&msgn->wq_rd);
 	waitqueue_init(&msgn->wq_wr);
+	msgn->acct = mem_acct_get(current->proc->acct);
+
+	/* the object itself is a page of kernel memory, kept until it goes */
+	if (mem_acct_charge(msgn->acct, 1) != 0) {
+		mem_acct_put(msgn->acct);
+		kfree(msgn);
+		return NULL;
+	}
 
 	return &msgn->node;
 }
 
-static void msgq_free_msg(struct msg *m)
+static void msgq_free_msg(struct mem_account *acct, struct msg *m)
 {
 	struct msg_block *mb = NULL, *next = NULL;
+	size_t pages = 0;
 
-	if (m) {
-		mb = m->blks;
-		kfree(m);
+	if (!m)
+		return;
 
-		while (mb) {
-			next = mb->next;
-			kfree(mb);
-			mb = next;
-		}
+	/* one page was charged for the head, and one for every block */
+	pages = 1;
+	mb = m->blks;
+	kfree(m);
+
+	while (mb) {
+		next = mb->next;
+		kfree(mb);
+		mb = next;
+		pages++;
 	}
+
+	mem_acct_uncharge(acct, pages);
 }
 
 static void msgq_free_node(struct tfs_node *n)
@@ -134,7 +151,7 @@ static void msgq_free_node(struct tfs_node *n)
 
 	list_for_each_entry_safe(m, _m, &msgn->msgs, node) {
 		list_del(&m->node);
-		msgq_free_msg(m);
+		msgq_free_msg(msgn->acct, m);
 	}
 
 	list_for_each_entry_safe(f, _f, &msgn->fds, node) {
@@ -143,6 +160,8 @@ static void msgq_free_node(struct tfs_node *n)
 		kfree(f);
 	}
 
+	mem_acct_uncharge(msgn->acct, 1);
+	mem_acct_put(msgn->acct);
 	kfree(msgn);
 }
 
@@ -256,26 +275,37 @@ static void evp_notify(struct msgq_fnode *msgn)
 }
 
 
-static struct msg *msgq_alloc_msg(size_t msg_len)
+static struct msg *msgq_alloc_msg(struct mem_account *acct, size_t msg_len)
 {
 	struct msg *m = NULL;
 	struct msg_block *mb = NULL, **prev = NULL;
 	size_t nrbytes = 0;
 
+	/* the head of a message is one page of pool, charged as it is taken */
+	if (mem_acct_charge(acct, 1) != 0)
+		return NULL;
+
 	nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*m));
 	m = kmalloc(nrbytes + sizeof(*m));
-	if (!m)
+	if (!m) {
+		mem_acct_uncharge(acct, 1);
 		return NULL;
+	}
 
 	m->blks = NULL;
 	prev = &m->blks;
 	msg_len -= nrbytes;
 
 	while (msg_len != 0) {
+		if (mem_acct_charge(acct, 1) != 0)
+			goto out;
+
 		nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*mb));
 		mb = kmalloc(nrbytes + sizeof(*mb));
-		if (!mb)
+		if (!mb) {
+			mem_acct_uncharge(acct, 1);
 			goto out;
+		}
 		mb->next = NULL;
 		*prev = mb;
 		prev = &mb->next;
@@ -285,7 +315,7 @@ static struct msg *msgq_alloc_msg(size_t msg_len)
 	return m;
 
 out:
-	msgq_free_msg(m);
+	msgq_free_msg(acct, m);
 	return NULL;
 }
 
@@ -403,7 +433,7 @@ int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
 		goto outf;
 	}
 
-	m = msgq_alloc_msg(msg_len);
+	m = msgq_alloc_msg(msgn->acct, msg_len);
 	if (!m) {
 		ret = -ENOMEM;
 		goto outf;
@@ -440,7 +470,7 @@ out:
 	tfs_unlock_node(n);
 	wakeup(&msgn->wq_rd);
 	if (ret != 0)
-		msgq_free_msg(m);
+		msgq_free_msg(msgn->acct, m);
 outf:
 	fdesc_put(d);
 	return ret;
@@ -566,7 +596,7 @@ ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr,
 	ret = m->size;
 	if (msg_prio)
 		*msg_prio = m->prio;
-	msgq_free_msg(m);
+	msgq_free_msg(msgn->acct, m);
 	goto outw;
 
 out:
@@ -927,7 +957,7 @@ static struct tfs msgq_tfs = {
 static struct file_system msgq_fs = {
 	/* based on the tmpfs */
 	.name = "msgq",
-	.mnt = {MSGQ_FS_MOUNT, 0, 0},
+	.mnt = {.path = MSGQ_FS_MOUNT},
 	TFS_FS_OPS(&msgq_fops, &msgq_tfs),
 };
 

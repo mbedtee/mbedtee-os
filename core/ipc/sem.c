@@ -20,6 +20,7 @@
 #include <init.h>
 #include <thread.h>
 #include <kmalloc.h>
+#include <mem.h>
 #include <mutex.h>
 #include <spinlock.h>
 #include <ksignal.h>
@@ -43,6 +44,7 @@ struct sem_obj {
 struct sem_fnode {
 	struct tfs_node node;
 	struct sem_obj obj;
+	struct mem_account *acct;
 };
 
 #define sem_fnode_of(n) container_of(n, struct sem_fnode, node)
@@ -56,6 +58,9 @@ struct sem_handle {
 	struct tfs *fs;
 	struct tfs_node *node; /* named: node ref held while external ref exists */
 	struct list_head gnode;
+
+	/* what the handle is charged to, see struct mem_account */
+	struct mem_account *acct;
 	pid_t owner; /* process that opened it; handles die with their process */
 };
 
@@ -127,6 +132,9 @@ static void sem_handle_free(struct sem_handle *h)
 		kfree(h->obj);
 	}
 
+	mem_acct_uncharge(h->acct, 1);
+	mem_acct_put(h->acct);
+
 	kfree(h);
 }
 
@@ -149,32 +157,33 @@ static void sem_handle_put(struct sem_handle *h)
 		sem_handle_free(h);
 }
 
-static struct sem_handle *sem_handle_alloc_unnamed(unsigned int value)
+/*
+ * A handle and the page it is charged for: what holding a semaphore costs its
+ * owner. @n is the node behind a named one, and there is none for an unnamed
+ * one, so @n also says which it is.
+ */
+static struct sem_handle *sem_handle_alloc(struct sem_obj *obj,
+		struct tfs *fs, struct tfs_node *n)
 {
 	unsigned long flags = 0;
-	struct sem_handle *h = NULL;
-	struct sem_obj *o = NULL;
+	struct sem_handle *h = kzalloc(sizeof(*h));
 
-	h = kzalloc(sizeof(*h));
-	o = kzalloc(sizeof(*o));
-	if (!h || !o) {
+	if (!h)
+		return NULL;
+
+	h->acct = mem_acct_get(current->proc->acct);
+	if (mem_acct_charge(h->acct, 1) != 0) {
+		mem_acct_put(h->acct);
 		kfree(h);
-		kfree(o);
 		return NULL;
 	}
 
-	mutex_init(&o->lock);
-	waitqueue_init(&o->wq);
-	o->value = value;
-	o->waiters = 0;
-
 	h->magic = SEM_HANDLE_MAGIC;
-	h->named = false;
-	h->closing = false;
+	h->named = (n != NULL);
 	h->refc = 1;
-	h->obj = o;
-	h->fs = NULL;
-	h->node = NULL;
+	h->obj = obj;
+	h->fs = fs;
+	h->node = n;
 	h->owner = current->proc->id;
 	INIT_LIST_HEAD(&h->gnode);
 
@@ -185,28 +194,21 @@ static struct sem_handle *sem_handle_alloc_unnamed(unsigned int value)
 	return h;
 }
 
-static struct sem_handle *sem_handle_alloc_named(struct tfs *fs, struct tfs_node *n)
+static struct sem_handle *sem_handle_alloc_unnamed(unsigned int value)
 {
-	unsigned long flags = 0;
+	struct sem_obj *o = kzalloc(sizeof(*o));
 	struct sem_handle *h = NULL;
 
-	h = kzalloc(sizeof(*h));
-	if (!h)
+	if (!o)
 		return NULL;
 
-	h->magic = SEM_HANDLE_MAGIC;
-	h->named = true;
-	h->closing = false;
-	h->refc = 1;
-	h->obj = &sem_fnode_of(n)->obj;
-	h->fs = fs;
-	h->node = n;
-	h->owner = current->proc->id;
-	INIT_LIST_HEAD(&h->gnode);
+	mutex_init(&o->lock);
+	waitqueue_init(&o->wq);
+	o->value = value;
 
-	spin_lock_irqsave(&sem_handles_lock, flags);
-	list_add_tail(&h->gnode, &sem_handles);
-	spin_unlock_irqrestore(&sem_handles_lock, flags);
+	h = sem_handle_alloc(o, NULL, NULL);
+	if (!h)
+		kfree(o);
 
 	return h;
 }
@@ -553,7 +555,7 @@ static int sem_open_into(sem_t *sem, const char *name,
 		sn->obj.waiters = 0;
 	}
 
-	h = sem_handle_alloc_named(fs, n);
+	h = sem_handle_alloc(&sem_fnode_of(n)->obj, fs, n);
 	if (!h) {
 		if (sn) /* corresponding to creation flow */
 			n->refc--;
@@ -655,6 +657,15 @@ static struct tfs_node *sem_alloc_node(void)
 	sn->obj.value = 0;
 	sn->obj.waiters = 0;
 
+	/* the object itself is a page of kernel memory, kept until it goes */
+	sn->acct = mem_acct_get(current->proc->acct);
+	if (mem_acct_charge(sn->acct, 1) != 0) {
+		mem_acct_put(sn->acct);
+		mutex_destroy(&sn->obj.lock);
+		kfree(sn);
+		return NULL;
+	}
+
 	return &sn->node;
 }
 
@@ -664,6 +675,8 @@ static void sem_free_node(struct tfs_node *n)
 
 	mutex_destroy(&sn->obj.lock);
 
+	mem_acct_uncharge(sn->acct, 1);
+	mem_acct_put(sn->acct);
 	kfree(sn);
 }
 
@@ -765,7 +778,7 @@ static const struct file_operations sem_fops = {
 
 static struct file_system sem_fs = {
 	.name = "sema",
-	.mnt = {SEM_FS_MOUNT, 0, 0},
+	.mnt = {.path = SEM_FS_MOUNT},
 	TFS_FS_OPS(&sem_fops, &sem_tfs),
 };
 

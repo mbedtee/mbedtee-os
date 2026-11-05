@@ -25,6 +25,8 @@ struct shm_fnode {
 	struct list_head pages; /* page list */
 	size_t filesize;	/* real size */
 	size_t nr_pages; /* page aligned size */
+
+	struct mem_account *acct;
 	/*
 	 * Resume hint for sequential I/O: the page holding hint_off, so a
 	 * forward read/write does not walk the list from the head every time.
@@ -40,6 +42,7 @@ struct shm_fnode {
 static void shm_trunc_node(struct shm_fnode *fn)
 {
 	pages_list_free(&fn->pages, fn->nr_pages);
+	mem_acct_uncharge(fn->acct, fn->nr_pages);
 	fn->filesize = 0;
 	fn->nr_pages = 0;
 	fn->hint_page = NULL;
@@ -71,6 +74,14 @@ static struct tfs_node *shm_alloc_node(void)
 		return NULL;
 
 	INIT_LIST_HEAD(&fn->pages);
+	fn->acct = mem_acct_get(current->proc->acct);
+
+	/* the object itself is a page of kernel memory, kept until it goes */
+	if (mem_acct_charge(fn->acct, 1) != 0) {
+		mem_acct_put(fn->acct);
+		kfree(fn);
+		return NULL;
+	}
 
 	return &fn->node;
 }
@@ -80,6 +91,8 @@ static void shm_free_node(struct tfs_node *n)
 	struct shm_fnode *fn = shm_fnode_of(n);
 
 	shm_trunc_node(fn);
+	mem_acct_uncharge(fn->acct, 1);
+	mem_acct_put(fn->acct);
 	kfree(fn);
 }
 
@@ -206,10 +219,19 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 
 	/* allocate pages to cover [0, (*pos) + cnt] */
 	total = roundup((*pos) + cnt, PAGE_SIZE) >> PAGE_SHIFT;
+	/* the file's pages are never mapped on its behalf, so it pays for them */
 	if (total > fn->nr_pages) {
 		newpages = total - fn->nr_pages;
+
+		ret = mem_acct_charge(fn->acct, newpages);
+		if (ret != 0) {
+			tfs_unlock_node(n);
+			return ret;
+		}
+
 		ret = pages_list_alloc(&fn->pages, newpages);
 		if (ret != 0) {
+			mem_acct_uncharge(fn->acct, newpages);
 			tfs_unlock_node(n);
 			return ret;
 		}
@@ -263,6 +285,9 @@ out:
 	} else {
 		if (newpages != 0) {
 			pages_list_free(&fn->pages, newpages);
+			mem_acct_uncharge(fn->acct, newpages);
+			/* the pages are gone with the count that named them */
+			fn->nr_pages -= newpages;
 			fn->hint_page = NULL;
 		}
 	}
@@ -405,16 +430,23 @@ static int shm_ftruncate(struct file *f, off_t length)
 		fn->filesize = length;
 		if (fn->nr_pages > needed) {
 			pages_list_free(&fn->pages, fn->nr_pages - needed);
+			mem_acct_uncharge(fn->acct, fn->nr_pages - needed);
 			fn->nr_pages = needed;
 			fn->hint_page = NULL;
 		}
 	} else {
 		/* extend pages */
 		if (needed > fn->nr_pages) {
-			ret = pages_list_alloc(&fn->pages,
-					needed - fn->nr_pages);
+			ret = mem_acct_charge(fn->acct, needed - fn->nr_pages);
 			if (ret != 0)
 				goto out;
+
+			ret = pages_list_alloc(&fn->pages,
+					needed - fn->nr_pages);
+			if (ret != 0) {
+				mem_acct_uncharge(fn->acct, needed - fn->nr_pages);
+				goto out;
+			}
 			fn->nr_pages = needed;
 		}
 		fn->filesize = length;
@@ -440,8 +472,8 @@ static int shm_fstat(struct file *f, struct stat *st)
 
 	if (n->attr & TFS_ATTR_DIR) {
 		st->st_blocks = 1;
-		st->st_size = sizeof(struct tfs_node);
-		st->st_blksize = st->st_size;
+		st->st_size = 0;
+		st->st_blksize = PAGE_SIZE;
 	} else {
 		st->st_blocks = fn->nr_pages;
 		st->st_size = fn->filesize;
@@ -483,7 +515,7 @@ static struct tfs shm_tfs = {
 static struct file_system shm_fs = {
 	/* based on the tmpfs */
 	.name = "shm",
-	.mnt = {"/shm", 0, 0},
+	.mnt = {.path = "/shm"},
 	TFS_FS_OPS(&shm_fops, &shm_tfs),
 };
 

@@ -1342,7 +1342,7 @@ static void sched_event(struct tevent *e)
 /*
  * #sched_idx_max is calculated from mem_size(),
  * each MB can have 32 sched entities, the limited
- * range is (32 <= sched_idx_max <= 8192)
+ * range is (32 <= sched_idx_max <= 4096)
  */
 unsigned int sched_idx_max = 128;
 static void __init sched_gd_init(void)
@@ -1356,7 +1356,7 @@ static void __init sched_gd_init(void)
 	INIT_LIST_HEAD(&gd->idle_cpus);
 
 	sched_idx_max = (rounddown2pow(mem_size) >> 20) * 32;
-	sched_idx_max = min(sched_idx_max, 8192u);
+	sched_idx_max = min(sched_idx_max, 4096u);
 
 	gd->scheds = kzalloc(SCHED_ID_END * sizeof(struct sched *));
 

@@ -243,6 +243,10 @@ int map(struct pt_struct *pt, unsigned long pa, void *_va,
 		return -EINVAL;
 	}
 
+	ret = mem_acct_charge(pt->proc->acct, size >> PAGE_SHIFT);
+	if (ret != 0)
+		return ret;
+
 	while (size != 0) {
 		if (is_kern == user_addr(va)) {
 			ret = -EACCES;
@@ -320,8 +324,10 @@ int map(struct pt_struct *pt, unsigned long pa, void *_va,
 	}
 
 out:
-	if (ret != 0)
+	if (ret != 0) {
 		unmap(pt, (void *)va_start, va - va_start);
+		mem_acct_uncharge(pt->proc->acct, size >> PAGE_SHIFT);
+	}
 	return ret;
 }
 
@@ -338,6 +344,8 @@ void unmap(struct pt_struct *pt, void *_va, unsigned long size)
 		EMSG("va/size isn't page-aligned\n");
 		return;
 	}
+
+	mem_acct_uncharge(pt->proc->acct, size >> PAGE_SHIFT);
 
 	while (size != 0) {
 		if ((size < SECTION_SIZE) ||

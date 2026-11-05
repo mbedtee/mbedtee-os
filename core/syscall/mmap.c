@@ -8,6 +8,7 @@
 #include <trace.h>
 #include <device.h>
 #include <thread.h>
+#include <mem.h>
 #include <uaccess.h>
 #include <kmalloc.h>
 #include <fs.h>
@@ -54,6 +55,8 @@ static void vm_put(struct process *proc, struct vm_struct *vm)
 		vm->vm_ops->munmap(vm);
 		vma_free(proc->vm, vm->va);
 		fdesc_put(vm->fdesc);
+		/* the page charged for this mapping in vm_mmap() */
+		mem_acct_uncharge(proc->acct, 1);
 		kfree(vm);
 	}
 }
@@ -121,6 +124,7 @@ void *vm_mmap(void *addr, size_t length, int prot,
 {
 	void *va = NULL;
 	long kprot = 0, ret = 0, oflags = 0;
+	bool charged = false;
 	struct file_desc *d = NULL;
 	struct vm_struct *vm = NULL;
 	struct process *proc = current->proc;
@@ -168,6 +172,12 @@ void *vm_mmap(void *addr, size_t length, int prot,
 		goto out;
 	}
 
+	/* a mapping's page table is never mapped, so it is paid for here */
+	ret = mem_acct_charge(proc->acct, 1);
+	if (ret != 0)
+		goto out;
+	charged = true;
+
 	vm = kzalloc(sizeof(struct vm_struct));
 	if (!vm) {
 		ret = -ENOMEM;
@@ -201,6 +211,10 @@ void *vm_mmap(void *addr, size_t length, int prot,
 
 out:
 	vma_free(proc->vm, va);
+
+	if (charged)
+		mem_acct_uncharge(proc->acct, 1);
+
 	kfree(vm);
 	fdesc_put(d);
 	return ERR_PTR(ret);

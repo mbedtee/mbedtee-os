@@ -301,7 +301,7 @@ long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
 	if (!ufds)
 		return -EINVAL;
 
-	if (nfds >= PROCESS_FD_MAX)
+	if (nfds > PROCESS_FD_MAX)
 		return -EINVAL;
 
 	ret = poll_initwait(nfds, ufds, &pq, false);
@@ -344,7 +344,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timemsecs)
 	if (!fds)
 		return -EINVAL;
 
-	if (nfds >= PROCESS_FD_MAX)
+	if (nfds > PROCESS_FD_MAX)
 		return -EINVAL;
 
 	ret = poll_initwait(nfds, fds, &pq, true);

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <page.h>
 #include <string.h>
 #include <file.h>
 #include <fcntl.h>
@@ -24,6 +25,9 @@
 /* Keep the buffer modest; enough for typical small IO and tests. */
 #define PIPE_CAPACITY (4096)
 
+/* what a pipe holds in pages, whatever the page size is */
+#define PIPE_PAGES ((PIPE_CAPACITY + PAGE_SIZE - 1) / PAGE_SIZE)
+
 struct pipe_core {
 	struct mutex lock;
 	struct waitqueue wq_rd;
@@ -35,6 +39,9 @@ struct pipe_core {
 
 	unsigned int readers;
 	unsigned int writers;
+
+	/* the budget of the process that created the pipe */
+	struct mem_account *acct;
 
 	unsigned char *buf;
 };
@@ -274,6 +281,8 @@ static int pipe_close(struct file *filp)
 
 	if (do_free) {
 		kfree(pc->buf);
+		mem_acct_uncharge(pc->acct, PIPE_PAGES);
+		mem_acct_put(pc->acct);
 		kfree(pc);
 	}
 
@@ -357,6 +366,7 @@ static const struct file_operations pipe_fops = {
 int sys_pipe2(int pipefd[2], int flags)
 {
 	int ret = -1;
+	bool charged = false;
 	struct pipe_core *pc = NULL;
 	struct pipe_end *rd_end = NULL;
 	struct pipe_end *wr_end = NULL;
@@ -380,10 +390,17 @@ int sys_pipe2(int pipefd[2], int flags)
 	if (!pc)
 		return -ENOMEM;
 
+	/* the ring is pool memory that is never mapped, paid by its creator */
+	pc->acct = mem_acct_get(current->proc->acct);
+	ret = mem_acct_charge(pc->acct, PIPE_PAGES);
+	if (ret != 0)
+		goto out;
+	charged = true;
+
 	pc->buf = kzalloc(PIPE_CAPACITY);
 	if (!pc->buf) {
-		kfree(pc);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	mutex_init(&pc->lock);
@@ -427,6 +444,11 @@ out:
 
 	if (wr_desc)
 		fdesc_free(wr_desc);
+
+	if (charged)
+		mem_acct_uncharge(pc->acct, PIPE_PAGES);
+
+	mem_acct_put(pc->acct);
 
 	kfree(rd_end);
 	kfree(wr_end);

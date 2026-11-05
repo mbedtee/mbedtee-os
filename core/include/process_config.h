@@ -48,8 +48,13 @@ struct process_config {
 	/* TA's ipc access control list*/
 	char *ipc_acl;
 
-	/* Heap size of the process */
-	unsigned long heap_size;
+	/*
+	 * Memory budget of the process, in bytes, and it must be there: this is
+	 * what the process may map while it runs - its heap, its thread stacks,
+	 * whatever it asks mmap() for. The image it and its libc are loaded
+	 * from is not part of it, see mem_acct_set_budget().
+	 */
+	unsigned long mem_quota;
 	/* Stack size of the thread in this process */
 	unsigned int ustack_size;
 	/* single instance - true or false */

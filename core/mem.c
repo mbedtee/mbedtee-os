@@ -27,6 +27,38 @@ static const char * const memtypes[] = {
 size_t mem_size;
 unsigned long mem_base;
 
+/*
+ * A memory account: the pages some owner is charged for. Shared by the process
+ * that made it and by every object the process can outlive into, so a shared
+ * file, a queue or a pipe keeps being accounted for even when the creator is
+ * gone.
+ */
+struct mem_account *mem_acct_alloc(unsigned int limit)
+{
+	struct mem_account *acct = kzalloc(sizeof(*acct));
+
+	if (!acct)
+		return NULL;
+
+	acct->refc = ATOMIC_INIT(1);
+	acct->limit = limit;
+
+	return acct;
+}
+
+struct mem_account *mem_acct_get(struct mem_account *acct)
+{
+	atomic_inc(&acct->refc);
+
+	return acct;
+}
+
+void mem_acct_put(struct mem_account *acct)
+{
+	if (atomic_dec_return(&acct->refc) == 0)
+		kfree(acct);
+}
+
 static inline int __init mem_mapping(void)
 {
 	int ret = 0;
@@ -298,6 +330,7 @@ static int mem_debugfs_info(struct debugfs_file *d)
 	/* collects the memory related information */
 	kmalloc_info(d);
 	page_info(d);
+	process_mem_info(d);
 	kvma_info(d);
 
 	return 0;

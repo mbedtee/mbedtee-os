@@ -272,6 +272,10 @@ static int epoll_add(struct epoll_fnode *epfn,
 	if (!file_can_poll(d->file))
 		return -EPERM;
 
+	/* an instance watches at most as many fds as a process may hold */
+	if (epfn->refc >= PROCESS_FD_MAX)
+		return -ENOSPC;
+
 	ei = kmalloc(sizeof(*ei));
 	if (!ei)
 		return -ENOMEM;
@@ -579,16 +583,15 @@ static int epoll_close(struct file *f)
 static int epoll_fstat(struct file *f, struct stat *st)
 {
 	struct tfs_node *n = f->fs_priv;
-	struct epoll_fnode *epfn = epoll_fnode_of(n);
 
 	if (!st)
 		return -EINVAL;
 
 	tfs_lock_node(n);
 
-	st->st_size = epfn->refc;
-	st->st_blksize = 1;
-	st->st_blocks = epfn->refc;
+	st->st_size = 0;
+	st->st_blksize = PAGE_SIZE;
+	st->st_blocks = 0;
 	tfs_fill_stat(n, st);
 
 	tfs_unlock_node(n);
@@ -614,7 +617,7 @@ static struct tfs epoll_tfs = {
 static struct file_system epoll_fs = {
 	/* based on the tmpfs */
 	.name = "epoll",
-	.mnt = {"/epoll", 0, 0},
+	.mnt = {.path = "/epoll"},
 	TFS_FS_OPS(&epoll_fops, &epoll_tfs),
 };
 

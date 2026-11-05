@@ -349,6 +349,31 @@ static inline intptr_t _timer_rbadd_cmp(
 		rb_entry_of(ref, struct utimer, node)->id ? -1 : 1;
 }
 
+/*
+ * A timer is a small, process-local object that dies with its process, so the
+ * cap is a policy limit and not a memory one: 64 is well below what the page
+ * account would allow, and charging pages here would only raise it while
+ * adding bookkeeping. The list is bounded by the cap, so the walk is short.
+ */
+static bool timer_full(struct process *p)
+{
+	struct utimer *t = NULL;
+	unsigned long flags = 0;
+	int nr = 0;
+	bool full = false;
+
+	spin_lock_irqsave(&tlock, flags);
+	list_for_each_entry(t, &p->utimers, pnode) {
+		if (++nr >= PROCESS_TIMER_MAX) {
+			full = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&tlock, flags);
+
+	return full;
+}
+
 int timer_create(clockid_t clockid, struct sigevent *evp,
 	timer_t *timerid)
 {
@@ -361,6 +386,9 @@ int timer_create(clockid_t clockid, struct sigevent *evp,
 	if ((clockid != CLOCK_MONOTONIC) &&
 		(clockid != CLOCK_REALTIME))
 		return -EINVAL;
+
+	if (timer_full(curr->proc))
+		return -EAGAIN;
 
 	t = kzalloc(sizeof(*t));
 	if (!t)

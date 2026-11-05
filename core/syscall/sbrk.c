@@ -47,9 +47,6 @@ static int sbrk_pages_alloc(struct list_head *head,
 
 int sbrk_init(struct process *proc)
 {
-	if (!proc || proc->c->heap_size == 0)
-		return -EINVAL;
-
 	INIT_LIST_HEAD(&proc->heap_pages);
 	proc->heap_residue = 0;
 	proc->heap_current = USER_HEAP_VA(proc);
@@ -72,10 +69,10 @@ long sbrk_incr(long incr)
 	mutex_lock(&p->mlock);
 
 	if (incr > 0) {
+		/* the budget is charged per page further down */
 		if ((p->heap_current - USER_HEAP_VA(p) + incr) >
-				min(p->c->heap_size, USER_HEAP_SIZE)) {
-			EMSG("heap size limitation for %s - 0x%lx\n",
-				p->c->name, (long)p->c->heap_size);
+				USER_HEAP_SIZE) {
+			EMSG("heap size limitation for %s\n", p->c->name);
 			ret = -ENOMEM;
 			goto out;
 		}

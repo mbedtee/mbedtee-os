@@ -31,6 +31,38 @@
 SPIN_LOCK(__plock);
 LIST_HEAD(__procs);
 
+/*
+ * Report how much of its budget each process is using, in pages.
+ */
+void process_mem_info(struct debugfs_file *d)
+{
+	struct process *p = NULL;
+	unsigned long flags = 0;
+	unsigned int quota = 0, inuse = 0;
+
+	debugfs_printf(d, "\nprocess mem quota (pages):\n");
+
+	spin_lock_irqsave(&__plock, flags);
+	list_for_each_entry(p, &__procs, node) {
+		if (p->acct->limit == MEM_ACCT_UNLIMITED) {
+			debugfs_printf(d, "%s(%04d): %d/all pages\n", p->c->name,
+				p->id, atomic_read(&p->acct->pages));
+			continue;
+		}
+
+		/*
+		 * What the process spends of its budget comes first; what it took
+		 * to exist sits outside of it (mem_acct_set_budget()) and only
+		 * goes away when the process is destroyed.
+		 */
+		quota = p->acct->limit - p->acct->base;
+		inuse = atomic_read(&p->acct->pages) - p->acct->base;
+		debugfs_printf(d, "%s(%04d): %u/%u pages (image %u)\n",
+			p->c->name, p->id, inuse, quota, p->acct->base);
+	}
+	spin_unlock_irqrestore(&__plock, flags);
+}
+
 static void process_cleanup_run(struct process *p)
 {
 	cleanup_func_t func = NULL;
@@ -322,6 +354,7 @@ static void __process_destroy(struct process *proc)
 	process_orphan_children(proc);
 
 	sched_free_id(proc->id);
+	mem_acct_put(proc->acct);
 	kfree(proc);
 }
 
@@ -509,6 +542,14 @@ int __process_create(struct process_config *c, char * const *argv)
 		return -ENOMEM;
 
 	proc->c = c;
+
+	/* nothing is refused while the process is being built */
+	proc->acct = mem_acct_alloc(MEM_ACCT_UNLIMITED);
+	if (!proc->acct) {
+		kfree(proc);
+		return -ENOMEM;
+	}
+
 	INIT_LIST_HEAD(&proc->threads);
 	INIT_LIST_HEAD(&proc->mmaps);
 	INIT_LIST_HEAD(&proc->utimers);
@@ -574,6 +615,15 @@ int __process_create(struct process_config *c, char * const *argv)
 
 	/* assign the pthread stacksize definied in the certificate */
 	attr.stacksize = proc->c->ustack_size;
+
+	/*
+	 * The image is in place and cannot be refused; from here on the
+	 * quota is what the process may hold, the stacks of its threads
+	 * included.
+	 */
+	if (!c->privilege)
+		mem_acct_set_budget(proc->acct, c->mem_quota >> PAGE_SHIFT);
+
 	id = pthread_kcreate(proc, &attr,
 		(thread_func_t)proc->main_func, proc->argv->uva);
 	if (id > 0) {

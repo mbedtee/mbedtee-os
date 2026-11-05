@@ -25,11 +25,16 @@ struct process;
 int kproc_init(void);
 
 /*
- * Returns the kernel process pointers
+ * The kernel process, its page table and its dummy thread, one of each.
+ * They are reachable from everywhere, so the getters are inline.
  */
-struct process *kproc(void);
-struct pt_struct *kpt(void);
-struct thread *kthread(void);
+extern struct process __kproc;
+extern struct pt_struct __kpt;
+extern struct thread __kthread;
+
+static inline struct process *kproc(void) { return &__kproc; }
+static inline struct pt_struct *kpt(void) { return &__kpt; }
+static inline struct thread *kthread(void) { return &__kthread; }
 
 #ifdef __cplusplus
 }

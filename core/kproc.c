@@ -18,33 +18,10 @@
 #include <kproc.h>
 
 static struct process_config __kc;
-static struct process __kproc;
-static struct pt_struct __kpt;
-static struct thread __kthread;
-
-/*
- * Returns the kernel dummy thread pointer
- */
-struct thread *kthread(void)
-{
-	return &__kthread;
-}
-
-/*
- * Returns the kernel process pointer
- */
-struct process *kproc(void)
-{
-	return &__kproc;
-}
-
-/*
- * returns the kernel page table pointer
- */
-struct pt_struct *kpt(void)
-{
-	return &__kpt;
-}
+static struct mem_account __kacct;
+struct process __kproc;
+struct pt_struct __kpt;
+struct thread __kthread;
 
 /*
  * kernel process init
@@ -69,15 +46,19 @@ int __init kproc_init(void)
 	spin_lock_init(&proc->slock);
 	mutex_init(&proc->mlock);
 
-	if (IS_ENABLED(CONFIG_MMU))
-		mmu_init_kpt(pt);
-
 	proc->pt = pt;
 	proc->c = &__kc;
 	proc->refc = INT_MAX >> 1;
 	atomic_set(&proc->alive, INT_MAX >> 1);
 	proc->c->privilege = true;
 	strlcpy(proc->c->name, "kernel", PROCESS_NAME_LEN);
+
+	atomic_set(&__kacct.refc, INT_MAX >> 1);
+	__kacct.limit = MEM_ACCT_UNLIMITED;
+	proc->acct = &__kacct;
+
+	if (IS_ENABLED(CONFIG_MMU))
+		mmu_init_kpt(pt);
 
 	return 0;
 }
