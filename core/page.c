@@ -180,6 +180,12 @@ static struct page *pages_alloc(unsigned long num)
 	struct page_pool *pool = NULL;
 	unsigned long lflags = 0;
 
+	/*
+	 * the buddy hands back a power of two and refunds what it handed back,
+	 * so ask for the block that will be handed back
+	 */
+	num = roundup2pow(num);
+
 again:
 	list_for_each_entry(pool, &pools, node) {
 		spin_lock_irqsave(&pool->lock, lflags);
@@ -295,7 +301,7 @@ void page_get(struct page *p)
  */
 void page_put(struct page *p)
 {
-	pages_free(p);
+	page_free(p);
 }
 
 /*
@@ -310,7 +316,7 @@ void *pages_alloc_continuous(unsigned long flags, unsigned long num)
 	if (num == 0 || flags == 0)
 		return NULL;
 
-	p = pages_alloc(roundup2pow(num));
+	p = pages_alloc(num);
 	if (!p)
 		return NULL;
 
@@ -359,7 +365,7 @@ size_t nr_continuous_free_pages(void)
 	/*
 	 * make sure the stores to "pool->buddy" is done
 	 */
-	smp_rmb();
+	smp_mb();
 
 	list_for_each_entry(pool, &pools, node) {
 		max = buddy_max_order(&pool->buddy);

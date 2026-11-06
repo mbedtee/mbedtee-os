@@ -41,7 +41,7 @@ int page_map(struct page *p, struct pt_struct *pt,
  */
 void page_unmap(struct page *p, struct pt_struct *pt, void *va)
 {
-	if (!p || !va)
+	if (!p || !pt || !va)
 		return;
 
 	if ((unsigned long)va & (~PAGE_MASK))
