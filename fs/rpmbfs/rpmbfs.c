@@ -259,7 +259,6 @@ static void rpmb_build_iv(unsigned char *iv,
 static int rpmb_generate_keys(void)
 {
 	int ret = 0;
-	uint8_t huk[32];
 
 	/*
 	 * Use a fixed salt to avoid NULL salt weakness in HKDF.
@@ -268,38 +267,25 @@ static int rpmb_generate_keys(void)
 	 */
 	const unsigned char salt[] = "mbedtee-rpmb-salt";
 
-	/* Get Hardware Unique Key */
-	ret = otp_get_huk(huk, sizeof(huk));
-	if (ret != 0) {
-		EMSG("Failed to get HUK from OTP! (ret=%d)\n", ret);
-		return ret;
-	}
-
-	/* Derive RPMB Key using HKDF */
-	ret = mbedcrypto_hkdf_derive(salt, sizeof(salt), huk, sizeof(huk),
-			(const unsigned char *)"RPMB", 4, rpmb_key, 32);
+	/* Derive RPMB Key */
+	ret = otp_huk_derive("RPMB", 4, salt, sizeof(salt),
+			rpmb_key, sizeof(rpmb_key));
 	if (ret != 0) {
 		EMSG("Failed to derive RPMB key (ret=%d)\n", ret);
-		memset(huk, 0, sizeof(huk));  /* Clear HUK on error */
 		return -EPERM;
 	}
 
-	/* Derive FAT Key using HKDF */
-	ret = mbedcrypto_hkdf_derive(salt, sizeof(salt), huk, sizeof(huk),
-			(const unsigned char *)"Secure Storage", 14, rpmb_fat_key, 16);
+	/* Derive FAT Key */
+	ret = otp_huk_derive("Secure Storage", 14, salt, sizeof(salt),
+			rpmb_fat_key, sizeof(rpmb_fat_key));
 	if (ret != 0) {
 		EMSG("Failed to derive FAT key (ret=%d)\n", ret);
-		memset(huk, 0, sizeof(huk));
 		return -EPERM;
 	}
 
-	/* Derive FAT IV using HKDF */
-	ret = mbedcrypto_hkdf_derive(salt, sizeof(salt), huk, sizeof(huk),
-			(const unsigned char *)"FAT IV", 6, rpmb_fat_iv, 16);
-
-	/* Always clear HUK after use */
-	memset(huk, 0, sizeof(huk));
-
+	/* Derive FAT IV */
+	ret = otp_huk_derive("FAT IV", 6, salt, sizeof(salt),
+			rpmb_fat_iv, sizeof(rpmb_fat_iv));
 	if (ret != 0) {
 		EMSG("Failed to derive FAT IV (ret=%d)\n", ret);
 		return -EPERM;

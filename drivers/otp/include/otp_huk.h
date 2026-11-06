@@ -14,13 +14,18 @@ extern "C" {
 #include <stdint.h>
 
 /*
- * Get Hardware Unique Key (HUK) from OTP
+ * Derive @out_len bytes for @label from the hardware unique key.
  *
- * @key: buffer to store the key
- * @size: size of the buffer
- * @return: 0 on success, negative error code on failure
+ * @label separates the users of the key: two labels give unrelated keys, so
+ * a module that sees only its own output cannot derive another's. @salt is
+ * per volume randomness kept with the volume (NULL: the label alone).
+ *
+ * The root stays in the OTP layer: a weak hook that no header declares
+ * reads it, and it is wiped before this returns.
  */
-int otp_get_huk(uint8_t *key, size_t size);
+int otp_huk_derive(const void *label, size_t label_len,
+		const void *salt, size_t salt_len,
+		uint8_t *out, size_t out_len);
 
 #ifdef __cplusplus
 }

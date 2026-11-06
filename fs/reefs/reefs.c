@@ -94,35 +94,21 @@ static unsigned char reefs_root_iv[16];
 static int reefs_generate_keys(void)
 {
 	int ret = -1;
-	uint8_t huk[32];
 	const unsigned char salt[] = "mbedtee-reefs-salt";
-	ret = otp_get_huk(huk, sizeof(huk));
-	if (ret != 0) {
-		EMSG("Failed to get HUK from OTP! (ret=%d)\n", ret);
-		return ret;
-	}
 
-	ret = mbedcrypto_hkdf_derive(salt, sizeof(salt), huk, sizeof(huk),
-			(const unsigned char *)"REEFS-KEY", 9, reefs_root_key, 16);
+	ret = otp_huk_derive("REEFS-KEY", 9, salt, sizeof(salt),
+			reefs_root_key, sizeof(reefs_root_key));
 	if (ret != 0) {
 		EMSG("Failed to derive REEFS key (ret=%d)\n", ret);
-		memset(huk, 0, sizeof(huk));
 		return -EPERM;
 	}
 
-	ret = mbedcrypto_hkdf_derive(salt, sizeof(salt), huk, sizeof(huk),
-			(const unsigned char *)"REEFS-IV", 8, reefs_root_iv, 16);
+	ret = otp_huk_derive("REEFS-IV", 8, salt, sizeof(salt),
+			reefs_root_iv, sizeof(reefs_root_iv));
 	if (ret != 0) {
 		EMSG("Failed to derive REEFS IV (ret=%d)\n", ret);
-		memset(huk, 0, sizeof(huk));
 		return -EPERM;
 	}
-
-	/*
-	 * Zero HUK after use to prevent sensitive
-	 * key material from remaining in memory
-	 */
-	memset(huk, 0, sizeof(huk));
 
 	return 0;
 }

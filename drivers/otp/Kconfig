@@ -5,4 +5,22 @@ config OTP
 	bool "OTP Driver Support"
 	default y
 	help
-	  Enable OTP (One-Time Programmable) driver support.
+		Enable OTP (One-Time Programmable) driver support.
+
+config OTP_HUK_TEST
+	bool "Use a built-in test key as the hardware unique key"
+	depends on OTP
+	help
+		Emulated platforms have no OTP block, PUF or secure
+		element, so there is no per device secret to derive a key
+		from.
+
+		Say Y here and every key derived from the HUK is the same on
+		every device, because the key ships in the source. Only a
+		development or emulation build may do that.
+
+		Say N here and a platform that has not provided
+		otp_huk_root() fails every derivation: /ree, /rpmb and the
+		FAT volumes stay unavailable instead of being protected by
+		a key everybody shares. That is the safe default for a port
+		that is not finished.
