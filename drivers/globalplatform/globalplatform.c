@@ -91,26 +91,27 @@ static int do_getreetime(struct timespec *dst)
 	return copy_to_user(dst, &ts, sizeof(ts));
 }
 
+/* is [@addr, @addr + @size) inside the non-secure window? */
+static bool ree_range_ok(struct process *p, void *addr, size_t size)
+{
+	return size_ok(addr, size) &&
+		((unsigned long)addr >= USER_VM4REE_VA(p)) &&
+		((unsigned long)addr + size < USER_VA_TOP);
+}
+
+/* is [@addr, @addr + @size) inside the secure window? */
+static bool tee_range_ok(struct process *p, void *addr, size_t size)
+{
+	return size_ok(addr, size) &&
+		((unsigned long)addr >= USER_HEAP_VA(p)) &&
+		((unsigned long)addr + size < USER_VM4REE_VA(p));
+}
+
 static int do_memacc_check(void *va, size_t size, uint32_t flags)
 {
 	struct process *p = current->proc;
 
 	LMSG("va:%p sz:%ld, flags:%x\n", va, (long)size, (int)flags);
-
-/*
- * check if the User-VA range belongs to non-secure memory
- * USER_VM4REE_VA ~ USER_VA_TOP
- */
-#define ree_range_ok(p, addr, size) (size_ok(addr, size) && \
-				(unsigned long)(addr) >= USER_VM4REE_VA(p) && \
-				(unsigned long)(addr) + (size) < USER_VA_TOP)
-/*
- * check if the User-VA range belongs to secure memory
- * USER_HEAP_VA ~ USER_VM4REE_VA
- */
-#define tee_range_ok(p, addr, size) (size_ok(addr, size) && \
-				(unsigned long)(addr) >= USER_HEAP_VA(p) && \
-				(unsigned long)(addr) + (size) < USER_VM4REE_VA(p))
 
 	if ((flags & TEE_MEMORY_ACCESS_NONSECURE) &&
 		 !ree_range_ok(p, va, size))

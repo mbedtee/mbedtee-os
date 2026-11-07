@@ -62,8 +62,7 @@ config FILE_DEBUG
 	depends on DEBUGFS
 	help
 		Track all open files in a global list with owner names.
-		When enabled, creates /debugfs/files to show all open files.
-		Say N for production builds to save memory and reduce locking.
+		When enabled, creates /debug/files to show all open files.
 
 config REEFS
 	bool "Support the REE file system"

@@ -106,6 +106,11 @@ static void __imsic_remote_call(tevent_handler handler,
 {
 	struct tevent *t = NULL;
 
+	/*
+	 * Allocation is the only way this fails, and a full heap is a wait
+	 * rather than a reason to drop the request: an interrupt that never
+	 * gets enabled is worse than a delayed one.
+	 */
 	while (!(t = tevent_alloc(handler, (void *)id)))
 		udelay(50);
 
@@ -543,7 +548,7 @@ static void imsic_percpu_init(void)
 	imsic_write_csr(IMSIC_EIDELIVERY, 1);
 
 	/*
-	 * set the threshold to 0 - means to delivery all enabled intsrc to this hart
+	 * set the threshold to 0 - means to deliver all enabled intsrc to this hart
 	 */
 	imsic_write_csr(IMSIC_EITHRESHOLD, 0);
 

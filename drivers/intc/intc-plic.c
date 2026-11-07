@@ -51,40 +51,40 @@ static void plic_clear_enable(void *enreg, int irq)
 	iowrite32(ioread32(reg) & ~mask, reg);
 }
 
-static void *plic_enable_base(struct plic_desc *d, int hartid)
+/*
+ * The contexts of a hart come in pairs when it runs in S-Mode: M-Mode first,
+ * then S-Mode. Walking the harts below @hartid therefore skips two contexts
+ * for each of those that has one, and the mode of @hartid itself comes last.
+ */
+static void *plic_context(struct plic_desc *d, int hartid,
+	uint32_t base, uint32_t size)
 {
+	void *regs = d->regs + base;
 	int i = 0;
-	void *regs = d->regs + CONTEXT_ENABLE_BASE;
 
-	while (i < hartid) {
-		regs += CONTEXT_ENABLE_SIZE;
+	for (i = 0; i < hartid; i++) {
+		regs += size;
 		if (supervisor_bmap() & (1 << i))
-			regs += CONTEXT_ENABLE_SIZE;
-		i++;
+			regs += size;
 	}
 
 	if (IS_ENABLED(CONFIG_RISCV_S_MODE))
-		regs += CONTEXT_ENABLE_SIZE;
+		regs += size;
 
 	return regs;
 }
 
+/* where the enable bits of @hartid start */
+static void *plic_enable_base(struct plic_desc *d, int hartid)
+{
+	return plic_context(d, hartid, CONTEXT_ENABLE_BASE,
+			CONTEXT_ENABLE_SIZE);
+}
+
+/* where the threshold and claim registers of @hartid are */
 static void *plic_context_base(struct plic_desc *d, int hartid)
 {
-	int i = 0;
-	void *regs = d->regs + CONTEXT_BASE;
-
-	while (i < hartid) {
-		regs += CONTEXT_SIZE;
-		if (supervisor_bmap() & (1 << i))
-			regs += CONTEXT_SIZE;
-		i++;
-	}
-
-	if (IS_ENABLED(CONFIG_RISCV_S_MODE))
-		regs += CONTEXT_SIZE;
-
-	return regs;
+	return plic_context(d, hartid, CONTEXT_BASE, CONTEXT_SIZE);
 }
 
 static void plic_irq_enable(struct irq_desc *d)

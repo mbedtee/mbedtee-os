@@ -67,7 +67,8 @@ static int sched_debugfs_info_read(struct debugfs_file *d)
 		{
 			uint64_t lrt = sp->lruntime ? sp->lruntime : 1;
 
-			debugfs_printf(d, "%03d.%02d%% %03d.%02d%%\t", (int)(dst->overall * 100 / cur_cycles),
+			debugfs_printf(d, "%03d.%02d%% %03d.%02d%%\t",
+				(int)(dst->overall * 100 / cur_cycles),
 				(int)((dst->overall * 100 % cur_cycles) * 100 / cur_cycles),
 				(int)((uint64_t)dst->lruntime * 100 / lrt),
 				(int)((((uint64_t)dst->lruntime * 100) % lrt) * 100 / lrt));

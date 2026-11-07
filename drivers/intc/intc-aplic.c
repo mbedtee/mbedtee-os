@@ -23,9 +23,9 @@ struct aplic_desc {
 
 	bool msi_mode;
 
-	/* physial base address of M-mode */
+	/* physical base address of M-mode */
 	unsigned long phys_addr_m;
-	/* memory-mapped base address*/
+	/* memory-mapped base address */
 	void *regs;
 };
 
@@ -53,7 +53,7 @@ static void aplic_irq_handler(void *data)
 	unsigned int hartid = percpu_hartid();
 	void *idc = APLIC_PERCPU_IDC(hartid);
 
-	/* read CLAIMI will also clear the pending stat */
+	/* reading the claim also drops the pending bit it reported */
 	while ((irq = ioread32(idc + APLIC_IDC_CLAIMI)))
 		irq_generic_invoke(ic, irq >> 16);
 }
@@ -302,7 +302,7 @@ static void aplic_percpu_init(void)
 		return;
 
 	/*
-	 * set the threshold to 0 - means to delivery all enabled intsrc to this hart
+	 * set the threshold to 0 - means to deliver all enabled intsrc to this hart
 	 */
 	iowrite32(0, APLIC_PERCPU_IDC(percpu_hartid()) + APLIC_IDC_ITHRESHOLD);
 

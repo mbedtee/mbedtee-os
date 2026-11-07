@@ -45,7 +45,6 @@ int driver_register(const struct device_driver *drv)
 				goto err;
 			minor++;
 		}
-		dn = NULL;
 	}
 
 	return 0;

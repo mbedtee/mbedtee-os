@@ -120,7 +120,8 @@ int uart_register(struct uart_port *p)
 	int i = 0;
 
 	/*
-	 * of course there is no race condition
+	 * Ports register one at a time during early boot, before anything else
+	 * can reach the list, so the walk below needs no lock.
 	 */
 	for_each_uart_port(ep) {
 		if (ep->iobase == p->iobase)

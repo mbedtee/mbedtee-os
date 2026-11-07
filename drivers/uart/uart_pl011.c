@@ -60,9 +60,7 @@ static void pl011_irq_handler(struct uart_port *p)
 
 static void pl011_disable(struct uart_port *p)
 {
-	/*
-	 * Disable all
-	 */
+	/* the UART stops here: no transmit, no receive, no interrupt */
 	iowrite32(0, p->membase + PL011_CR);
 	irq_unregister(p->irq);
 
@@ -78,9 +76,7 @@ static void pl011_setup(struct uart_port *p)
 
 	spin_lock_irqsave(&p->tx_lock, flags);
 
-	/*
-	 * Disable all
-	 */
+	/* hold the UART still while its registers are set up */
 	iowrite32(0, p->membase + PL011_CR);
 
 	/* mask/clear all interrupt */

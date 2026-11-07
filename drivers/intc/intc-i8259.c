@@ -37,7 +37,7 @@ struct intc_desc {
 #define SLAVE_ICW4_DEFAULT	0x01
 #define PIC_ICW4_AEOI		2
 
-static void i8259_disable_irq(struct irq_desc *d)
+static void i8259_irq_disable(struct irq_desc *d)
 {
 	unsigned long flags = 0;
 	struct intc_desc *intc = d->controller->data;
@@ -53,7 +53,7 @@ static void i8259_disable_irq(struct irq_desc *d)
 	spin_unlock_irqrestore(&intc->lock, flags);
 }
 
-static void i8259_enable_irq(struct irq_desc *d)
+static void i8259_irq_enable(struct irq_desc *d)
 {
 	unsigned long flags = 0;
 	struct intc_desc *intc = d->controller->data;
@@ -105,7 +105,9 @@ static void i8259_setup(struct intc_desc *intc)
 	iowrite8(0xff, PIC_SLAVE_IMR); /* mask all of 8259A-2 */
 
 	/*
-	 * iowrite8 - this has to work on a wide range of PC hardware.
+	 * ICW1 goes to the command port and starts the sequence; ICW2 to ICW4
+	 * follow on the data port, the one that holds the mask once the PIC
+	 * runs: the vector base, the cascade, then the mode.
 	 */
 	iowrite8(0x11, PIC_MASTER_CMD); /* ICW1: select 8259A-1 init */
 	iowrite8(0, PIC_MASTER_IMR); /* ICW2: 8259A-1 IR0 mapped to I8259A_IRQ_BASE + 0x00 */
@@ -133,11 +135,11 @@ static void i8259_resume(struct irq_controller *ic)
 static const struct irq_controller_ops i8259_ops = {
 	.name = "intel,i8259",
 
-	.irq_enable = i8259_enable_irq,
-	.irq_disable = i8259_disable_irq,
+	.irq_enable = i8259_irq_enable,
+	.irq_disable = i8259_irq_disable,
 
-	.irq_resume = i8259_enable_irq,
-	.irq_suspend = i8259_disable_irq,
+	.irq_resume = i8259_irq_enable,
+	.irq_suspend = i8259_irq_disable,
 
 	.irq_controller_resume = i8259_resume,
 };

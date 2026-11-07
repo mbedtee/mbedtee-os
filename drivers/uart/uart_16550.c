@@ -104,13 +104,14 @@ static void u16550a_setup(struct uart_port *p)
 	u16550a_iowrite(p, UART_DLM, (div >> 8) & 0xFF);
 	/* clear DLAB; set 8 bits, no parity */
 	u16550a_iowrite(p, UART_LCR, 0x3);
-	/* enable FIFO mode, interrupt trigger by 14 bytes*/
+	/* FIFO on, both FIFOs cleared, RX interrupt at 14 bytes */
 	u16550a_iowrite(p, UART_FCR, 0xC7);
-	/* no modem control DTR RTS */
+	/* raise DTR and RTS, and keep the interrupt gated on OUT2 */
 	u16550a_iowrite(p, UART_MCR, 0x0B);
 	/* set scratchpad */
 	u16550a_iowrite(p, UART_SCR, 0x0);
 
+	/* reading the latched status registers leaves nothing pending */
 	u16550a_ioread(p, UART_LSR);
 	u16550a_ioread(p, UART_RX);
 	u16550a_ioread(p, UART_IIR);

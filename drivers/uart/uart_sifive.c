@@ -115,8 +115,8 @@ static inline unsigned int uart_sifive_divisor(uint64_t in_freq,
 	/* Avoid underflow */
 	if (quotient == 0)
 		return 0;
-	else
-		return quotient - 1;
+
+	return quotient - 1;
 }
 
 static void uart_sifive_setup(struct uart_port *p)

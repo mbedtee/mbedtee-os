@@ -15,12 +15,12 @@ extern "C" {
 #define UART_RX				0x0	/* In: Receive buffer */
 #define UART_IER			0x1	/* Out: Interrupt Enable Register */
 #define UART_IIR			0x2	/* In: Interrupt Identification */
-#define UART_FCR			0x2 /* Out: FIFO Control */
-#define UART_LCR			0x3	/* In:	Line Status Register */
-#define UART_MCR			0x4	/* In:	Line Status Register */
-#define UART_LSR			0x5	/* In:	Line Status Register */
-#define UART_MSR			0x6	/* In:	Modem Status Register */
-#define UART_SCR			0x7	/* In:	Scratch Register */
+#define UART_FCR			0x2	/* Out: FIFO Control */
+#define UART_LCR			0x3	/* Out: Line Control Register */
+#define UART_MCR			0x4	/* Out: Modem Control Register */
+#define UART_LSR			0x5	/* In: Line Status Register */
+#define UART_MSR			0x6	/* In: Modem Status Register */
+#define UART_SCR			0x7	/* In/Out: Scratch Register */
 
 #define UART_DLL			0x0	/* Out: Divisor Latch Low */
 #define UART_DLM			0x1	/* Out: Divisor Latch High */
