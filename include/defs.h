@@ -129,6 +129,19 @@ static inline void store32h(uint32_t c, void *x)
 	store16h(c >> 16, x + 2);
 }
 
+static inline uint64_t load64h(void *x)
+{
+	uint64_t c = load32h(x + 4);
+
+	return (c << 32) | load32h(x);
+}
+
+static inline void store64h(uint64_t c, void *x)
+{
+	store32h((uint32_t)c, x);
+	store32h((uint32_t)(c >> 32), x + 4);
+}
+
 static inline uint16_t bswap16(uint16_t val)
 {
 	return ((val >> 8) | ((val << 8) & 0xff00));

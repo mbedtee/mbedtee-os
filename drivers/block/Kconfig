@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
+
+config BLK
+	bool "Block device layer"
+	help
+		The block device layer, between a storage driver and the
+		file system that lives on it.
+if BLK
+
+config BLK_CRYPTO
+	bool "Encrypted block device (AES-GCM)"
+	depends on KERNEL_MBEDCRYPTO && OTP && PRNG
+	help
+		Put an encrypted device in front of every block device:
+		each block is encrypted and authenticated on its own
+		(AES-GCM), under a key derived from the hardware unique
+		key. The bus registers it as the disk appears, named
+		after the disk with a 'c' in front, and the disk is then
+		reachable through it only.
+
+		A blank device is given a fresh volume, the way a new disk
+		is; a device that carries anything else, a plain file
+		system included, is refused. Erasing somebody's bytes is
+		not a decision a mount may make.
+
+		This buys confidentiality and tamper detection, not replay
+		protection: a block and its record can still be rolled
+		back together to an older pair. A volume that needs that
+		has to keep a counter outside the device.
+
+if BLK_CRYPTO
+
+choice
+	prompt "Key size (bits)"
+	default BLK_CRYPTO_KEY_BITS_128
+	help
+		AES key size. 128 is the faster one on the software cipher.
+		The volume records the size it was made with, and only these
+		two can be read back, so no other value is offered.
+
+config BLK_CRYPTO_KEY_BITS_128
+	bool "128"
+
+config BLK_CRYPTO_KEY_BITS_256
+	bool "256"
+
+endchoice
+
+endif
+
+endif
+

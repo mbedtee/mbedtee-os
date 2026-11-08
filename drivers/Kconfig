@@ -13,6 +13,7 @@ source "drivers/uart/Kconfig"
 source "drivers/timer/Kconfig"
 source "drivers/rpc/Kconfig"
 source "drivers/otp/Kconfig"
+source "drivers/block/Kconfig"
 
 source "drivers/globalplatform/Kconfig"
 
