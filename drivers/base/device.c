@@ -8,15 +8,70 @@
 #include <driver.h>
 #include <strmisc.h>
 #include <sections.h>
+#include <list.h>
+#include <mutex.h>
 
 #include <devfs.h>
+
+/* every registered device, in registration order */
+static LIST_HEAD(__devlist);
+static DECLARE_MUTEX(__devlock);
+
+/*
+ * Quiesce every registered device, last one first: a device that depends on
+ * another was registered after it.
+ *
+ * The callbacks run under __devlock, which keeps the list still while it is
+ * walked. It is a mutex because a callback may sleep, so a callback must not
+ * call device_register() or device_unregister().
+ */
+void device_suspend_all(void)
+{
+	struct device *dev = NULL;
+	int ret = 0;
+
+	mutex_lock(&__devlock);
+
+	list_for_each_entry_reverse(dev, &__devlist, node) {
+		if (!dev->sops || !dev->sops->suspend)
+			continue;
+
+		IMSG("suspend %s\n", dev->path);
+		ret = dev->sops->suspend(dev);
+		if (ret != 0)
+			EMSG("suspend %s error\n", dev->path);
+	}
+
+	mutex_unlock(&__devlock);
+}
+
+/* the same walk in the opposite direction, see device_suspend_all() */
+void device_resume_all(void)
+{
+	struct device *dev = NULL;
+	int ret = 0;
+
+	mutex_lock(&__devlock);
+
+	list_for_each_entry(dev, &__devlist, node) {
+		if (!dev->sops || !dev->sops->resume)
+			continue;
+
+		IMSG("resume %s\n", dev->path);
+		ret = dev->sops->resume(dev);
+		if (ret != 0)
+			EMSG("resume %s error\n", dev->path);
+	}
+
+	mutex_unlock(&__devlock);
+}
 
 int device_register(struct device *dev)
 {
 	int ret = -EINVAL;
 	struct file_system *fs = NULL;
 
-	if (!dev || !dev->fops)
+	if (!dev || !dev->fops || !dev->path)
 		return -EINVAL;
 
 	fs = fs_get(dev->path);
@@ -24,6 +79,11 @@ int device_register(struct device *dev)
 		return -ENODEV;
 
 	ret = devfs_create(fs, dev);
+	if (ret == 0) {
+		mutex_lock(&__devlock);
+		list_add_tail(&dev->node, &__devlist);
+		mutex_unlock(&__devlock);
+	}
 
 	fs_put(fs);
 	return ret;
@@ -36,6 +96,11 @@ int device_unregister(struct device *dev)
 	if (!dev)
 		return -EINVAL;
 
+	mutex_lock(&__devlock);
+	if (dev->node.next)
+		list_del(&dev->node);
+	mutex_unlock(&__devlock);
+
 	fs = fs_get(dev->path);
 	if (!fs)
 		return -ENODEV;
@@ -46,68 +111,39 @@ int device_unregister(struct device *dev)
 	return 0;
 }
 
-void modules_init(void)
+/* run every entry of a linker section that the *_INIT macros filled */
+static int init_run(unsigned long start, unsigned long end)
 {
-	int cnt = 0;
 	init_func_t func = NULL;
 	unsigned long ptr = 0;
-	unsigned long module_s = 0, module_e = 0;
+	int cnt = 0;
 
-	module_s = __mod_init_start();
-	module_e = __mod_init_end();
-
-	for (ptr = module_s; ptr < module_e;
-			ptr += sizeof(init_func_t)) {
+	for (ptr = start; ptr < end; ptr += sizeof(init_func_t)) {
 		func = *(init_func_t *)ptr;
-		if (func) {
-			func();
-			cnt++;
-		}
+		if (!func)
+			continue;
+
+		func();
+		cnt++;
 	}
 
-	IMSG("initialized %d modules!\n", cnt);
+	return cnt;
+}
+
+void modules_init(void)
+{
+	IMSG("initialized %d modules!\n",
+		init_run(__mod_init_start(), __mod_init_end()));
 }
 
 void early_init(void)
 {
-	int cnt = 0;
-	init_func_t func = NULL;
-	unsigned long module_s = 0, module_e = 0;
-	unsigned long func_ptr = 0;
-
-	module_s = __early_init_start();
-	module_e = __early_init_end();
-
-	for (func_ptr = module_s; func_ptr < module_e;
-			func_ptr += sizeof(init_func_t)) {
-		func = *(init_func_t *)func_ptr;
-		if (func) {
-			func();
-			cnt++;
-		}
-	}
-
-	IMSG("initialized %d modules!\n", cnt);
+	IMSG("initialized %d modules!\n",
+		init_run(__early_init_start(), __early_init_end()));
 }
 
 void percpu_init(void)
 {
-	int cnt = 0;
-	init_func_t func = NULL;
-	unsigned long module_s = 0, module_e = 0;
-	unsigned long func_ptr = 0;
-
-	module_s = __percpu_init_start();
-	module_e = __percpu_init_end();
-
-	for (func_ptr = module_s; func_ptr < module_e;
-			func_ptr += sizeof(init_func_t)) {
-		func = *(init_func_t *)func_ptr;
-		if (func) {
-			func();
-			cnt++;
-		}
-	}
-
-	IMSG("initialized %d modules!\n", cnt);
+	IMSG("initialized %d modules!\n",
+		init_run(__percpu_init_start(), __percpu_init_end()));
 }

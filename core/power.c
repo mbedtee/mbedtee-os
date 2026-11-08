@@ -52,10 +52,17 @@ static void str_walk(bool resume)
 	}
 }
 
+/*
+ * The resume kthread. There is nothing to rebuild: fs_suspend() pushed the
+ * caches out before the rails went down, and suspend to RAM keeps memory.
+ *
+ * It exists for the switch: power_resume() runs in a boot context whose
+ * sched entity is already cleared, so its schedule() abandons that context.
+ * This thread, created at top priority, is the first the scheduler runs and
+ * the only place where resume work that may block can be done.
+ */
 static long str_post_resume(void *arg)
 {
-	fs_resume();
-
 	return 0;
 }
 
@@ -74,7 +81,12 @@ int power_suspend(void)
 
 	warmboot = true;
 
+	/*
+	 * Flush the file systems while the storage still answers, then quiesce
+	 * the devices that back them, then the platform as a whole.
+	 */
 	fs_suspend();
+	device_suspend_all();
 
 	str_walk(false);
 
@@ -90,7 +102,7 @@ int power_suspend(void)
 	EMSG("power down failed: %d\n", ret);
 
 	str_walk(true);
-	fs_resume();
+	device_resume_all();
 
 	warmboot = false;
 
@@ -108,6 +120,7 @@ void power_resume(void)
 	warmboot = false;
 
 	str_walk(true);
+	device_resume_all();
 
 	id = kthread_run(str_post_resume, NULL, "resume");
 	assert(id > 0);

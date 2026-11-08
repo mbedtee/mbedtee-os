@@ -25,7 +25,7 @@ struct device;
  * a NULL address means "this platform cannot power down" and lets
  * power_suspend() refuse the operation before touching any state.
  */
-extern int power_down(void) __attribute__((weak));
+extern __weak_symbol int power_down(void);
 
 /*
  * Power operations for the modularized devices
@@ -86,21 +86,20 @@ struct power_declaration {
 /*
  * Suspend entry
  *
- * Suspends the devices and then the registered modules, and finally asks
- * the PMU to cut the power rails. On success it does not return, the SoC
- * comes back through the warm-boot path in main().
+ * Flushes the file systems, quiesces the devices, then the registered
+ * modules, and asks the PMU to cut the power rails. On success it does not
+ * return, the SoC comes back through the warm-boot path in main().
  *
- * An error is returned only when the platform cannot power down or the
- * PMU refused; in that case everything has been resumed again and the TEE
- * is fully alive.
+ * It fails only when there is no PMU (-ENOSYS) or the PMU refused; in that
+ * case everything has been resumed and the TEE is alive.
  */
 int power_suspend(void);
 
 /*
- * Resume all the registered modules
- *
- * Called from main() on the CPU that observed the warm-boot flag. It does
- * not return either, the resume finishes in the resume kthread.
+ * Resume entry, called from main() on the CPU that saw the warm-boot flag.
+ * It does not return either: the declarations and the devices are resumed
+ * here, and the schedule() at the end hands the CPU to the resume kthread,
+ * where work that may block belongs.
  */
 void power_resume(void);
 

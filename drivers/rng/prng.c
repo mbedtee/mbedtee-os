@@ -67,6 +67,11 @@ static ssize_t prng_read(const struct rng_struct *p,
 	return prng(buf, count);
 }
 
+/*
+ * The whole state is the one variable above, which a suspended machine keeps:
+ * there is nothing to save or restore, but the hooks have to be there or the
+ * power walk reports the device as one that cannot suspend.
+ */
 static void prng_suspend(const struct rng_struct *p)
 {
 }
