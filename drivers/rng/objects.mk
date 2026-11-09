@@ -3,3 +3,4 @@
 
 drivers-rng-$(CONFIG_RNG) += rng.o
 drivers-rng-$(CONFIG_PRNG) += prng.o
+drivers-rng-$(CONFIG_RNG_VIRTIO) += rng_virtio.o

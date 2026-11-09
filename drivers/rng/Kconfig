@@ -12,5 +12,18 @@ config PRNG
 	bool "pseudo RNG"
 	default y
 	help
-		Say Y here to enable the PRNG by software.
+		Say Y here to enable the software PRNG.
+
+config RNG_VIRTIO
+	bool "virtio-rng (virtio-mmio)"
+	select VIRTIO_MMIO
+	help
+		Take the randomness behind /dev/urandom from a virtio
+		random device. QEMU 'virt' machines hand one out with
+		'-device virtio-rng-device'.
+
+		The device is the source: its bytes are returned unchanged,
+		and a request it cannot serve is an error rather than a
+		fallback. Whoever runs the host produces those bytes, so
+		enable this only where the host is trusted with them.
 endif

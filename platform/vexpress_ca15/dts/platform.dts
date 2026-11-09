@@ -86,4 +86,18 @@
 		interrupt-parent = <&gic>;
 		clock-frequency = <500000000>;
 	};
+
+	/*
+	 * The VE Platform FVP hands its virtio block device out over
+	 * virtio-mmio at the top of the peripheral region, interrupting
+	 * on 74, the same ID the Base Platform uses: GIC_SPI(42). The VE
+	 * platform carries no virtio entropy source, so only the disk is
+	 * described here.
+	 */
+	virtio-blk@1c130000 {
+		compatible = "virtio,mmio";
+		reg = <0x1c130000 0x1000>;
+		interrupts = <GIC_SPI(42)>;
+		interrupt-parent = <&gic>;
+	};
 };

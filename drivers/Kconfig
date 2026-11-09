@@ -7,6 +7,7 @@ source "drivers/base/Kconfig"
 
 if DRIVER_BASE
 
+source "drivers/virtio/Kconfig"
 source "drivers/rng/Kconfig"
 source "drivers/intc/Kconfig"
 source "drivers/uart/Kconfig"

@@ -8,6 +8,13 @@ config BLK
 		file system that lives on it.
 if BLK
 
+config BLK_VIRTIO
+	bool "virtio-blk (virtio-mmio)"
+	select VIRTIO_MMIO
+	help
+		Support the virtio block device over the virtio-mmio
+		transport. QEMU 'virt' machines expose it.
+
 config BLK_CRYPTO
 	bool "Encrypted block device (AES-GCM)"
 	depends on KERNEL_MBEDCRYPTO && OTP && PRNG

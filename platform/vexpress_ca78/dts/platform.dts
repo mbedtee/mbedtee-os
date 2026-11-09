@@ -91,4 +91,24 @@
 		clock-frequency = <1000000000>;
 		reg = <0 0x2a430000 0 0x1000>; /* system counter */
 	};
+
+	/*
+	 * The Base Platform FVP hands its virtio devices out over virtio-mmio,
+	 * at the top of the peripheral region. The disk interrupts on 74 and
+	 * the entropy source on 78, which is what GIC_SPI(42) and GIC_SPI(46)
+	 * name.
+	 */
+	virtio-blk@1c130000 {
+		compatible = "virtio,mmio";
+		reg = <0 0x1c130000 0 0x1000>;
+		interrupts = <GIC_SPI(42)>;
+		interrupt-parent = <&gic>;
+	};
+
+	virtio-rng@1c200000 {
+		compatible = "virtio,mmio";
+		reg = <0 0x1c200000 0 0x1000>;
+		interrupts = <GIC_SPI(46)>;
+		interrupt-parent = <&gic>;
+	};
 };

@@ -61,6 +61,25 @@
 		};
 	};
 
+	/*
+	 * virtio-mmio: slot 31 holds the disk and slot 30 the entropy source.
+	 * Both are pinned with bus= on the command line, so neither moves when
+	 * another device is added next to them.
+	 */
+	virtio-blk@a003e00 {
+		compatible = "virtio,mmio";
+		reg = <0 0xa003e00 0 0x200>;
+		interrupts = <GIC_SPI(47)>;
+		interrupt-parent = <&gic>;
+	};
+
+	virtio-rng@a003c00 {
+		compatible = "virtio,mmio";
+		reg = <0 0xa003c00 0 0x200>;
+		interrupts = <GIC_SPI(46)>;
+		interrupt-parent = <&gic>;
+	};
+
 	/* interrupt-controller: CPU side */
 	gic: interrupt-controller@8000000 {
 		compatible = "arm,gic-v3";

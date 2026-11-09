@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
+
+config VIRTIO_MMIO
+	bool
+	help
+		The virtio-mmio transport: the registers, the ring and the
+		completion wait that the virtio device drivers on top of it
+		share. It is selected by those drivers, not by hand.
+
+		QEMU 'virt' machines hand their virtio devices out this way.

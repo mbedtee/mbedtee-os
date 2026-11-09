@@ -71,6 +71,26 @@
 		reg = <0 0xc000000 0 0x600000>;
 	};
 
+	/*
+	 * virtio-mmio: slot 0 holds the disk and slot 1 the entropy source.
+	 * Both are pinned with bus= on the command line, so neither moves when
+	 * another device is added next to them.
+	 * QEMU virt: 0x10001000 + i * 0x1000, PLIC irq 1 + i.
+	 */
+	virtio-blk@10001000 {
+		compatible = "virtio,mmio";
+		reg = <0 0x10001000 0 0x200>;
+		interrupts = <1>;
+		interrupt-parent = <&plic>;
+	};
+
+	virtio-rng@10002000 {
+		compatible = "virtio,mmio";
+		reg = <0 0x10002000 0 0x200>;
+		interrupts = <2>;
+		interrupt-parent = <&plic>;
+	};
+
 	uart {
 		compatible = "module,uart";
 		#address-cells = <2>;
