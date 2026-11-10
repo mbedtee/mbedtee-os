@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
  * Copyright (c) 2019 Xing Loong <xing.xl.loong@gmail.com>
- * directory operations for kernel space
+ * Directory operations for kernel space: the POSIX calls on top of the
+ * syscall layer, each shim below holding one of them.
  */
 
 #include <errno.h>
@@ -10,9 +11,12 @@
 #include <kmalloc.h>
 #include <file.h>
 
-static int __opendir(const char *dirname)
+/* one block per open directory: the DIR, then the buffer readdir fills */
+#define DIR_ALLOC	1024
+
+static int __opendir(const char *name)
 {
-	return sys_open(dirname, O_RDONLY | O_DIRECTORY);
+	return sys_open(name, O_RDONLY | O_DIRECTORY);
 }
 
 static int __closedir(int fd)
@@ -39,7 +43,7 @@ DIR *opendir(const char *name)
 	if (fd < 0)
 		return NULL;
 
-	d = kmalloc(1024);
+	d = kmalloc(DIR_ALLOC);
 	if (!d) {
 		__closedir(fd);
 		return NULL;
@@ -47,7 +51,7 @@ DIR *opendir(const char *name)
 
 	d->dd_fd = fd;
 	d->dd_buf = (char *)(d + 1);
-	d->dd_len = 1024 - sizeof(DIR);
+	d->dd_len = DIR_ALLOC - sizeof(DIR);
 	d->dd_loc = 0;
 	d->dd_size = 0;
 	d->dd_off = 0;

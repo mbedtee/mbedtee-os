@@ -42,10 +42,12 @@ int alloc_kpath(const char *src, struct file_path *p)
 	p->fs = fs;
 	p->path = buf;
 	ret = fs->getpath(p);
-	if (ret != 0)
+	if (ret != 0) {
 		p->path = NULL;
+		/* no free_path() follows a failure, drop the reference here */
+		fs_put(fs);
+	}
 
-	fs_put(fs);
 	return ret;
 }
 
@@ -75,16 +77,22 @@ int alloc_path(const char *src, struct file_path *p)
 	p->path = buf;
 
 	ret = fs->getpath(p);
-	if (ret != 0)
+	if (ret != 0) {
 		p->path = NULL;
+		/* no free_path() follows a failure, drop the reference here */
+		fs_put(fs);
+	}
 
-	fs_put(fs);
 	return ret;
 }
 
 void free_path(struct file_path *p)
 {
 	p->fs->putpath(p);
+
+	/* the reference alloc_path() left with the path */
+	fs_put(p->fs);
+	p->fs = NULL;
 }
 
 long do_syscall_open(const char *name, int flags, mode_t mode)
@@ -199,9 +207,37 @@ long do_syscall_stat(const char *name, struct stat *st)
 	return ret;
 }
 
+long do_syscall_statfs(const char *name, struct statfs *st)
+{
+	long ret = -1;
+	struct file_path p;
+	struct statfs tmp = {0};
+
+	ret = alloc_path(name, &p);
+	if (ret != 0)
+		return ret;
+
+	ret = sys_statfs(p.path, &tmp);
+
+	free_path(&p);
+
+	if (ret == 0) {
+		ret = copy_to_user(st, &tmp, sizeof(tmp));
+		if (ret != 0)
+			ret = -EFAULT;
+	}
+
+	return ret;
+}
+
 long do_syscall_ftruncate(int fd, off_t length)
 {
 	return sys_ftruncate(fd, length);
+}
+
+long do_syscall_fsync(int fd)
+{
+	return sys_fsync(fd);
 }
 
 long do_syscall_unlink(const char *name)

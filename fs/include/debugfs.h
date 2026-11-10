@@ -29,19 +29,19 @@ struct debugfs_fnode {
  * lifecycle: open -> close
  */
 struct debugfs_file {
-/* dynamic allocated buffer */
+	/* buffer holding the generated content, @size bytes long */
 	char *buf;
 	size_t size;
-/* count of bytes read from module */
+	/* bytes in @buf; after a read, the bytes still to hand out */
 	size_t cnt;
-/* total required bytes when read from module */
+	/* total bytes the generator produced */
 	size_t required;
-/* consumption position */
+	/* how far the reader has consumed @buf */
 	off_t pos;
-/* content fully generated; next read at cnt==0 returns EOF(0) */
+	/* content fully generated; a read at cnt==0 then returns EOF(0) */
 	int eof;
 
-/* private data pointer assigned by each debugfs_open() instance */
+	/* private data pointer assigned by each debugfs_open() instance */
 	void *priv;
 };
 

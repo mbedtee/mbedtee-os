@@ -33,93 +33,95 @@
 #define SYSCALL_FSTAT                   18
 #define SYSCALL_STAT                    19
 #define SYSCALL_TRUNCATE                20
-#define SYSCALL_READDIR                 21
-#define SYSCALL_MKDIR                   22
-#define SYSCALL_RMDIR                   23
-#define SYSCALL_EXECVE                  24
+#define SYSCALL_FSYNC                   21
+#define SYSCALL_STATFS                  22
+#define SYSCALL_READDIR                 23
+#define SYSCALL_MKDIR                   24
+#define SYSCALL_RMDIR                   25
+#define SYSCALL_EXECVE                  26
 
-#define SYSCALL_PREAD                   25
-#define SYSCALL_PWRITE                  26
+#define SYSCALL_PREAD                   27
+#define SYSCALL_PWRITE                  28
 
-#define SYSCALL_SCHED_SETSCHEDULER      27
-#define SYSCALL_SCHED_GETSCHEDULER      28
-#define SYSCALL_SCHED_SETPARAM          29
-#define SYSCALL_SCHED_GETPARAM          30
-#define SYSCALL_SCHED_SETAFFINITY       31
-#define SYSCALL_SCHED_GETAFFINITY       32
-#define SYSCALL_SCHED_GET_PRIORITY_MAX  33
-#define SYSCALL_SCHED_GET_PRIORITY_MIN  34
+#define SYSCALL_SCHED_SETSCHEDULER      29
+#define SYSCALL_SCHED_GETSCHEDULER      30
+#define SYSCALL_SCHED_SETPARAM          31
+#define SYSCALL_SCHED_GETPARAM          32
+#define SYSCALL_SCHED_SETAFFINITY       33
+#define SYSCALL_SCHED_GETAFFINITY       34
+#define SYSCALL_SCHED_GET_PRIORITY_MAX  35
+#define SYSCALL_SCHED_GET_PRIORITY_MIN  36
 
-#define SYSCALL_USLEEP                  35
-#define SYSCALL_MSLEEP                  36
+#define SYSCALL_USLEEP                  37
+#define SYSCALL_MSLEEP                  38
 
-#define SYSCALL_PTHREAD_CREATE          37
-#define SYSCALL_PTHREAD_UNPIN           38
+#define SYSCALL_PTHREAD_CREATE          39
+#define SYSCALL_PTHREAD_UNPIN           40
 
-#define SYSCALL_DUP                     39
-#define SYSCALL_DUP2                    40
+#define SYSCALL_DUP                     41
+#define SYSCALL_DUP2                    42
 
-#define SYSCALL_WAIT_RDLOCK             41
-#define SYSCALL_WAIT_WRLOCK             42
-#define SYSCALL_WAKE_LOCK               43
-#define SYSCALL_WAIT                    44
-#define SYSCALL_WAKE                    45
+#define SYSCALL_WAIT_RDLOCK             43
+#define SYSCALL_WAIT_WRLOCK             44
+#define SYSCALL_WAKE_LOCK               45
+#define SYSCALL_WAIT                    46
+#define SYSCALL_WAKE                    47
 
-#define SYSCALL_CLOCKGETTIME            46
-#define SYSCALL_TIMER_CREATE            47
-#define SYSCALL_TIMER_DELETE            48
-#define SYSCALL_TIMER_SETTIME           49
-#define SYSCALL_TIMER_GETTIME           50
-#define SYSCALL_TIMER_GETOVERRUN        51
-#define SYSCALL_CLOCKGETRES             52
+#define SYSCALL_CLOCKGETTIME            48
+#define SYSCALL_TIMER_CREATE            49
+#define SYSCALL_TIMER_DELETE            50
+#define SYSCALL_TIMER_SETTIME           51
+#define SYSCALL_TIMER_GETTIME           52
+#define SYSCALL_TIMER_GETOVERRUN        53
+#define SYSCALL_CLOCKGETRES             54
 
-#define SYSCALL_PAUSE                   53
-#define SYSCALL_SIGACTION               54
-#define SYSCALL_SIGPROCMASK             55
-#define SYSCALL_SIGQUEUE                56
-#define SYSCALL_SIGPENDING              57
-#define SYSCALL_SIGTIMEDWAIT            58
-#define SYSCALL_SIGSUSPEND              59
-#define SYSCALL_SIGALTSTACK             60
+#define SYSCALL_PAUSE                   55
+#define SYSCALL_SIGACTION               56
+#define SYSCALL_SIGPROCMASK             57
+#define SYSCALL_SIGQUEUE                58
+#define SYSCALL_SIGPENDING              59
+#define SYSCALL_SIGTIMEDWAIT            60
+#define SYSCALL_SIGSUSPEND              61
+#define SYSCALL_SIGALTSTACK             62
 
-#define SYSCALL_EPOLL_CREATE            61
-#define SYSCALL_EPOLL_CTL               62
-#define SYSCALL_EPOLL_WAIT              63
+#define SYSCALL_EPOLL_CREATE            63
+#define SYSCALL_EPOLL_CTL               64
+#define SYSCALL_EPOLL_WAIT              65
 
-#define SYSCALL_SELECT                  64
-#define SYSCALL_PSELECT                 65
+#define SYSCALL_SELECT                  66
+#define SYSCALL_PSELECT                 67
 
-#define SYSCALL_FCNTL                   66
-#define SYSCALL_PIPE                    67
+#define SYSCALL_FCNTL                   68
+#define SYSCALL_PIPE                    69
 
-#define SYSCALL_MQ_OPEN                 68
-#define SYSCALL_MQ_UNLINK               69
-#define SYSCALL_MQ_TIMEDSEND            70
-#define SYSCALL_MQ_TIMEDRECEIVE         71
-#define SYSCALL_MQ_GETSETATTR           72
-#define SYSCALL_MQ_NOTIFY               73
-#define SYSCALL_MQ_SENDFD               74
-#define SYSCALL_MQ_RECEIVEFD            75
+#define SYSCALL_MQ_OPEN                 70
+#define SYSCALL_MQ_UNLINK               71
+#define SYSCALL_MQ_TIMEDSEND            72
+#define SYSCALL_MQ_TIMEDRECEIVE         73
+#define SYSCALL_MQ_GETSETATTR           74
+#define SYSCALL_MQ_NOTIFY               75
+#define SYSCALL_MQ_SENDFD               76
+#define SYSCALL_MQ_RECEIVEFD            77
 
-#define SYSCALL_POSIX_SPAWN             76
-#define SYSCALL_WAITPID                 77
-#define SYSCALL_EVENTFD2                78
+#define SYSCALL_POSIX_SPAWN             78
+#define SYSCALL_WAITPID                 79
+#define SYSCALL_EVENTFD2                80
 
-#define SYSCALL_SEM_INIT                79
-#define SYSCALL_SEM_DESTROY             80
-#define SYSCALL_SEM_POST                81
-#define SYSCALL_SEM_WAIT                82
-#define SYSCALL_SEM_TRYWAIT             83
-#define SYSCALL_SEM_TIMEDWAIT           84
-#define SYSCALL_SEM_GETVALUE            85
-#define SYSCALL_SEM_OPEN                86
-#define SYSCALL_SEM_CLOSE               87
-#define SYSCALL_SEM_UNLINK              88
+#define SYSCALL_SEM_INIT                81
+#define SYSCALL_SEM_DESTROY             82
+#define SYSCALL_SEM_POST                83
+#define SYSCALL_SEM_WAIT                84
+#define SYSCALL_SEM_TRYWAIT             85
+#define SYSCALL_SEM_TIMEDWAIT           86
+#define SYSCALL_SEM_GETVALUE            87
+#define SYSCALL_SEM_OPEN                88
+#define SYSCALL_SEM_CLOSE               89
+#define SYSCALL_SEM_UNLINK              90
 
-#define SYSCALL_SET_CONFIG              89
-#define SYSCALL_GET_PROPERTY            90
-#define SYSCALL_GET_FUNCNAME            91
-#define SYSCALL_GET_PROC_INFO           92
+#define SYSCALL_SET_CONFIG              91
+#define SYSCALL_GET_PROPERTY            92
+#define SYSCALL_GET_FUNCNAME            93
+#define SYSCALL_GET_PROC_INFO           94
 
 #if !defined(__ASSEMBLY__)
 

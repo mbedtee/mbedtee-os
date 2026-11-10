@@ -15,7 +15,7 @@
 
 #if defined(CONFIG_REEFS_ANTIROLLBACK_RPMB)
 
-#define RPMB_PATH_MAX FS_NAME_MAX
+#define RPMB_PATH_MAX FS_PATH_MAX
 
 /*
  * Build RPMB mirror path from REEFS path
@@ -36,13 +36,14 @@ static int reefs_rpmb_path(char *out, size_t outlen, const char *reefs_path)
 	if (ret < 0 || (size_t)ret >= outlen)
 		return -ENAMETOOLONG;
 
-	DMSG("rpmbfs_path %s\n", out);
+	DMSG("reefs_rpmb_path %s\n", out);
 
 	return 0;
 }
 
 /*
- * Initialize RPMB protection
+ * Nothing to set up: each access opens its mirror through the fs layer.
+ * Mounting reefs calls this once to say the mirror is in use.
  */
 int reefs_rpmb_init(void)
 {
@@ -164,10 +165,9 @@ int reefs_rpmb_verify_hdr(const char *path, const struct reefs_hdr *hdr)
 
 	if (n != sizeof(rpmb_hdr)) {
 		/*
-		 * Short read: RPMB record is corrupted (partial write
-		 * from a previous non-atomic failure).  Unlink the
-		 * corrupted record and re-establish baseline from
-		 * current REE header.
+		 * Short read: the RPMB record is corrupted, a partial write
+		 * from a previous non-atomic failure. Writing the header again
+		 * from the REE copy re-establishes it.
 		 */
 		EMSG("RPMB record corrupted for %s (read %zd != %zu),"
 			" rebuilding\n", rpmb_path, n, sizeof(rpmb_hdr));

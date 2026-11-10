@@ -13,18 +13,21 @@
 
 #include <reefs_rpc.h>
 
-#define TEEFS_DIR    "/user"
-#define REEFS_BINARY  "/ta.ramfs"
+#define RAMFS_TA_DIR	"/user"
+#define REEFS_TA_IMAGE	"/ta.ramfs"
 
-static struct delayed_work dw = {0};
+/* the REE side comes up after the TEE: probe its image until it answers */
+#define RAMFS_TA_FIRST_US	(1000 * 1000)
+#define RAMFS_TA_RETRY_US	(200 * 1000)
+
+static struct delayed_work ramfs_ta_dw = {0};
 
 static struct file_system ramfs_ta = {
 	.name = "ramfs",
-	.mnt = {TEEFS_DIR},
+	.flags = FS_SRC_RAM | FS_PROC_PREFIX,
+	.mnt = {.path = RAMFS_TA_DIR},
 	.mount = fat_mount,
 	.umount = fat_umount,
-	.getpath = fs_getpath,
-	.putpath = fs_putpath,
 };
 
 static int ramfs_ta_mount(void)
@@ -49,17 +52,27 @@ static int ramfs_ta_mount(void)
 	return sched_setscheduler(ret, SCHED_RR, &p);
 }
 
-static void ramfs_ta_transfer(struct work *w)
+/*
+ * Pull the TA ramfs image out of the REE and mount it. Both the RPC callee
+ * and the image show up only once the REE side runs, so this retries.
+ */
+static void ramfs_ta_transfer(struct work *)
 {
 	char *buff = ramfs_ta.mnt.addr;
 	off_t tsize = ramfs_ta.mnt.size;
-	off_t fd = -1, offset = 0;
-	off_t rdbytes = 0, bsize = 0;
+	off_t offset = 0, rdbytes = 0, bsize = 0;
+	int fd = -1;
 
-	if (!rpc_test_callee() || ((fd = reefs_rpc_open(
-			REEFS_BINARY, O_RDONLY)) < 0)) {
-		DMSG("%s not ready ret %ld\n", REEFS_BINARY, fd);
-		schedule_delayed_work(&dw, 200000);
+	if (!rpc_test_callee()) {
+		DMSG("REE callee not ready\n");
+		schedule_delayed_work(&ramfs_ta_dw, RAMFS_TA_RETRY_US);
+		return;
+	}
+
+	fd = reefs_rpc_open(REEFS_TA_IMAGE, O_RDONLY);
+	if (fd < 0) {
+		DMSG("%s not ready, ret %d\n", REEFS_TA_IMAGE, fd);
+		schedule_delayed_work(&ramfs_ta_dw, RAMFS_TA_RETRY_US);
 		return;
 	}
 
@@ -118,8 +131,8 @@ static void __init ramfs_ta_init(void)
 	ramfs_ta.mnt.addr = phys_to_virt(ramfs_ta_start());
 	ramfs_ta.mnt.size = ramfs_ta_size();
 
-	INIT_DELAYED_WORK(&dw, ramfs_ta_transfer);
-	schedule_delayed_work(&dw, 1000000);
+	INIT_DELAYED_WORK(&ramfs_ta_dw, ramfs_ta_transfer);
+	schedule_delayed_work(&ramfs_ta_dw, RAMFS_TA_FIRST_US);
 }
 
 MODULE_INIT_LATE(ramfs_ta_init);

@@ -7,38 +7,72 @@
 #include <fs.h>
 #include <fatfs.h>
 #include <thread.h>
+#include <debugfs.h>
 #include <kmalloc.h>
 
 static SPIN_LOCK(__fslock);
 static LIST_HEAD(__fslist);
 
 /*
- * if the fs_getpath assigns own folder for this proc,
- * then create this folder to match the assigned prefix
+ * create "<mnt>/<name>" below a mount point. @path is the caller's
+ * scratch buffer: this runs while a mount is being set up, and another
+ * FS_PATH_MAX buffer on that stack does not fit a 32-bit kernel (usually 4KB).
  */
-void fs_create(const char *name)
+int fs_mkdir_at(const char *mnt, const char *name, char *path, size_t len)
 {
-	unsigned long l = 0;
-	char path[FS_PATH_MAX];
+	int n = snprintf(path, len, "%s/%s", mnt, name);
+
+	if ((n < 0) || ((size_t)n >= len))
+		return -ENAMETOOLONG;
+
+	return sys_mkdir(path, 0700);
+}
+
+/*
+ * Every mount with FS_PROC_PREFIX gives a non-privileged process a folder of
+ * its own, named after it: this makes the one @name needs in every such mount,
+ * so the path fs_getpath() builds for it is a path that exists.
+ */
+void fs_mkdir_proc(const char *name)
+{
 	struct file_system *fs = NULL, *_fs = NULL;
+	char *path = NULL;
+
+	if (!name)
+		return;
+
+	path = kmalloc(FS_PATH_MAX);
+	if (!path)
+		return;
 
 	list_for_each_entry_safe(fs, _fs, &__fslist, node) {
-		if (fs->getpath != fs_getpath)
+		if (!(fs->flags & FS_PROC_PREFIX))
 			continue;
-		l = snprintf(path, sizeof(path), "%s/%s", fs->mnt.path, name);
-		if (l >= sizeof(path))
-			continue;
-		sys_mkdir(path, 0700);
+		fs_mkdir_at(fs->mnt.path, name, path, FS_PATH_MAX);
 	}
+
+	kfree(path);
+}
+
+/* the plain path helpers are the default, a FS only overrides them */
+static void fs_default_ops(struct file_system *fs)
+{
+	if (!fs->getpath)
+		fs->getpath = fs_getpath;
+	if (!fs->putpath)
+		fs->putpath = fs_putpath;
 }
 
 int fs_mount(struct file_system *fs)
 {
-	int ret = -1;
+	int ret = 0;
 	unsigned long flags = 0;
 	struct file_system *curr = NULL;
+	bool made = false;
 
-	/* Check for duplicate mount point */
+	fs_default_ops(fs);
+
+	/* one mount per point */
 	spin_lock_irqsave(&__fslock, flags);
 	list_for_each_entry(curr, &__fslist, node) {
 		if (strcmp(curr->mnt.path, fs->mnt.path) == 0) {
@@ -48,34 +82,47 @@ int fs_mount(struct file_system *fs)
 	}
 	spin_unlock_irqrestore(&__fslock, flags);
 
+	ret = fs_volume_setup(fs);
+	if (ret != 0)
+		return ret;
+
 	if (fs->mount) {
-		sys_mkdir(fs->mnt.path, 0700);
+		made = (sys_mkdir(fs->mnt.path, 0700) == 0);
 
 		ret = fs->mount(fs);
 		if (ret != 0) {
-			EMSG("mount %s @ %s failed\n",
-				fs->name, fs->mnt.path);
+			if (!(fs->flags & FS_OPTIONAL))
+				EMSG("mount %s @ %s failed\n",
+					fs->name, fs->mnt.path);
+			/*
+			 * Drop the point this mount made: a path with no file
+			 * system behind it has to stay absent.
+			 */
+			if (made)
+				sys_rmdir(fs->mnt.path);
+			fs_volume_destroy(&fs->mnt.vol);
 			return ret;
 		}
 	}
 
 	spin_lock_irqsave(&__fslock, flags);
-	/* Double check */
+	/* another mount may have taken the point while this one was set up */
 	list_for_each_entry(curr, &__fslist, node) {
 		if (strcmp(curr->mnt.path, fs->mnt.path) == 0) {
 			spin_unlock_irqrestore(&__fslock, flags);
-			/* Rollback mount */
+			/* the mount succeeded, so take it down again */
 			if (fs->umount)
 				fs->umount(fs);
+			fs_volume_destroy(&fs->mnt.vol);
 			return -EEXIST;
 		}
 	}
 	list_add_tail(&fs->node, &__fslist);
 	spin_unlock_irqrestore(&__fslock, flags);
 
-	/* See fs_create() todo */
+	/* every non privileged process gets its own folder in this mount */
 	if ((IS_ENABLED(CONFIG_USER)) &&
-		(fs->getpath == fs_getpath))
+		(fs->flags & FS_PROC_PREFIX))
 		process_handle_fs(fs->mnt.path);
 
 	return 0;
@@ -86,86 +133,94 @@ int fs_umount(struct file_system *fs)
 	int ret = -EINVAL;
 	unsigned long flags = 0;
 	const char *path = NULL;
-	int (*umount)(struct file_system *fs) = NULL;
+	int synced = 0;
+	int (*umount_fn)(struct file_system *fs) = NULL;
 
 	if (fs) {
 		spin_lock_irqsave(&__fslock, flags);
 		if (fs->refc == 0) {
 			path = fs->mnt.path;
 			list_del(&fs->node);
-			umount = fs->umount;
+			umount_fn = fs->umount;
 			ret = 0;
 		} else {
 			ret = -EBUSY;
 		}
 		spin_unlock_irqrestore(&__fslock, flags);
-
-		if (umount)
-			umount(fs);
-		if (ret == 0)
-			sys_rmdir(path);
 	}
 
-	return ret;
+	if (ret != 0)
+		return ret;
+
+	/* cached bytes first, then the FS state, then the volume */
+	if (fs->flush)
+		fs->flush(fs);
+
+	/* the FS gets to say what its own teardown found */
+	if (umount_fn)
+		ret = umount_fn(fs);
+
+	synced = fs_volume_sync(&fs->mnt.vol);
+	fs_volume_destroy(&fs->mnt.vol);
+	sys_rmdir(path);
+
+	return ret != 0 ? ret : synced;
 }
 
+/*
+ * Does @path land inside the FS mounted at @mnt, and how much of it does the
+ * mount point cover? 0 when @path is not below @mnt at all.
+ *
+ * A bare prefix is not enough, "/blk10" is not inside "/blk1".
+ */
+static size_t fs_path_match(const char *path, const char *mnt)
+{
+	size_t mnt_len = strlen(mnt);
+	size_t cmp_len = mnt_len;
+
+	/* a relative path skips the mount point's leading '/' */
+	if ((path[0] != '/') && (mnt_len > 0) && (mnt[0] == '/')) {
+		mnt++;
+		cmp_len--;
+	}
+
+	if (cmp_len == 0)
+		return 0;
+
+	if (strncmp(path, mnt, cmp_len) != 0)
+		return 0;
+
+	/* the boundary is a separator, or the path ends there */
+	if ((path[cmp_len] == '\0') || (path[cmp_len] == '/') ||
+		(mnt[cmp_len - 1] == '/'))
+		return cmp_len;
+
+	return 0;
+}
+
+/* the mount that @path lands in, the longest prefix winning */
 static struct file_system *fs_of(const char *path)
 {
 	struct file_system *fs = NULL, *best_match = NULL;
-	size_t best_len = 0;
-	bool is_absolute = false;
+	size_t best_len = 0, match_len = 0;
 
 	if (!path)
 		return NULL;
 
-	is_absolute = (*path == '/');
-
 	list_for_each_entry(fs, &__fslist, node) {
-		const char *mnt = fs->mnt.path;
-		size_t mnt_len = strlen(mnt);
-		size_t cmp_len = mnt_len;
-
 		/*
-		 * For relative path (e.g. "etc/init"), skip the leading '/'
-		 * of the mount point (e.g. compare with "etc" of "/etc")
+		 * Longest prefix wins: with "/" and "/cblk0" mounted,
+		 * "/cblk0/file" matches "/cblk0", not "/".
 		 */
-		if (!is_absolute) {
-			if (mnt_len > 0 && mnt[0] == '/') {
-				mnt++;
-				cmp_len--;
-			}
-		}
-
-		if (cmp_len == 0)
-			continue;
-
-		/* Check if path starts with the mount point */
-		if (strncmp(path, mnt, cmp_len) == 0) {
-			/*
-			 * Boundary check to avoid partial match (e.g. /data vs /data2)
-			 * Match if:
-			 * 1. End of path string
-			 * 2. Next char is separator '/'
-			 * 3. Mount point itself ends with separator (e.g. root "/")
-			 */
-			char next = path[cmp_len];
-
-			if (next == '\0' || next == '/' || mnt[cmp_len - 1] == '/') {
-				/*
-				 * Longest Prefix Match:
-				 * If we have both "/" and "/data" mounted,
-				 * path "/data/file" should match "/data" (len=5), not "/" (len=1).
-				 */
-				if (cmp_len > best_len) {
-					best_len = cmp_len;
-					best_match = fs;
-				}
-			}
+		match_len = fs_path_match(path, fs->mnt.path);
+		if (match_len > best_len) {
+			best_len = match_len;
+			best_match = fs;
 		}
 	}
 
-	/* Fallback for relative paths to root fs */
-	if (!best_match && !is_absolute)
+	/* a relative path belongs to the first mount, the root */
+	if (!best_match && (path[0] != '/'))
 		best_match = list_first_entry_or_null(&__fslist,
 				struct file_system, node);
 
@@ -211,9 +266,14 @@ int fs_getpath(struct file_path *p)
 	size_t alloc_len = 0;
 	const char *suffix = NULL;
 
-	FMSG("alloc_path %s\n", p->path);
+	FMSG("getpath %s\n", p->path);
 
-	if (!proc->c->privilege)
+	/*
+	 * Only a mount with FS_PROC_PREFIX carries the name, and
+	 * fs_mkdir_proc() makes exactly that folder: the path a process
+	 * resolves and the folder that exists answer to the same flag.
+	 */
+	if ((fs->flags & FS_PROC_PREFIX) && !proc->c->privilege)
 		prefix_len = strlen(proc->c->name);
 
 	/*
@@ -256,7 +316,7 @@ int fs_getpath(struct file_path *p)
 	}
 	strlcpy(ptr, suffix, end - ptr);
 
-	FMSG("relpath %s\n\n", dst);
+	FMSG("path %s\n\n", dst);
 	p->path = dst;
 	return 0;
 }
@@ -267,64 +327,112 @@ void fs_putpath(struct file_path *p)
 }
 
 /*
- * suspend all sub-file-systems
+ * Prepare every mount for a system suspend.
+ *
+ * Per mount: the FS pushes its own caches out and drops them, then the
+ * framework flushes the volume. This runs before the drivers are quiesced,
+ * and because the caches are dropped, resuming needs nothing from the FS.
  */
 void fs_suspend(void)
 {
 	struct file_system *fs = NULL;
 
-	/*
-	 * suspend the all sub file-systems
-	 * no race condition at this moment
-	 */
 	list_for_each_entry_reverse(fs, &__fslist, node) {
-		if (fs->suspend)
-			fs->suspend(fs);
+		if (fs->flush)
+			fs->flush(fs);
+
+		if (fs_volume_sync(&fs->mnt.vol) != 0)
+			EMSG("%s: volume flush failed\n", fs->mnt.path);
 	}
 }
 
-/*
- * resume all sub-file-systems
- */
-void fs_resume(void)
-{
-	struct file_system *fs = NULL;
+#define FS_DEBUGFS_MAX	16
 
-	/*
-	 * resume the all sub file-systems
-	 * no race condition at this moment
-	 */
-	list_for_each_entry(fs, &__fslist, node) {
-		if (fs->resume)
-			fs->resume(fs);
+/* left align @s in a field of @width; the kernel printf has no '%-Ns' */
+static size_t fs_list_field(char *buf, size_t size, size_t used,
+		const char *s, size_t width)
+{
+	size_t len = strlen(s);
+	size_t i = 0;
+
+	for (i = 0; (i < len) || (i < width); i++) {
+		if (used + 1 >= size)
+			break;
+
+		buf[used++] = (i < len) ? s[i] : ' ';
 	}
+
+	buf[used] = '\0';
+
+	return used;
 }
 
 static int fs_debugfs_info(struct debugfs_file *d)
 {
-	unsigned long flags = 0;
+	/* name, mount point, mode, total, free, RAM image; '-' when absent */
+	struct file_system *pinned[FS_DEBUGFS_MAX];
 	struct file_system *fs = NULL;
-	size_t totalsz = 0, idlesz = 0;
+	struct statfs st;
+	char line[160], totsz[16], freesz[16], addr[24];
+	unsigned long flags = 0;
+	size_t used = 0;
+	bool more = false;
+	int n = 0, i = 0;
 
+	/*
+	 * statfs may sleep, so the mounts are pinned under the lock and the
+	 * hooks run without it; umount() refuses a mount that has a reference.
+	 */
 	spin_lock_irqsave(&__fslock, flags);
 	list_for_each_entry(fs, &__fslist, node) {
-		debugfs_printf(d, "%s\ttype %s\ton %s", fs->name,
-			fs->type, fs->mnt.path);
-		if (strlen(fs->mnt.path) < 4)
-			debugfs_printf(d, "\t");
-
-		if (fs->getsize) {
-			fs->getsize(fs, &totalsz, &idlesz);
-			debugfs_printf(d, "   %08lx %08lx",
-				(unsigned long)totalsz, (unsigned long)idlesz);
+		if ((size_t)n == ARRAY_SIZE(pinned)) {
+			more = true;
+			break;
 		}
 
-		if (fs->mnt.addr)
-			debugfs_printf(d, " %p", fs->mnt.addr);
-
-		debugfs_printf(d, "\n");
+		fs->refc++;
+		pinned[n++] = fs;
 	}
 	spin_unlock_irqrestore(&__fslock, flags);
+
+	for (i = 0; i < n; i++) {
+		memset(&st, 0, sizeof(st));
+
+		fs = pinned[i];
+
+		if (fs->statfs && (fs->statfs(fs, &st) == 0)) {
+			snprintf(totsz, sizeof(totsz), "%08llx",
+				(unsigned long long)(st.f_blocks * st.f_bsize));
+			snprintf(freesz, sizeof(freesz), "%08llx",
+				(unsigned long long)(st.f_bfree * st.f_bsize));
+		} else {
+			strlcpy(totsz, "-", sizeof(totsz));
+			strlcpy(freesz, "-", sizeof(freesz));
+		}
+
+		if (fs_source(fs) == FS_SRC_RAM)
+			snprintf(addr, sizeof(addr), "%p", fs->mnt.addr);
+		else
+			strlcpy(addr, "-", sizeof(addr));
+
+		used = 0;
+		used = fs_list_field(line, sizeof(line), used, fs->name, 8);
+		used = fs_list_field(line, sizeof(line), used, fs->mnt.path, 8);
+		used = fs_list_field(line, sizeof(line), used,
+			(fs->flags & FS_RO) ? "ro" : "rw", 4);
+		used = fs_list_field(line, sizeof(line), used, totsz, 9);
+		used = fs_list_field(line, sizeof(line), used, freesz, 9);
+		fs_list_field(line, sizeof(line), used, addr, 0);
+
+		debugfs_printf(d, "%s\n", line);
+	}
+
+	/* FS_DEBUGFS_MAX entries at most, say when one was left out */
+	if (more)
+		debugfs_printf(d, "(more than %d mounts)\n", n);
+
+	for (i = 0; i < n; i++)
+		fs_put(pinned[i]);
 
 	return 0;
 }

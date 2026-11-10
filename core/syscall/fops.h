@@ -34,9 +34,13 @@ long do_syscall_fstat(int fd, struct stat *st);
 
 long do_syscall_stat(const char *path, struct stat *st);
 
+long do_syscall_statfs(const char *path, struct statfs *st);
+
 long do_syscall_rename(const char *oldpath, const char *newpath);
 
 long do_syscall_ftruncate(int fd, off_t size);
+
+long do_syscall_fsync(int fd);
 
 long do_syscall_mkdir(const char *path, mode_t mode);
 

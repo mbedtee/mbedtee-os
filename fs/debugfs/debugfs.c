@@ -42,7 +42,7 @@ static void debugfs_free_node(struct tfs_node *n)
 	kfree(d);
 }
 
-static int debugfs_alloc(struct debugfs_file *d)
+static int debugfs_buf_alloc(struct debugfs_file *d)
 {
 	kvfree(d->buf);
 
@@ -57,7 +57,7 @@ static int debugfs_alloc(struct debugfs_file *d)
 	return d->buf ? 0 : -ENOMEM;
 }
 
-static void debugfs_free(struct debugfs_file *d)
+static void debugfs_buf_free(struct debugfs_file *d)
 {
 	d->pos = 0;
 	d->cnt = 0;
@@ -124,7 +124,7 @@ static int debugfs_close(struct file *f)
 	}
 
 	tfs_lock(fs);
-	debugfs_free(df);
+	debugfs_buf_free(df);
 	tfs_put_node(fs, n);
 	tfs_unlock(fs);
 
@@ -132,27 +132,30 @@ static int debugfs_close(struct file *f)
 	return 0;
 }
 
-static void debugfs_rmdir(struct tfs *fs,
-	struct tfs_node *dir)
+/*
+ * Unlink @n and, for a directory, everything below it. A node holds one
+ * reference for its directory entry and the caller one for the lookup: this
+ * drops the entry reference, the caller drops the lookup one.
+ */
+static void debugfs_remove_node(struct tfs *fs, struct tfs_node *n)
 {
-	struct tfs_node *n = NULL, *tmp = NULL;
+	struct tfs_node *child = NULL, *tmp = NULL;
 
-	list_for_each_entry_safe(n, tmp, &dir->nodes, node) {
-		if (n->attr & TFS_ATTR_ARC) {
-			list_del(&n->node);
-			tfs_put_node(fs, n);
-		} else {
-			debugfs_rmdir(fs, n);
-		}
+	if (n->attr & TFS_ATTR_ARC) {
+		list_del(&n->node);
+		tfs_put_node(fs, n);
+		return;
 	}
 
-	list_del(&dir->node);
-	tfs_put_node(fs, dir);
+	list_for_each_entry_safe(child, tmp, &n->nodes, node)
+		debugfs_remove_node(fs, child);
+
+	list_del(&n->node);
+	tfs_put_node(fs, n);
 }
 
 int debugfs_remove(const char *path)
 {
-	int ret = -1;
 	struct tfs_node *n = NULL;
 	struct tfs *fs = &debugfs_tfs;
 
@@ -160,23 +163,15 @@ int debugfs_remove(const char *path)
 
 	n = tfs_get_node(fs, path);
 	if (!n) {
-		ret = -ENOENT;
-		goto out;
+		tfs_unlock(fs);
+		return -ENOENT;
 	}
 
-	if (n->attr & TFS_ATTR_ARC) {
-		list_del(&n->node);
-		tfs_put_node(fs, n);
-	} else {
-		debugfs_rmdir(fs, n);
-	}
-
-	ret = 0;
-
-out:
+	debugfs_remove_node(fs, n);
 	tfs_put_node(fs, n);
+
 	tfs_unlock(fs);
-	return ret;
+	return 0;
 }
 
 int debugfs_create(const char *path,
@@ -231,18 +226,19 @@ void debugfs_printf(struct debugfs_file *d, const char *fmt, ...)
 		d->size - d->cnt, fmt, ap);
 	va_end(ap);
 
-/* discard error */
+	/* discard error */
 	if (len < 0)
 		len = 0;
 
 	d->required += len;
 
-/* add 1 bytes for terminal null byte */
+	/* add 1 byte for the terminal null byte */
 	if (d->cnt + len + 1 < d->size) {
 		d->cnt += len;
 		return;
 	}
 
+	/* the buffer is full: the next read regenerates into a larger one */
 	d->cnt = d->size;
 }
 
@@ -268,7 +264,7 @@ static ssize_t debugfs_read(struct file *f, void *buf, size_t cnt)
 			goto out;
 
 		if (!d->buf) {
-			ret = debugfs_alloc(d);
+			ret = debugfs_buf_alloc(d);
 			if (ret != 0)
 				goto out;
 		}
@@ -278,17 +274,17 @@ static ssize_t debugfs_read(struct file *f, void *buf, size_t cnt)
 			if (ret != 0)
 				goto out;
 
-			/* buffer is enough */
+			/* the generator did not fill the buffer: it is done */
 			if (d->size != d->cnt) {
 				/*
-				 * add 1 bytes for terminal null byte
-				 * this helps the userspace to do the EOF check
+				 * count the terminal null byte as content:
+				 * it lets userspace see the end of the data
 				 */
 				d->cnt++;
 				break;
 			}
 
-			ret = debugfs_alloc(d);
+			ret = debugfs_buf_alloc(d);
 			if (ret != 0)
 				goto out;
 		} while (1);
@@ -304,11 +300,11 @@ static ssize_t debugfs_read(struct file *f, void *buf, size_t cnt)
 	d->pos += ret;
 
 	if (d->cnt == 0)
-		debugfs_free(d);
+		debugfs_buf_free(d);
 
 out:
 	if (ret < 0)
-		debugfs_free(d);
+		debugfs_buf_free(d);
 	else
 		tfs_update_time(&n->atime, NULL, NULL);
 
@@ -318,13 +314,13 @@ out:
 
 static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 {
-	ssize_t ret = -EINVAL;
+	ssize_t ret = 0;
 	struct debugfs_file *d = f->priv;
 	struct tfs_node *n = f->fs_priv;
 	struct debugfs_fnode *dn = debugfs_fnode_of(n);
 
 	if (!buf)
-		return ret;
+		return -EINVAL;
 
 	if (!dn->fops->write)
 		return -ENXIO;
@@ -350,7 +346,7 @@ static int debugfs_fstat(struct file *f, struct stat *st)
 
 	tfs_lock_node(n);
 
-	st->st_blksize = 1;
+	st->st_blksize = PAGE_SIZE;
 	st->st_blocks = df->cnt;
 	st->st_size = df->cnt;
 	tfs_fill_stat(n, st);
@@ -378,7 +374,7 @@ static struct tfs debugfs_tfs = {
 static struct file_system debugfs_fs = {
 	/* based on the tmpfs */
 	.name = "dbgfs",
-	.mnt = {"/debug", 0, 0},
+	.mnt = {.path = "/debug"},
 	TFS_FS_OPS(&debugfs_fnode_ops, &debugfs_tfs),
 };
 

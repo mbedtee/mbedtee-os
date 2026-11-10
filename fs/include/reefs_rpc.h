@@ -14,12 +14,12 @@ extern "C" {
 #include <rpc.h>
 #include <rpc/reefs.h>
 
-int reefs_rpc_open(const char *path, int wrflag);
+int reefs_rpc_open(const char *path, int flags);
 int reefs_rpc_close(int fd);
 ssize_t reefs_rpc_read(int fd, void *buff, size_t len);
-ssize_t reefs_rpc_write(int fd, void *buff, size_t len);
+ssize_t reefs_rpc_write(int fd, const void *buff, size_t len);
 ssize_t reefs_rpc_pread(int fd, void *buff, size_t len, off_t off);
-ssize_t reefs_rpc_pwrite(int fd, void *buff, size_t len, off_t off);
+ssize_t reefs_rpc_pwrite(int fd, const void *buff, size_t len, off_t off);
 int reefs_rpc_ftruncate(int fd, off_t len);
 int reefs_rpc_unlink(const char *path);
 int reefs_rpc_rename(const char *oldpath, const char *newpath);

@@ -33,6 +33,50 @@ config RAMFS
 		Say Y here to enable support for RAMFS.
 		By default this option is essential.
 
+choice
+	prompt "File system on a block device"
+	depends on FATFS && BLK
+	optional
+	default FATFS_DISK
+	help
+		The file system this build mounts on the block devices
+		the board has. A mount names the file system it brings
+		up and there is nowhere else to say it, so it is said
+		here once; another block file system adds an entry.
+
+config FATFS_DISK
+	bool "FATFS (fat12/16/32)"
+	help
+		Mount a FAT volume on every block device the board has,
+		each at the name of that device: /blk0, /blk1, ... or
+		/cblk0, /cblk1, ... with BLK_CRYPTO. The access mode is
+		fixed at build time, the same way the RAM images are.
+
+		A disk that is not there is not a fault: the volumes that
+		are mounted are the ones the board carries.
+
+endchoice
+
+config FATFS_DISK_FORMAT
+	bool "Create the file system when the device is blank"
+	depends on FATFS_DISK
+	default y
+	help
+		Say Y here to write a FAT volume onto a device that
+		holds nothing at all, so a fresh disk needs no host side
+		preparation. A device that carries bytes but no file
+		system is left alone and reported.
+
+config FATFS_DISK_RO
+	bool "Mount the block device volume read-only"
+	depends on FATFS_DISK
+	help
+		Mount the block device volumes read-only: every write,
+		create, unlink and truncate fails with EROFS, and no
+		cached sector is written back to the device. Useful when
+		the volume holds data the TEE only reads, such as a
+		firmware or key blob partition.
+
 config RAMFS_SIZE
 	int "RAMFS image size (KB)"
 	depends on RAMFS
@@ -101,12 +145,14 @@ config RPMB_FS_CACHE_ENTRIES
 	default 128
 	range 0 1024
 	help
-		Cache FAT entries in RAM for performance.
-		CRITICAL: This value MUST be >= number of files in RPMB.
-		Files in FAT slots beyond cache size will be inaccessible!
-		Set to CONFIG_RPMB_FS_MAX_FILES to ensure all files are cached.
+		Cache FAT entries in RAM for performance. A slot outside
+		the cache stays usable: a lookup walks the cache first and
+		then reads the FAT from RPMB in batches, so a cache smaller
+		than CONFIG_RPMB_FS_MAX_FILES costs reads, not files.
+
 		Memory usage: N x 256 bytes (e.g., 128 entries = 32KB RAM).
-		Set to 0 to disable caching (slow, reads FAT from RPMB on demand).
+		Set it to CONFIG_RPMB_FS_MAX_FILES to keep every entry in
+		RAM, or to 0 to read the FAT from RPMB on every access.
 
 config RPMB_FS_READ_BATCH
 	int "RPMB read batch size (blocks)"

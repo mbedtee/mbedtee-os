@@ -11,11 +11,10 @@
 
 static struct file_system ramfs_root = {
 	.name = "ramfs",
-	.mnt = {"/", NULL, 0},
+	.flags = FS_SRC_RAM | FS_PROC_PREFIX,
+	.mnt = {.path = "/"},
 	.mount = fat_mount,
 	.umount = fat_umount,
-	.getpath = fs_getpath,
-	.putpath = fs_putpath,
 };
 
 static void __init ramfs_root_init(void)

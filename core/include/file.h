@@ -33,6 +33,8 @@ struct poll_table;
 
 struct fdesc_atclose;
 
+struct statfs;
+
 /*
  * File context link to lower-level drivers
  */
@@ -102,12 +104,6 @@ struct file_operations {
 	int (*close)(struct file *filp);
 	ssize_t (*read)(struct file *filp, void *buf, size_t cnt);
 	ssize_t (*write)(struct file *filp, const void *buf, size_t cnt);
-	/*
-	 * Positional I/O: access @off without moving the file position, so
-	 * two users of the same 'struct file' need no lock around it. A
-	 * backend that owns a position should provide these; sys_pread()
-	 * and sys_pwrite() fall back to lseek()+read()/write() otherwise.
-	 */
 	ssize_t (*pread)(struct file *filp, void *buf, size_t cnt, off_t off);
 	ssize_t (*pwrite)(struct file *filp, const void *buf, size_t cnt, off_t off);
 	int (*mmap)(struct file *filp, struct vm_struct *vm);
@@ -115,6 +111,7 @@ struct file_operations {
 	int (*poll)(struct file *filp, struct poll_table *pt);
 
 	off_t (*lseek)(struct file *filp, off_t offset, int whence);
+	int (*fsync)(struct file *filp);
 	int (*ftruncate)(struct file *filp, off_t length);
 	int (*fstat)(struct file *filp, struct stat *st);
 	int (*rename)(struct file_system *fs, const char *oldpath, const char *newpath);
@@ -233,7 +230,11 @@ int sys_fstat(int fd, struct stat *st);
 
 int sys_stat(const char *path, struct stat *st);
 
+int sys_statfs(const char *path, struct statfs *st);
+
 int sys_ftruncate(int fd, off_t size);
+
+int sys_fsync(int fd);
 
 int sys_close(int fd);
 

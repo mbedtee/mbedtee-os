@@ -22,14 +22,17 @@
 #include <mbedtee_memcmp.h>
 #include <mbedcrypto/hkdf.h>
 #include <mbedcrypto/gcm.h>
-
 #include <rpc/rpmb.h>
 #include <rpc.h>
 #include <otp_huk.h>
 
 /* #define RPMB_FS_DEBUG_INTEGRITY */
 
-/* RPMB Response Results */
+/*
+ * RPMB Response Results: the codes a request can come back with, as the RPMB
+ * spec numbers them. A driver only acts on some of them, but all of them are
+ * what the device can report.
+ */
 #define RPMB_RES_OK					0x0000
 #define RPMB_RES_GENERAL_FAILURE	0x0001
 #define RPMB_RES_AUTH_FAILURE		0x0002
@@ -43,7 +46,21 @@
 #define RPMB_BLOCK_SIZE		256
 #define RPMB_BLOCK_PAYLOAD	240  /* 256 - 16 bytes GCM tag */
 #define RPMB_BLOCK_TAG		16
-#define RPMB_MAX_FILENAME	176
+
+/*
+ * The bytes of a frame that its MAC covers: the data, nonce, counter, address,
+ * block count, result and request/response fields, which the spec puts in the
+ * tail of the frame. 284 bytes, taken from the layout rather than typed in.
+ */
+#define RPMB_MAC_PROTECT_SIZE	(sizeof(struct rpmb_frame) - \
+				 offsetof(struct rpmb_frame, data))
+
+/*
+ * A FAT entry is a fixed 256-byte RPMB block. The name gets 168 bytes and
+ * 8 bytes before the tag are reserved for future format extensions; being
+ * inside the GCM-protected region, the spare bytes are authenticated too.
+ */
+#define RPMB_MAX_FILENAME	168
 #define RPMB_FAT_START		0
 
 #ifndef CONFIG_RPMB_FS_MAX_FILES
@@ -59,9 +76,8 @@
  * - CONFIG_RPMB_FS_READ_BATCH: Max blocks per read (1-32)
  * - CONFIG_RPMB_FS_WRITE_BATCH: Max blocks per write (1-32)
  *
- * Now correctly implements RPMB batch MAC verification:
- * - Read: Frames 0..(N-2) have MAC=0, frame N-1 has MAC covering all frames
- * - Write: MAC calculated over all frames, placed in last frame
+ * Batch MAC: a read batch carries its one valid MAC on the last frame, a
+ * write batch a MAC over every frame of it.
  */
 #if !defined(CONFIG_RPMB_FS_READ_BATCH)
 #define CONFIG_RPMB_FS_READ_BATCH 32 /* Default: 8KB batches */
@@ -113,7 +129,7 @@ static int rpmb_rpc_call(struct rpmb_cmd *cmd, size_t size)
 
 /* On-disk FAT Entry (256 bytes) */
 struct rpmb_fat_entry {
-	char filename[RPMB_MAX_FILENAME]; /* 176 bytes */
+	char filename[RPMB_MAX_FILENAME]; /* 168 bytes */
 	uint8_t fek[16];     /* 16 bytes, File Encryption Key (AES-128) */
 	uint8_t iv[16];      /* 16 bytes, Base IV for file */
 	uint32_t unique_id;  /* 4 bytes, Generation ID */
@@ -121,8 +137,15 @@ struct rpmb_fat_entry {
 	uint32_t start_addr; /* 4 bytes, Block index */
 	uint32_t size;       /* 4 bytes, File size */
 	uint32_t flags;      /* 4 bytes, 1 = Valid */
+	uint32_t atime;      /* 4 bytes, Last access (seconds) */
+	uint32_t mtime;      /* 4 bytes, Last modification (seconds) */
+	uint32_t ctime;      /* 4 bytes, Last status change (seconds) */
+	uint8_t reserved[8]; /* 8 bytes, zero, for future extensions */
+	/*
+	 * Must stay last: rpmb_fat_encrypt() encrypts everything before the
+	 * tag, so the timestamps and the reserved bytes are covered by it.
+	 */
 	uint8_t tag[16];     /* 16 bytes, GCM tag for FAT entry */
-	uint8_t reserved[12]; /* 12 bytes, Padding to 256 bytes */
 } __attribute__((packed));
 
 /* In-memory FS State */
@@ -138,12 +161,15 @@ struct rpmb_fs {
 	uint32_t unique_id_gen;
 	unsigned long *bitmap;
 
-	/* Total RPMB Size (block count) - Default: 4096 (1MB) */
+	/* how many blocks the RPMB partition holds */
 	uint32_t total_blkcnt;
-	/* RPMB Reliable Write Block Count - Default: 1 */
+	/* blocks one reliable write may cover */
 	uint32_t rel_wr_blkcnt;
-	/* Idle (free) block count for fs_getsize */
+	/* Idle (free) block count, reported by statfs */
 	uint32_t idle_blkcnt;
+
+	/* Timestamp of the root directory, which has no FAT entry */
+	uint32_t root_time;
 
 	struct list_head open_files;
 
@@ -159,14 +185,13 @@ struct rpmb_file {
 	int type;
 	int fat_idx;
 	int deleted;  /* Set when unlinked but still open (POSIX semantics) */
-	time_t open_time; /* File open time (RPMB FAT doesn't store timestamps) */
 
 	/*
 	 * Zero-copy pointer to fat_cache[fat_idx] when cache enabled.
 	 * Falls back to entry_local when cache disabled or unavailable.
 	 */
 	struct rpmb_fat_entry *entry;
-	struct rpmb_fat_entry entry_local;  /* Fallback when cache disabled */
+	struct rpmb_fat_entry entry_local;  /* the entry, when no cache slot */
 
 	/* Cached File GCM context */
 	struct mbedcrypto_aes_gcm_ctx gcm_ctx;
@@ -185,7 +210,21 @@ struct rpmb_write_checkpoint {
 	uint32_t start_addr;
 	uint32_t size;
 	uint32_t version;
+	uint32_t atime;
+	uint32_t mtime;
+	uint32_t ctime;
 	off_t pos;
+};
+
+/*
+ * What a write or a truncate took on the media, and what it replaces: the
+ * blocks are the change's own until its FAT entry is committed, and the extent
+ * they replaced is the file system's to reuse only after that.
+ */
+struct rpmb_write_extent {
+	uint32_t alloc_start;	/* first block the change took */
+	uint32_t alloc_count;	/* how many; 0 when it took none */
+	uint32_t old_start;	/* the extent they replace, relocation only */
 };
 
 /*
@@ -199,9 +238,15 @@ struct rpmb_write_checkpoint {
 struct fat_iter_ctx {
 	const char *name;                    /* name to match */
 	size_t len;                          /* name length (for prefix match) */
+	const char *newname;                 /* rename: what the prefix becomes */
 	int skip_idx;                        /* index to skip (-1 = none) */
 	struct rpmb_fat_entry *out;          /* output entry */
 	uint32_t counter;                    /* generic counter */
+	/* readdir: the buffer the entries go into, and the one that did not
+	 * fit there -- the call after it starts at that entry */
+	struct dirent **d;
+	size_t *cnt;
+	int stop_idx;
 };
 
 typedef int (*fat_entry_callback)(struct rpmb_fs *fs, int idx,
@@ -220,6 +265,9 @@ static inline void rpmb_save_checkpoint(
 	cp->start_addr = entry->start_addr;
 	cp->size = entry->size;
 	cp->version = entry->version;
+	cp->atime = entry->atime;
+	cp->mtime = entry->mtime;
+	cp->ctime = entry->ctime;
 	cp->pos = file_pos;
 }
 
@@ -230,9 +278,43 @@ static inline void rpmb_restore_checkpoint(
 	entry->start_addr = cp->start_addr;
 	entry->size = cp->size;
 	entry->version = cp->version;
+	entry->atime = cp->atime;
+	entry->mtime = cp->mtime;
+	entry->ctime = cp->ctime;
 
 	if (file_pos)
 		*file_pos = cp->pos;
+}
+
+/*
+ * Seconds for the on-disk timestamp fields. They hold 32 bits of epoch
+ * seconds; unlike time_t this keeps the FAT entry the same size on 32-bit
+ * and 64-bit builds.
+ */
+static uint32_t rpmb_now(void)
+{
+	time_t tsec = 0;
+
+	get_systime(&tsec, NULL);
+
+	return (uint32_t)tsec;
+}
+
+/*
+ * Refresh the timestamps the caller wants with the current time. Read
+ * access leaves atime alone, so a read never costs an RPMB write.
+ */
+static void rpmb_update_time(struct rpmb_fat_entry *entry,
+	bool atime, bool mtime, bool ctime)
+{
+	uint32_t now = rpmb_now();
+
+	if (atime)
+		entry->atime = now;
+	if (mtime)
+		entry->mtime = now;
+	if (ctime)
+		entry->ctime = now;
 }
 
 /* Calculate blocks needed for file size (FAT size is uint32_t) */
@@ -341,6 +423,8 @@ static int rpmb_fat_decrypt(struct rpmb_fs *fs, uint32_t idx,
 	aad[2] = (idx >> 16) & 0xFF;
 	aad[3] = (idx >> 24) & 0xFF;
 
+	memset(decrypted_entry, 0, sizeof(*decrypted_entry));
+
 	ret = mbedcrypto_aes_gcm_decrypt(&fs->fat_ctx,
 			iv, 16, aad, sizeof(aad),
 			(const unsigned char *)encrypted_entry, tag_offset,
@@ -366,14 +450,10 @@ static int rpmb_file_encrypt_block(struct rpmb_file *rf,
 
 	/* Build IV from file's base IV and block address (no version) */
 	rpmb_build_iv(iv, rf->entry->iv, block_addr);
-	LMSG("ENCRYPT: addr=%d actual_iv=%02x%02x%02x%02x...%02x%02x%02x%02x\n",
-		(int)block_addr, iv[0], iv[1], iv[2], iv[3], iv[8], iv[9], iv[10], iv[11]);
 
 	/* AAD = unique_id */
 	aad = (unsigned char *)&rf->entry->unique_id;
 	aadsz = sizeof(rf->entry->unique_id);
-	LMSG("ENCRYPT AAD: %02x%02x%02x%02x%02x%02x%02x%02x\n",
-	     aad[0], aad[1], aad[2], aad[3], aad[4], aad[5], aad[6], aad[7]);
 
 	/* Clear output block */
 	memset(out, 0, sizeof(*out));
@@ -404,14 +484,10 @@ static int rpmb_file_decrypt_block(struct rpmb_file *rf,
 
 	/* Build IV from file's base IV and block address (no version) */
 	rpmb_build_iv(iv, rf->entry->iv, block_addr);
-	LMSG("DECRYPT: addr=%d actual_iv=%02x%02x%02x%02x...%02x%02x%02x%02x\n",
-		(int)block_addr, iv[0], iv[1], iv[2], iv[3], iv[8], iv[9], iv[10], iv[11]);
 
 	/* AAD = unique_id */
 	aad = (unsigned char *)&rf->entry->unique_id;
 	aadsz = sizeof(rf->entry->unique_id);
-	LMSG("DECRYPT AAD: %02x%02x%02x%02x%02x%02x%02x%02x\n",
-	     aad[0], aad[1], aad[2], aad[3], aad[4], aad[5], aad[6], aad[7]);
 
 	ret = mbedcrypto_aes_gcm_decrypt(&rf->gcm_ctx,
 			iv, 16, aad, aadsz,
@@ -434,7 +510,8 @@ static int rpmb_calc_mac(const unsigned char *key, struct rpmb_frame *frame)
 	 * HMAC over data(256) + nonce(16) + counter(4) + addr(2) +
 	 * block_count(2) + result(2) + req_resp(2)
 	 */
-	ret = mbedcrypto_hmac_sha256(key, 32, frame->data, 284, computed_mac);
+	ret = mbedcrypto_hmac_sha256(key, 32, frame->data,
+			RPMB_MAC_PROTECT_SIZE, computed_mac);
 	if (ret != 0)
 		return -EACCES;
 
@@ -540,8 +617,8 @@ out:
 }
 
 /*
- * Calculate MAC for batch-read (only the last
- * frame has valid MAC according to RPMB spec)
+ * Verify the MAC of a batch read: the RPMB spec puts the only valid one on the
+ * last frame, and it covers every frame of the batch.
  */
 static int rpmb_verify_batch_mac(const unsigned char *key,
 	struct rpmb_frame *frames, size_t nframes,
@@ -565,15 +642,14 @@ static int rpmb_verify_batch_mac(const unsigned char *key,
 	if (ret != 0)
 		goto cleanup;
 
-	/* Accumulate data from all frames (284 bytes each) */
+	/* Accumulate data from all frames */
 	for (i = 0; i < nframes; i++) {
 		/*
-		 * RPMB_MAC_PROTECT_DATA_SIZE = 284 bytes:
 		 * data(256) + nonce(16) + counter(4) + addr(2) +
 		 * block_count(2) + result(2) + req_resp(2)
 		 */
 		ret = mbedcrypto_hmac_sha256_update(&mctx->ctx,
-			frames[i].data, 284);
+			frames[i].data, RPMB_MAC_PROTECT_SIZE);
 		if (ret != 0)
 			goto cleanup;
 	}
@@ -712,12 +788,11 @@ static int rpmb_calc_batch_write_mac(const unsigned char *key,
 	/* Accumulate data from all frames */
 	for (i = 0; i < nframes; i++) {
 		/*
-		 * RPMB_MAC_PROTECT_DATA_SIZE = 284 bytes:
 		 * data(256) + nonce(16) + counter(4) + addr(2) +
 		 * block_count(2) + result(2) + req_resp(2)
 		 */
 		ret = mbedcrypto_hmac_sha256_update(&mctx->ctx,
-			frames[i].data, 284);
+			frames[i].data, RPMB_MAC_PROTECT_SIZE);
 		if (ret != 0)
 			goto cleanup;
 	}
@@ -796,7 +871,7 @@ retry_batch:
 			goto out;
 		}
 
-		/* Check the last frame for status (since it's a multi-block write) */
+		/* one frame answers a write, its result covers the batch */
 		if (be16_to_cpu(cmd->frames[0].result) != RPMB_RES_OK) {
 			EMSG("RPMB Write failed: result=0x%04x counter=%d\n",
 				be16_to_cpu(cmd->frames[0].result),
@@ -861,15 +936,17 @@ static inline int rpmb_flush_batch(uint32_t start_addr,
 {
 	int ret = 0;
 
-	if (*batch_count > 0) {
-		ret = rpmb_write_data(start_addr, batch, *batch_count, write_counter);
-		if (ret == 0)
-			*batch_count = 0;
-		if (ret != 0)
-			EMSG("RPMB Write ret %d...\n", ret);
+	if (*batch_count == 0)
+		return 0;
+
+	ret = rpmb_write_data(start_addr, batch, *batch_count, write_counter);
+	if (ret != 0) {
+		EMSG("RPMB write failed, ret %d\n", ret);
+		return ret;
 	}
 
-	return ret;
+	*batch_count = 0;
+	return 0;
 }
 
 /* Fill hole region in a block with zeros (RMW or direct zero encryption) */
@@ -1090,6 +1167,24 @@ out:
 	return ret;
 }
 
+/*
+ * Caller holds fs->mlock.
+ *
+ * An open handle outside the FAT cache keeps its own copy of the entry. A
+ * successful FAT write has to refresh that copy as well, or fstat() and a
+ * later write keep working on the fields as they were at open time.
+ */
+static void rpmb_refresh_open_entry(struct rpmb_fs *fs, int idx,
+	const struct rpmb_fat_entry *entry)
+{
+	struct rpmb_file *rf;
+
+	list_for_each_entry(rf, &fs->open_files, node) {
+		if ((rf->fat_idx == idx) && (rf->entry != entry))
+			memcpy(rf->entry, entry, sizeof(*entry));
+	}
+}
+
 static int rpmb_fs_write_fat_entry(struct rpmb_fs *fs,
 	int idx, struct rpmb_fat_entry *entry)
 {
@@ -1109,9 +1204,15 @@ static int rpmb_fs_write_fat_entry(struct rpmb_fs *fs,
 	ret = rpmb_write_data(RPMB_FAT_START + idx,
 			&block, 1, &fs->write_counter);
 
-	/* Always update FAT cache on successful write (write-through cache) */
-	if (ret == 0 && fs->fat_cache && idx < RPMB_FAT_CACHED)
-		memcpy(&fs->fat_cache[idx], entry, sizeof(*entry));
+	/* Write-through: the cache, or the open handle's private copy */
+	if (ret == 0) {
+		if (fs->fat_cache && idx < RPMB_FAT_CACHED) {
+			if (&fs->fat_cache[idx] != entry)
+				memcpy(&fs->fat_cache[idx], entry, sizeof(*entry));
+		} else {
+			rpmb_refresh_open_entry(fs, idx, entry);
+		}
+	}
 
 	return ret;
 }
@@ -1323,29 +1424,25 @@ out:
  * @fs: Filesystem context
  * @new_blocks: Target block count
  * @force_relocate: Force CoW relocation (e.g., non-atomic overwrite)
- * @batch_buf: Optional batch buffer for relocation (can be NULL)
- * @batch_size: Size of batch buffer
- * @out_alloc_start: [out] Start address of newly allocated blocks
- * @out_alloc_count: [out] Number of newly allocated blocks
- * @out_old_start: [out] Old start address if relocated (0 if not)
+ * @batch_blocks: Optional batch buffer for relocation (can be NULL)
+ * @max_batch: How many blocks that buffer holds
+ * @ext: [out] what was taken, and what it replaces
  *
  * Returns 0 on success, negative error on failure.
- * Caller must free old blocks after FAT commit if out_old_start != 0.
+ * Caller must free @ext->old_start after the FAT commit, if it is not 0.
  */
 static int rpmb_alloc_or_extend(struct rpmb_file *rf, struct rpmb_fs *fs,
 	uint32_t new_blocks, bool force_relocate,
-	struct rpmb_data_block *batch_buf, uint32_t batch_size,
-	uint32_t *out_alloc_start, uint32_t *out_alloc_count, uint32_t *out_old_start)
+	struct rpmb_data_block *batch_buf, uint32_t max_batch,
+	struct rpmb_write_extent *ext)
 {
 	struct rpmb_fat_entry *entry = rf->entry;
 	uint32_t old_blocks = rpmb_blocks_for_size(entry->size);
-	uint32_t start = 0, new_start = 0, free_start = 0;
+	uint32_t start = 0, new_start = 0, got_start = 0;
 	uint32_t needed = 0, next_start = 0;
 	int ret = 0;
 
-	*out_alloc_start = 0;
-	*out_alloc_count = 0;
-	*out_old_start = 0;
+	memset(ext, 0, sizeof(*ext));
 
 	if (new_blocks == 0)
 		return 0;
@@ -1356,8 +1453,8 @@ static int rpmb_alloc_or_extend(struct rpmb_file *rf, struct rpmb_fs *fs,
 		if (ret != 0)
 			return ret;
 		entry->start_addr = start;
-		*out_alloc_start = start;
-		*out_alloc_count = new_blocks;
+		ext->alloc_start = start;
+		ext->alloc_count = new_blocks;
 		return 0;
 	}
 
@@ -1365,16 +1462,16 @@ static int rpmb_alloc_or_extend(struct rpmb_file *rf, struct rpmb_fs *fs,
 	if (!force_relocate && new_blocks > old_blocks) {
 		needed = new_blocks - old_blocks;
 		next_start = entry->start_addr + old_blocks;
-		ret = rpmb_fs_alloc_blocks(fs, needed, next_start, &free_start);
-		if (ret == 0 && free_start == next_start) {
+		ret = rpmb_fs_alloc_blocks(fs, needed, next_start, &got_start);
+		if (ret == 0 && got_start == next_start) {
 			/* Extended in-place */
-			*out_alloc_start = next_start;
-			*out_alloc_count = needed;
+			ext->alloc_start = next_start;
+			ext->alloc_count = needed;
 			return 0;
 		}
 		/* Allocation succeeded but not contiguous - free and try relocate */
 		if (ret == 0)
-			rpmb_fs_free_blocks(fs, free_start, needed);
+			rpmb_fs_free_blocks(fs, got_start, needed);
 	}
 
 	/* Relocate: alloc new extent, copy old data, update entry */
@@ -1385,20 +1482,37 @@ static int rpmb_alloc_or_extend(struct rpmb_file *rf, struct rpmb_fs *fs,
 		if (ret != 0)
 			return ret;
 
-		ret = rpmb_relocate_file_blocks(rf, fs, orig_start, new_start,
-						old_blocks, batch_buf, batch_size);
+		ret = rpmb_relocate_file_blocks(rf, fs, orig_start,
+				new_start, old_blocks, batch_buf, max_batch);
 		if (ret != 0) {
 			rpmb_fs_free_blocks(fs, new_start, new_blocks);
 			return ret;
 		}
 
 		entry->start_addr = new_start;
-		*out_alloc_start = new_start;
-		*out_alloc_count = new_blocks;
-		*out_old_start = orig_start;  /* Caller frees after FAT commit */
+		ext->alloc_start = new_start;
+		ext->alloc_count = new_blocks;
+		ext->old_start = orig_start;  /* Caller frees after FAT commit */
 	}
 
 	return 0;
+}
+
+/*
+ * Give up on a change that did not reach its FAT commit: the blocks it took go
+ * back to the free pool, and the entry returns to the state the checkpoint
+ * holds. Nothing calls this after a commit -- the blocks are the file's then,
+ * and the media carries the new entry.
+ */
+static void rpmb_write_abort(struct rpmb_fs *fs,
+	struct rpmb_fat_entry *entry, off_t *pos,
+	const struct rpmb_write_checkpoint *cp,
+	const struct rpmb_write_extent *ext)
+{
+	if (ext->alloc_count > 0)
+		rpmb_fs_free_blocks(fs, ext->alloc_start, ext->alloc_count);
+
+	rpmb_restore_checkpoint(cp, entry, pos);
 }
 
 static int rpmb_for_each_fat_entry(struct rpmb_fs *fs, int start_idx,
@@ -1482,6 +1596,45 @@ static int rpmb_fs_is_dir_empty(struct rpmb_fs *fs,
 }
 
 /*
+ * Move the child entry @entry, which sits at @idx, under @newname and write
+ * it: the new path is what the write puts on the media, so the caller's copy
+ * only carries it once the write succeeded.
+ */
+static int rpmb_rename_child_entry(struct rpmb_fs *fs, int idx,
+	struct rpmb_fat_entry *entry, size_t old_len, const char *newname)
+{
+	char path[RPMB_MAX_FILENAME];
+	int len = snprintf(path, sizeof(path), "%s%s", newname,
+			entry->filename + old_len);
+
+	if ((len < 0) || ((size_t)len >= RPMB_MAX_FILENAME))
+		return -ENAMETOOLONG;
+
+	strlcpy(entry->filename, path, RPMB_MAX_FILENAME);
+	rpmb_update_time(entry, false, false, true);
+
+	return rpmb_fs_write_fat_entry(fs, idx, entry);
+}
+
+/* Rename every entry under @oldname, for the rename of the directory itself */
+static int rename_child_cb(struct rpmb_fs *fs, int idx,
+			const struct rpmb_fat_entry *entry,
+			struct fat_iter_ctx *ctx)
+{
+	struct rpmb_fat_entry copy;
+
+	if (entry->flags == RPMB_ENT_EMPTY)
+		return 0;
+
+	if ((strncmp(entry->filename, ctx->name, ctx->len) != 0) ||
+	    (entry->filename[ctx->len] != '/'))
+		return 0;
+
+	copy = *entry;
+	return rpmb_rename_child_entry(fs, idx, &copy, ctx->len, ctx->newname);
+}
+
+/*
  * Rename all files/subdirectories within a directory
  * Used when renaming a directory to update all child paths
  * Returns 0 on success, negative error code otherwise
@@ -1489,162 +1642,33 @@ static int rpmb_fs_is_dir_empty(struct rpmb_fs *fs,
 static int rpmb_fs_rename_dir_children(struct rpmb_fs *fs,
 	const char *oldname, const char *newname)
 {
-	struct rpmb_fat_entry entry;
-	char new_path[RPMB_MAX_FILENAME];
-	struct rpmb_frame *frames = NULL;
-	const struct rpmb_fat_entry *enc;
-	struct rpmb_file *rf;
-	size_t old_len = strlen(oldname);
-	const char *fname = NULL;
-	int i, j, max_batch, start_idx, ret = 0, slen;
+	struct fat_iter_ctx ctx = {
+		.name = oldname, .newname = newname, .len = strlen(oldname)
+	};
 
-	/* Phase 1: update cached entries */
-	start_idx = 0;
-	if (fs->fat_cache) {
-		for (i = 0; i < RPMB_FAT_CACHED; i++) {
-			if (fs->fat_cache[i].flags == RPMB_ENT_EMPTY)
-				continue;
-
-			fname = fs->fat_cache[i].filename;
-			if (strncmp(fname, oldname, old_len) == 0 && fname[old_len] == '/') {
-				/* Build new path */
-				slen = snprintf(new_path, sizeof(new_path), "%s%s",
-					 newname, &fs->fat_cache[i].filename[old_len]);
-
-				if (slen < 0 || (size_t)slen >= RPMB_MAX_FILENAME) {
-					ret = -ENAMETOOLONG;
-					goto out;
-				}
-
-				/* Update entry */
-				strlcpy(fs->fat_cache[i].filename, new_path, RPMB_MAX_FILENAME);
-				ret = rpmb_fs_write_fat_entry(fs, i, &fs->fat_cache[i]);
-				if (ret != 0)
-					goto out;
-			}
-		}
-		start_idx = RPMB_FAT_CACHED;
-	}
-
-	/* Phase 2: update uncached entries */
-	if (start_idx >= RPMB_FAT_ENTRIES) {
-		ret = 0;
-		goto out;
-	}
-
-	max_batch = RPMB_READ_BATCH;
-	frames = kmalloc(max_batch * sizeof(struct rpmb_frame));
-	if (!frames && max_batch > 1) {
-		max_batch = 1;
-		frames = kmalloc(sizeof(struct rpmb_frame));
-	}
-	if (!frames) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	for (i = start_idx; i < RPMB_FAT_ENTRIES; i += max_batch) {
-		max_batch = min(max_batch, RPMB_FAT_ENTRIES - i);
-
-		ret = rpmb_read_frames(RPMB_FAT_START + i, frames, max_batch);
-		if (ret != 0)
-			goto out;
-
-		for (j = 0; j < max_batch; j++) {
-			enc = (const struct rpmb_fat_entry *)frames[j].data;
-			ret = rpmb_fat_decrypt(fs, i + j, enc, &entry);
-			if (ret != 0)
-				continue;
-
-			if (entry.flags == RPMB_ENT_EMPTY)
-				continue;
-
-			if (strncmp(entry.filename, oldname, old_len) == 0 &&
-			    entry.filename[old_len] == '/') {
-				/* Build new path */
-				slen = snprintf(new_path, sizeof(new_path), "%s%s",
-					 newname, &entry.filename[old_len]);
-
-				if (slen < 0 || (size_t)slen >= RPMB_MAX_FILENAME) {
-					ret = -ENAMETOOLONG;
-					goto out;
-				}
-
-				/* Update entry */
-				strlcpy(entry.filename, new_path, RPMB_MAX_FILENAME);
-				ret = rpmb_fs_write_fat_entry(fs, i + j, &entry);
-				if (ret != 0)
-					goto out;
-
-				/* Update open file if outside cache (cache auto-updated) */
-				list_for_each_entry(rf, &fs->open_files, node) {
-					if (rf->fat_idx == i + j) {
-						strlcpy(rf->entry->filename, new_path, RPMB_MAX_FILENAME);
-						break;
-					}
-				}
-			}
-		}
-	}
-
-	ret = 0;
-out:
-	kfree(frames);
-	return ret;
+	return rpmb_for_each_fat_entry(fs, 0, rename_child_cb, &ctx);
 }
 
-/* Initialize RPMB partition on first use (counter = 0) */
-static int rpmb_fs_init_partition(struct rpmb_fs *fs)
+/*
+ * A slot whose name was cleared but which was never marked empty is a deferred
+ * delete that did not finish: the write that would have emptied it failed, or a
+ * reset came before the last close. Nothing names it any more, so the slot goes
+ * back -- best effort, a slot that cannot be written keeps its blocks. Freeing
+ * them is not needed anyway: the scan has not counted them yet, and not
+ * counting them is the same thing.
+ */
+static void rpmb_fs_reclaim_slot(struct rpmb_fs *fs, int idx,
+	struct rpmb_fat_entry *entry)
 {
-	int ret = 0, i = 0, batch_start = 0;
-	struct rpmb_fat_entry *batch = NULL, inline_batch[1];
-	struct rpmb_fat_entry empty_entry;
-	size_t batch_count = 0, max_batch = RPMB_WRITE_BATCH;
+	struct rpmb_fat_entry empty = {0};
 
-	IMSG("Initializing RPMB partition with empty FAT\n");
+	if ((entry->flags == RPMB_ENT_EMPTY) || (entry->filename[0] != 0))
+		return;
 
-	/* Allocate batch buffer (fallback to inline if allocation fails) */
-	batch = kmalloc(max_batch * sizeof(struct rpmb_fat_entry));
-	if (!batch) {
-		batch = inline_batch;
-		max_batch = 1;
-	}
+	empty.flags = RPMB_ENT_EMPTY;
 
-	/* Write empty FAT entries in batches */
-	for (i = 0; i < RPMB_FAT_ENTRIES; i++) {
-		/* Prepare empty FAT entry template */
-		memset(&empty_entry, 0, sizeof(empty_entry));
-		empty_entry.flags = RPMB_ENT_EMPTY;
-
-		ret = rpmb_fat_encrypt(fs, i, &empty_entry);
-		if (ret != 0)
-			goto out;
-		memcpy(&batch[batch_count], &empty_entry, sizeof(struct rpmb_fat_entry));
-
-		if (batch_count == 0)
-			batch_start = i;
-
-		batch_count++;
-
-		/* Flush when batch full or last entry */
-		if (batch_count >= max_batch || i == RPMB_FAT_ENTRIES - 1) {
-			ret = rpmb_write_data(RPMB_FAT_START + batch_start,
-					      batch, batch_count, &fs->write_counter);
-			if (ret != 0) {
-				EMSG("Failed to write FAT batch at %d: %d\n", batch_start, ret);
-				goto out;
-			}
-
-			batch_count = 0;
-		}
-	}
-
-	IMSG("RPMB partition initialized (counter=%d)\n", (int)fs->write_counter);
-
-out:
-	if (batch != inline_batch)
-		kfree(batch);
-	return ret;
+	if (rpmb_fs_write_fat_entry(fs, idx, &empty) == 0)
+		memcpy(entry, &empty, sizeof(*entry));
 }
 
 static int rpmb_fs_scan(struct rpmb_fs *fs)
@@ -1690,9 +1714,12 @@ static int rpmb_fs_scan(struct rpmb_fs *fs)
 			enc = (const struct rpmb_fat_entry *)frames[j].data;
 			idx = i + j;
 
+			/* a block never written does not authenticate: it is an empty slot */
 			ret = rpmb_fat_decrypt(fs, idx, enc, &entry);
 			if (ret != 0)
 				continue;
+
+			rpmb_fs_reclaim_slot(fs, idx, &entry);
 
 			/* Track highest unique_id */
 			if (entry.unique_id > fs->unique_id_gen)
@@ -1740,6 +1767,7 @@ out:
 
 	return ret;
 }
+
 static int find_file_cb(struct rpmb_fs *fs, int idx,
 			const struct rpmb_fat_entry *entry,
 			struct fat_iter_ctx *ctx)
@@ -1938,11 +1966,12 @@ static int rpmb_truncate_file(struct rpmb_fs *fs,
 	/* O_TRUNC: discard old data without CoW */
 	entry->size = 0;
 	entry->start_addr = 0;
+	rpmb_update_time(entry, false, true, true);
 	entry->version++;
 
 	/*
-	 * Write to RPMB and fat_cache atomically
-	 * (rf->entry auto-synced via write-through)
+	 * The entry reaches the media and the cache in one call, so neither can
+	 * be left naming blocks the other does not know about.
 	 */
 	ret = rpmb_fs_write_fat_entry(fs, fat_idx, entry);
 	if (ret != 0) {
@@ -2008,9 +2037,6 @@ static struct rpmb_file *rpmb_file_init(struct rpmb_fs *fs,
 	rf->type = type;
 	rf->fat_idx = fat_idx;
 
-	/* Record open time for fstat (RPMB FAT doesn't store timestamps) */
-	get_systime(&rf->open_time, NULL);
-
 	/*
 	 * Use zero-copy pointer to cache when available.
 	 * Fall back to entry_local when cache disabled or file outside cache range.
@@ -2023,6 +2049,13 @@ static struct rpmb_file *rpmb_file_init(struct rpmb_fs *fs,
 		if (entry)
 			memcpy(&rf->entry_local, entry, sizeof(rf->entry_local));
 		rf->entry = &rf->entry_local;
+	}
+
+	/* The root directory has no FAT entry: report the time it was mounted */
+	if (IS_ROOT_IDX(fat_idx)) {
+		rf->entry->atime = fs->root_time;
+		rf->entry->mtime = fs->root_time;
+		rf->entry->ctime = fs->root_time;
 	}
 
 	INIT_LIST_HEAD(&rf->node);
@@ -2124,7 +2157,7 @@ static int rpmb_opendir(struct rpmb_fs *fs, struct file *f, const char *name)
 static int rpmb_openfile(struct rpmb_fs *fs, struct file *f, const char *name)
 {
 	struct rpmb_file *rf = NULL;
-	int ret = 0, idx = -1, allocatedidx = -1;
+	int ret = 0, idx = -1, allocated_idx = -1;
 	struct rpmb_fat_entry entry;
 
 	if (IS_ROOT_DIR(name))
@@ -2156,11 +2189,11 @@ static int rpmb_openfile(struct rpmb_fs *fs, struct file *f, const char *name)
 		if (!(f->flags & O_CREAT))
 			return -ENOENT;
 
-		allocatedidx = rpmb_fs_alloc_file(fs);
-		if (allocatedidx < 0)
-			return allocatedidx;
+		idx = rpmb_fs_alloc_file(fs);
+		if (idx < 0)
+			return idx;
 
-		idx = allocatedidx;
+		allocated_idx = idx;
 		memset(&entry, 0, sizeof(struct rpmb_fat_entry));
 		strlcpy(entry.filename, name, RPMB_MAX_FILENAME);
 		entry.flags = RPMB_ENT_FILE;
@@ -2168,6 +2201,7 @@ static int rpmb_openfile(struct rpmb_fs *fs, struct file *f, const char *name)
 		prng(entry.fek, sizeof(entry.fek));
 		prng(entry.iv, sizeof(entry.iv));
 		entry.unique_id = ++fs->unique_id_gen;
+		rpmb_update_time(&entry, true, true, true);
 	} else {
 		if (f->flags & O_EXCL)
 			return -EEXIST;
@@ -2193,8 +2227,8 @@ static int rpmb_openfile(struct rpmb_fs *fs, struct file *f, const char *name)
 		kfree(rf);
 		return ret;
 	}
-	if (allocatedidx >= 0) {
-		ret = rpmb_fs_write_fat_entry(fs, allocatedidx, &entry);
+	if (allocated_idx >= 0) {
+		ret = rpmb_fs_write_fat_entry(fs, allocated_idx, &entry);
 		if (ret != 0) {
 			mbedcrypto_aes_gcm_cleanup(&rf->gcm_ctx);
 			kfree(rf);
@@ -2239,44 +2273,54 @@ static int rpmb_open(struct file *f, mode_t mode, void *arg)
 	return ret;
 }
 
+/*
+ * Drop the last reference to @rf: a delete that was waiting for it is finished
+ * here, then the handle goes. Caller holds fs->mlock.
+ */
+static void rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
+{
+	list_del(&rf->node);
+
+	if (rf->type == DT_REG)
+		mbedcrypto_aes_gcm_cleanup(&rf->gcm_ctx);
+
+	/* POSIX deferred deletion: mark EMPTY (+ free blocks for files) */
+	if (rf->deleted && (rf->fat_idx >= 0)) {
+		/* the write empties the entry, so take the extent first */
+		struct rpmb_fat_entry empty = {0};
+		uint32_t start_addr = rf->entry->start_addr;
+		uint32_t num_blocks = rpmb_blocks_for_size(rf->entry->size);
+
+		empty.flags = RPMB_ENT_EMPTY;
+
+		if (rpmb_fs_write_fat_entry(fs, rf->fat_idx, &empty) == 0) {
+			if (rf->type == DT_REG)
+				rpmb_fs_free_blocks(fs, start_addr, num_blocks);
+			rpmb_fs_integrity_check(fs,
+				"rpmb_put_handle(deferred_delete)");
+		}
+	}
+
+	/* Securely clear key material */
+	memset(rf, 0, sizeof(*rf));
+	kfree(rf);
+}
+
 static int rpmb_close(struct file *f)
 {
 	struct rpmb_fs *fs = file2rpmb(f);
 	struct rpmb_file *rf = f->priv;
-	uint32_t num_blocks = 0;
-	uint32_t start_addr = 0;
 
 	if (rf) {
-		if (mutex_lock_interruptible(&fs->mlock) != 0)
-			return -EINTR;
+		/*
+		 * The VFS drops the file whatever this returns, so the lock
+		 * cannot be given up here: a close that walked away would leave
+		 * its @rf on the open list for good.
+		 */
+		mutex_lock(&fs->mlock);
 
-		if (--rf->refc == 0) {
-			list_del(&rf->node);
-			if (rf->type == DT_REG)
-				mbedcrypto_aes_gcm_cleanup(&rf->gcm_ctx);
-
-			/* POSIX deferred deletion: mark EMPTY (+ free blocks for files) */
-			if (rf->deleted && rf->fat_idx >= 0) {
-				struct rpmb_fat_entry empty_entry = {0};
-
-				empty_entry.flags = RPMB_ENT_EMPTY;
-
-				start_addr = rf->entry->start_addr;
-				num_blocks = rpmb_blocks_for_size(rf->entry->size);
-				if (rpmb_fs_write_fat_entry(fs, rf->fat_idx,
-						&empty_entry) == 0) {
-					if (rf->type == DT_REG)
-						rpmb_fs_free_blocks(fs,
-							start_addr, num_blocks);
-					rpmb_fs_integrity_check(fs,
-						"rpmb_close(deferred_delete)");
-				}
-			}
-
-			/* Securely clear key material */
-			memset(rf, 0, sizeof(*rf));
-			kfree(rf);
-		}
+		if (--rf->refc == 0)
+			rpmb_put_handle(fs, rf);
 
 		mutex_unlock(&fs->mlock);
 	}
@@ -2405,8 +2449,8 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 	size_t byte_off = 0, copy_sz = 0;
 	uint32_t max_batch_blocks = RPMB_WRITE_BATCH, batch_count = 0;
 	size_t new_size_sz = 0, write_end = 0, written_sz = 0;
-	bool fat_committed = false, force_relocate = false;
-	uint32_t alloc_start = 0, alloc_blocks = 0, old_start = 0;
+	bool committed = false, force_relocate = false;
+	struct rpmb_write_extent ext = {0};
 	int ret = 0;
 	struct rpmb_write_checkpoint checkpoint = {0};
 	struct rpmb_data_block *batch_blocks = NULL;
@@ -2431,6 +2475,13 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 
 	entry = rf->entry;
 
+	/*
+	 * Every error path below restores this checkpoint, so it is taken
+	 * before anything can fail: a write that is refused has to leave
+	 * the entry as it was found, not as zeros.
+	 */
+	rpmb_save_checkpoint(&checkpoint, entry, (*pos));
+
 	if (entry->flags != RPMB_ENT_FILE) {
 		ret = -EBADF;
 		goto out;
@@ -2451,9 +2502,6 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 		goto out;
 	}
 	new_size = new_size_sz;
-
-	/* Save checkpoint EARLY - before any modifications */
-	rpmb_save_checkpoint(&checkpoint, entry, (*pos));
 
 	/* Calculate old_blocks (preserve during CoW) and new_blocks (final size) */
 	old_blocks = rpmb_blocks_for_size(entry->size);
@@ -2478,14 +2526,11 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 		goto out;
 	}
 
-	/* Allocate/extend/relocate file blocks using unified helper */
-	if (new_blocks > 0 && (old_blocks == 0 || new_blocks > old_blocks || force_relocate)) {
-		ret = rpmb_alloc_or_extend(rf, fs, new_blocks,
-			force_relocate, batch_blocks, max_batch_blocks,
-			&alloc_start, &alloc_blocks, &old_start);
-		if (ret != 0)
-			goto out;
-	}
+	/* Allocate, extend or relocate the blocks the new size needs */
+	ret = rpmb_alloc_or_extend(rf, fs, new_blocks, force_relocate,
+			batch_blocks, max_batch_blocks, &ext);
+	if (ret != 0)
+		goto out;
 
 	/* Fill sparse file hole [checkpoint.size, (*pos)) with zeros */
 	if ((*pos) > checkpoint.size) {
@@ -2556,46 +2601,31 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 	(*pos) += written_sz;
 	if ((*pos) > entry->size)
 		entry->size = (*pos);
+	rpmb_update_time(entry, false, true, true);
 	entry->version++;  /* Increment version */
 
 	/* Single atomic FAT write */
 	ret = rpmb_fs_write_fat_entry(fs, rf->fat_idx, entry);
 	if (ret != 0) {
-		/* FAT commit failed - rollback to checkpoint */
+		/* FAT commit failed: the abort at the end rolls the write back */
 		EMSG("RPMB Write: FAT commit failed %d\n", ret);
-
-		/* Free newly allocated blocks (relocation or in-place extension) */
-		if (alloc_blocks > 0)
-			rpmb_fs_free_blocks(fs, alloc_start, alloc_blocks);
-
-		/* Rollback in-memory state */
-		rpmb_restore_checkpoint(&checkpoint, entry, pos);
-
 		ret = -EIO;
-		/* Skip general cleanup at 'out' - already handled here */
-		fat_committed = true;  /* Prevent double-cleanup at out */
 		goto out;
 	}
 
-	/* FAT committed successfully - now safe to free old blocks if relocated */
-	fat_committed = true;
-	if (old_start != 0 && old_start != entry->start_addr)
-		rpmb_fs_free_blocks(fs, old_start, old_blocks);
+	/* the commit landed, so the extent it replaced is free to reuse */
+	committed = true;
+	if (ext.old_start != 0 && ext.old_start != entry->start_addr)
+		rpmb_fs_free_blocks(fs, ext.old_start, old_blocks);
 
 	ret = written_sz;
 
 out:
-	/* Clean up batch buffer */
 	kfree(batch_blocks);
 
-	/* Error cleanup: free new blocks if CoW failed before FAT commit */
-	if (ret < 0 && !fat_committed) {
-		/* Free newly allocated blocks if any */
-		if (alloc_blocks > 0)
-			rpmb_fs_free_blocks(fs, alloc_start, alloc_blocks);
-		/* Ensure in-memory state reflects rollback */
-		rpmb_restore_checkpoint(&checkpoint, entry, pos);
-	}
+	/* a write that stopped below its commit leaves nothing behind */
+	if (ret < 0 && !committed)
+		rpmb_write_abort(fs, entry, pos, &checkpoint, &ext);
 
 	memset(decrypted, 0, sizeof(decrypted));
 
@@ -2636,7 +2666,7 @@ static int rpmb_ftruncate(struct file *f, off_t length)
 	struct rpmb_file *rf = f->priv;
 	struct rpmb_fat_entry *entry = NULL;
 	uint32_t old_blocks = 0, new_blocks = 0, new_length = 0;
-	uint32_t old_start = 0, alloc_start = 0, alloc_blocks = 0;
+	struct rpmb_write_extent ext = {0};
 	struct rpmb_write_checkpoint checkpoint = {0};
 	int ret = 0;
 	bool committed = false;
@@ -2653,6 +2683,13 @@ static int rpmb_ftruncate(struct file *f, off_t length)
 
 	entry = rf->entry;
 
+	/*
+	 * The rollback below restores this checkpoint, so it is taken before
+	 * anything can fail: a truncate that is refused has to leave the entry
+	 * as it was found, not as zeros.
+	 */
+	rpmb_save_checkpoint(&checkpoint, entry, 0);
+
 	if (entry->flags != RPMB_ENT_FILE) {
 		ret = -EBADF;
 		goto out;
@@ -2667,13 +2704,10 @@ static int rpmb_ftruncate(struct file *f, off_t length)
 	old_blocks = rpmb_blocks_for_size(entry->size);
 	new_blocks = rpmb_blocks_for_size(new_length);
 
-	/* Save checkpoint for rollback (pos is irrelevant for ftruncate) */
-	rpmb_save_checkpoint(&checkpoint, entry, 0);
-
 	if (new_blocks > old_blocks) {
 		/* Expansion: use unified helper for alloc/extend/relocate */
 		ret = rpmb_alloc_or_extend(rf, fs, new_blocks,
-			false, NULL, 0, &alloc_start, &alloc_blocks, &old_start);
+			false, NULL, 0, &ext);
 		if (ret != 0)
 			goto out;
 
@@ -2686,6 +2720,7 @@ static int rpmb_ftruncate(struct file *f, off_t length)
 	/* Shrink case: defer free until after FAT update */
 
 	entry->size = new_length;
+	rpmb_update_time(entry, false, true, true);
 	entry->version++;  /* Increment version for integrity */
 	ret = rpmb_fs_write_fat_entry(fs, rf->fat_idx, entry);
 	if (ret != 0)
@@ -2694,19 +2729,16 @@ static int rpmb_ftruncate(struct file *f, off_t length)
 	committed = true;
 
 	/* Commit success: free old blocks if relocated and/or tail blocks if shrunk */
-	if (old_start != 0 && old_start != entry->start_addr)
-		rpmb_fs_free_blocks(fs, old_start, old_blocks);
+	if (ext.old_start != 0 && ext.old_start != entry->start_addr)
+		rpmb_fs_free_blocks(fs, ext.old_start, old_blocks);
 	if (new_blocks < old_blocks)
 		rpmb_fs_free_blocks(fs, entry->start_addr + new_blocks,
 				    old_blocks - new_blocks);
 
 out:
-	/* Clean up on error before FAT commit */
-	if (ret < 0 && !committed) {
-		if (alloc_blocks > 0)
-			rpmb_fs_free_blocks(fs, alloc_start, alloc_blocks);
-		rpmb_restore_checkpoint(&checkpoint, entry, NULL);
-	}
+	/* a truncate that stopped below its commit leaves nothing behind */
+	if (ret < 0 && !committed)
+		rpmb_write_abort(fs, entry, NULL, &checkpoint, &ext);
 	rpmb_fs_integrity_check(fs, "rpmb_ftruncate");
 	mutex_unlock(&fs->mlock);
 	return ret;
@@ -2797,13 +2829,12 @@ static int rpmb_fstat(struct file *f, struct stat *st)
 	} else {
 		st->st_mode = S_IFDIR;
 		st->st_blocks = 1;
-		st->st_size = st->st_blksize;
+		st->st_size = 0;
 	}
 
-	/* RPMB FAT entries don't store timestamps; use mount time or 0 */
-	st->st_atime = rf->open_time;
-	st->st_mtime = rf->open_time;
-	st->st_ctime = rf->open_time;
+	st->st_atime = entry->atime;
+	st->st_mtime = entry->mtime;
+	st->st_ctime = entry->ctime;
 
 	mutex_unlock(&fs->mlock);
 	return 0;
@@ -2817,7 +2848,7 @@ static int rpmb_rename(struct file_system *pfs,
 	struct rpmb_file *rf;
 	uint32_t target_start_addr = 0;
 	uint32_t target_blocks = 0;
-	bool isdir = false;
+	bool target_isdir = false;
 	int target_has_open_refs = 0;
 	struct rpmb_file *target_rf = NULL;
 	struct {
@@ -2857,11 +2888,6 @@ static int rpmb_rename(struct file_system *pfs,
 		goto out;
 	}
 
-	if (strnlen(ctx->newname, RPMB_MAX_FILENAME) >= RPMB_MAX_FILENAME) {
-		ret = -ENAMETOOLONG;
-		goto out;
-	}
-
 	/* POSIX: target path ending with '/' must be a directory */
 	if (fspath_isdir(ctx->newname) && (ctx->old_entry.flags != RPMB_ENT_DIR)) {
 		ret = -ENOTDIR;
@@ -2871,20 +2897,25 @@ static int rpmb_rename(struct file_system *pfs,
 	/* Now check if target exists */
 	new_idx = rpmb_fs_find_file(fs, ctx->newname, &ctx->new_entry);
 	if (new_idx >= 0) {
+		if (new_idx == old_idx) {
+			ret = 0;
+			goto out;
+		}
+
 		target_start_addr = ctx->new_entry.start_addr;
 		target_blocks = rpmb_blocks_for_size(ctx->new_entry.size);
-		isdir = ctx->new_entry.flags == RPMB_ENT_DIR;
+		target_isdir = ctx->new_entry.flags == RPMB_ENT_DIR;
 
 		ctx->target_entry_orig = ctx->new_entry;
 
 		/* POSIX: Cannot rename file over directory or vice versa */
 		if (ctx->old_entry.flags != ctx->new_entry.flags) {
-			ret = isdir ? -EISDIR : -ENOTDIR;
+			ret = target_isdir ? -EISDIR : -ENOTDIR;
 			goto out;
 		}
 
 		/* POSIX: If both are directories, target must be empty */
-		if (isdir) {
+		if (target_isdir) {
 			ret = rpmb_fs_is_dir_empty(fs, ctx->newname, new_idx);
 			if (ret != 0)
 				goto out;  /* Not empty or error */
@@ -2910,14 +2941,12 @@ static int rpmb_rename(struct file_system *pfs,
 		if (ret != 0)
 			goto out;
 
-		if (target_has_open_refs && target_rf) {
+		if (target_has_open_refs && target_rf)
 			target_rf->deleted = 1;
-			/* Ensure pathname lookup won't match for uncached entries */
-			target_rf->entry->filename[0] = 0;
-		}
 
 		/* Step 2: Rename source entry */
 		strlcpy(ctx->old_entry.filename, ctx->newname, RPMB_MAX_FILENAME);
+		rpmb_update_time(&ctx->old_entry, false, false, true);
 		ret = rpmb_fs_write_fat_entry(fs, old_idx, &ctx->old_entry);
 		if (ret != 0) {
 			EMSG("RPMB rename: source rename failed after target deleted\n");
@@ -2933,25 +2962,15 @@ static int rpmb_rename(struct file_system *pfs,
 			goto out;
 		}
 
-		if (old_idx >= RPMB_FAT_CACHED) {
-			list_for_each_entry(rf, &fs->open_files, node) {
-				if (rf->fat_idx == old_idx) {
-					strlcpy(rf->entry->filename, ctx->newname,
-						RPMB_MAX_FILENAME);
-					break;
-				}
-			}
-		}
-
 		/*
 		 * Free blocks of the overwritten file.
 		 * If target was open, freeing is deferred until close.
 		 */
-		if (!target_has_open_refs && !isdir)
+		if (!target_has_open_refs && !target_isdir)
 			rpmb_fs_free_blocks(fs, target_start_addr, target_blocks);
 
 		/* Step 3: If source is a directory, rename all children */
-		if (isdir) {
+		if (ctx->old_entry.flags == RPMB_ENT_DIR) {
 			ret = rpmb_fs_rename_dir_children(fs, ctx->oldname,
 				ctx->newname);
 			if (ret != 0) {
@@ -2964,21 +2983,8 @@ static int rpmb_rename(struct file_system *pfs,
 
 	/* Simple rename (target does not exist) */
 	strlcpy(ctx->old_entry.filename, ctx->newname, RPMB_MAX_FILENAME);
+	rpmb_update_time(&ctx->old_entry, false, false, true);
 	ret = rpmb_fs_write_fat_entry(fs, old_idx, &ctx->old_entry);
-
-	/*
-	 * Cache already updated by rpmb_fs_write_fat_entry.
-	 * Only need to update rf->entry_local for files outside cache.
-	 */
-	if (ret == 0 && old_idx >= RPMB_FAT_CACHED) {
-		list_for_each_entry(rf, &fs->open_files, node) {
-			if (rf->fat_idx == old_idx) {
-				strlcpy(rf->entry->filename, ctx->newname,
-					RPMB_MAX_FILENAME);
-				break;
-			}
-		}
-	}
 
 	/* If source is a directory, rename all children (regardless of cache location) */
 	if (ret == 0 && ctx->old_entry.flags == RPMB_ENT_DIR) {
@@ -3053,11 +3059,8 @@ static int rpmb_unlink(struct file_system *pfs, const char *path)
 	if (has_open_refs) {
 		/* Open fds exist: clear filename, keep flags=FILE */
 		ret = rpmb_fs_write_fat_entry(fs, idx, &entry);
-		if (ret == 0 && rf) {
+		if (ret == 0 && rf)
 			rf->deleted = 1;
-			/* Ensure pathname lookup won't match for uncached entries */
-			rf->entry->filename[0] = 0;
-		}
 	} else {
 		/*
 		 * No open references:
@@ -3114,6 +3117,7 @@ static int rpmb_mkdir(struct file_system *pfs, const char *path, mode_t mode)
 	strlcpy(entry.filename, name, RPMB_MAX_FILENAME);
 	entry.flags = RPMB_ENT_DIR;
 	entry.unique_id = ++fs->unique_id_gen;
+	rpmb_update_time(&entry, true, true, true);
 
 	ret = rpmb_fs_write_fat_entry(fs, idx, &entry);
 
@@ -3180,10 +3184,8 @@ static int rpmb_rmdir(struct file_system *pfs, const char *path)
 	if (has_open_refs) {
 		/* Defer deletion until last close: keep flags=DIR but remove pathname */
 		ret = rpmb_fs_write_fat_entry(fs, idx, &entry);
-		if (ret == 0 && open_rf) {
+		if (ret == 0 && open_rf)
 			open_rf->deleted = 1;
-			open_rf->entry->filename[0] = 0;
-		}
 	} else {
 		entry.flags = RPMB_ENT_EMPTY;
 		ret = rpmb_fs_write_fat_entry(fs, idx, &entry);
@@ -3205,100 +3207,74 @@ static int rpmb_ioctl(struct file *f, int cmd, unsigned long arg)
 	}
 }
 
+/* readdir: format the entry if it belongs to the directory, stop when full */
+static int rpmb_readdir_cb(struct rpmb_fs *fs, int idx,
+	const struct rpmb_fat_entry *entry, struct fat_iter_ctx *ctx)
+{
+	int err = rpmb_fill_dirent(entry, ctx->name, ctx->len,
+			ctx->d, ctx->cnt, idx + 1);
+
+	if (err < 0) {
+		/* the buffer is full: the next call starts at this entry */
+		ctx->stop_idx = idx;
+		return err;
+	}
+
+	ctx->counter += err;
+
+	return 0;
+}
+
+/*
+ * Fill @d with the entries the directory still holds, from where the last call
+ * stopped, in at most @cnt bytes: the bytes filled, 0 at the end.
+ */
 static ssize_t rpmb_readdir(struct file *f, struct dirent *d, size_t cnt)
 {
 	struct rpmb_fs *fs = file2rpmb(f);
 	struct rpmb_file *rf = f->priv;
-	struct rpmb_frame *frames = NULL;
-	struct rpmb_fat_entry entry;
 	char dir_name[RPMB_MAX_FILENAME];
-	const struct rpmb_fat_entry *enc = NULL;
-	int i = 0, j = 0, max_batch = 0, start_idx = 0;
-	ssize_t ret = 0, err = 0;
-	size_t dir_len = 0;
+	struct fat_iter_ctx ctx = {0};
+	int err = 0;
 
 	if (rf->type != DT_DIR)
 		return -ENOTDIR;
 
-	ret = rpmb_normalize_path(f->path, dir_name, sizeof(dir_name));
-	if (ret != 0)
-		return ret;
-
-	dir_len = strlen(dir_name);
+	err = rpmb_normalize_path(f->path, dir_name, sizeof(dir_name));
+	if (err != 0)
+		return err;
 
 	if (mutex_lock_interruptible(&fs->mlock) != 0)
 		return -EINTR;
 
-	/* Phase 1: scan cached entries */
-	start_idx = f->pos;
-	if (fs->fat_cache) {
-		for (i = f->pos; i < RPMB_FAT_CACHED; i++) {
-			err = rpmb_fill_dirent(&fs->fat_cache[i], dir_name, dir_len,
-					&d, &cnt, i + 1);
-			if (err == -ENOSPC) {
-				f->pos = i;
-				goto out;
-			} else if (err > 0) {
-				ret += err;
-			}
-		}
-		start_idx = RPMB_FAT_CACHED;
-	}
+	ctx.name = dir_name;
+	ctx.len = strlen(dir_name);
+	ctx.d = &d;
+	ctx.cnt = &cnt;
 
-	/* Phase 2: scan uncached entries from RPMB with batch read */
-	i = (f->pos < start_idx) ? start_idx : f->pos;
-	if (i < RPMB_FAT_ENTRIES) {
-		max_batch = min(RPMB_READ_BATCH, RPMB_FAT_ENTRIES - i);
-		frames = kmalloc(max_batch * sizeof(struct rpmb_frame));
-		if (!frames && max_batch > 1) {
-			max_batch = 1;
-			frames = kmalloc(sizeof(struct rpmb_frame));
-		}
-		if (!frames) {
-			err = -ENOMEM;
-			goto out;
-		}
+	err = rpmb_for_each_fat_entry(fs, f->pos, rpmb_readdir_cb, &ctx);
 
-		for (; i < RPMB_FAT_ENTRIES; i += max_batch) {
-			max_batch = min(max_batch, RPMB_FAT_ENTRIES - i);
+	/* a full buffer is where this call stops, not a failure */
+	if (err == -ENOSPC)
+		f->pos = ctx.stop_idx;
+	else if (err == 0)
+		f->pos = RPMB_FAT_ENTRIES;
 
-			err = rpmb_read_frames(RPMB_FAT_START + i, frames, max_batch);
-			if (err != 0)
-				goto out;
-
-			for (j = 0; j < max_batch; j++) {
-				enc = (const struct rpmb_fat_entry *)frames[j].data;
-				err = rpmb_fat_decrypt(fs, i + j, enc, &entry);
-				if (err != 0)
-					continue;
-
-				err = rpmb_fill_dirent(&entry, dir_name, dir_len,
-							&d, &cnt, i + j + 1);
-				if (err == -ENOSPC) {
-					f->pos = i + j;
-					goto out;
-				} else if (err > 0) {
-					ret += err;
-				}
-			}
-		}
-	}
-
-	f->pos = RPMB_FAT_ENTRIES;
-
-out:
-	kfree(frames);
 	mutex_unlock(&fs->mlock);
-	return ret ? ret : err;
+
+	/* nothing filled: the failure, or 0 at the end */
+	return (ctx.counter != 0) ? ctx.counter : err;
 }
 
-static void rpmb_getsize(struct file_system *pfs,
-	size_t *total, size_t *idle)
+static int rpmb_statfs(struct file_system *pfs, struct statfs *st)
 {
 	struct rpmb_fs *fs = pfs->priv;
 
-	*total = fs->total_blkcnt * RPMB_BLOCK_SIZE;
-	*idle = fs->idle_blkcnt * RPMB_BLOCK_SIZE;
+	st->f_bsize = RPMB_BLOCK_SIZE;
+	st->f_blocks = fs->total_blkcnt;
+	st->f_bfree = fs->idle_blkcnt;
+
+	return 0;
 }
 
 static const struct file_operations rpmb_fops = {
@@ -3341,34 +3317,21 @@ int rpmb_mount(struct file_system *pfs)
 
 	pfs->fops = &rpmb_fops;
 	pfs->priv = fs;
-	pfs->type = "rpmb";
-	pfs->getsize = rpmb_getsize;
+	pfs->statfs = rpmb_statfs;
 
 	ret = rpmb_program_key();
 	IMSG("rpmb_program_key ret %d\n", ret);
 
-	/* Check if RPMB needs initialization (counter = 0 = first use) */
+	/*
+	 * The partition is never pre-formatted: a block that was never written
+	 * does not authenticate, so rpmb_fs_scan() leaves it an empty slot. An
+	 * entry only takes a slot when the create path writes it, which is what
+	 * keeps the mount cheap.
+	 */
 	ret = rpmb_get_counter(&fs->write_counter);
 	if (ret != 0) {
 		EMSG("Failed to get RPMB write counter: %d\n", ret);
 		goto out;
-	}
-
-	/* First-time use detection: counter=0 means uninitialized */
-	if (fs->write_counter == 0) {
-		IMSG("RPMB first use detected (counter=0)\n");
-		ret = rpmb_fs_init_partition(fs);
-		if (ret != 0) {
-			EMSG("Failed to initialize RPMB partition: %d\n", ret);
-			goto out;
-		}
-
-		/* After init, counter should be > 0 */
-		ret = rpmb_get_counter(&fs->write_counter);
-		if (ret != 0) {
-			EMSG("Failed to verify counter after init: %d\n", ret);
-			goto out;
-		}
 	}
 
 	ret = rpmb_fs_scan(fs);
@@ -3377,6 +3340,7 @@ int rpmb_mount(struct file_system *pfs)
 		goto out;
 	}
 
+	fs->root_time = rpmb_now();
 	return 0;
 
 out:
@@ -3392,6 +3356,21 @@ out:
 int rpmb_umount(struct file_system *pfs)
 {
 	struct rpmb_fs *fs = pfs->priv;
+	struct rpmb_file *rf = NULL, *next = NULL;
+
+	/* nothing may reach the state below once it is gone */
+	pfs->fops = NULL;
+	pfs->priv = NULL;
+
+	/*
+	 * A close that was interrupted leaves its handle on the list, and the
+	 * mount goes away with it: finish what it was holding, so a pending
+	 * delete does not sit on the media until the next mount reclaims it.
+	 */
+	mutex_lock(&fs->mlock);
+	list_for_each_entry_safe(rf, next, &fs->open_files, node)
+		rpmb_put_handle(fs, rf);
+	mutex_unlock(&fs->mlock);
 
 	mutex_destroy(&fs->mlock);
 
@@ -3405,14 +3384,13 @@ int rpmb_umount(struct file_system *pfs)
 
 static struct file_system rpmb_fs = {
 	.name = "rpmb",
-	.mnt = {"/rpmb", 0, 0},
+	.flags = FS_PROC_PREFIX,
+	.mnt = {.path = "/rpmb"},
 	.mount = rpmb_mount,
 	.umount = rpmb_umount,
-	.getpath = fs_getpath,
-	.putpath = fs_putpath,
 };
 
-static void __rpmb_init(struct work *w)
+static void rpmb_probe_work(struct work *w)
 {
 	struct delayed_work *dw = container_of(w, struct delayed_work, w);
 	struct rpmb_dev_info dev_info = {0};
@@ -3432,19 +3410,25 @@ static void __rpmb_init(struct work *w)
 
 static void __init rpmb_init(void)
 {
+	struct delayed_work *dw = NULL;
+
 	BUILD_ERROR_ON(RPMB_FAT_CACHED > RPMB_FAT_ENTRIES);
 	BUILD_ERROR_ON(sizeof(struct rpmb_fat_entry) != RPMB_BLOCK_SIZE);
+	BUILD_ERROR_ON(sizeof(struct rpmb_data_block) != RPMB_BLOCK_SIZE);
+	/* everything before the tag, timestamps included, is authenticated */
+	BUILD_ERROR_ON(offsetof(struct rpmb_fat_entry, tag) !=
+		       RPMB_BLOCK_SIZE - RPMB_BLOCK_TAG);
 
 #if defined(CONFIG_ARM)
 	if (!is_security_extn_ena())
 		return;
 #endif
 
-	struct delayed_work *dw = kmalloc(sizeof(*dw));
+	dw = kmalloc(sizeof(*dw));
 	if (!dw)
 		return;
 
-	INIT_DELAYED_WORK(dw, __rpmb_init);
+	INIT_DELAYED_WORK(dw, rpmb_probe_work);
 	schedule_delayed_work(dw, 550000);
 }
 MODULE_INIT_LATE(rpmb_init);

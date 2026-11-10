@@ -12,6 +12,7 @@
 #include <sys/time.h>
 #include <sys/times.h>
 #include <time.h>
+#include <statfs.h>
 
 #include <syscall.h>
 
@@ -378,8 +379,22 @@ __weak_symbol int ftruncate(int fd, off_t length)
 
 __weak_symbol int fsync(int fd)
 {
-	errno = ENOTSUP;
-	return -1;
+	int ret = -1;
+
+	ret = syscall1(SYSCALL_FSYNC, fd);
+
+	errno = syscall_errno(ret);
+	return syscall_retval(ret);
+}
+
+__weak_symbol int statfs(const char *path, struct statfs *st)
+{
+	int ret = -1;
+
+	ret = syscall2(SYSCALL_STATFS, path, st);
+
+	errno = syscall_errno(ret);
+	return syscall_retval(ret);
 }
 
 pid_t gettid(void)

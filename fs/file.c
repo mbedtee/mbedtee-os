@@ -22,6 +22,31 @@
 static SPIN_LOCK(__flock);
 static LIST_HEAD(__files);
 static struct atomic_num nrfiles = ATOMIC_INIT(0);
+
+/* remember who opened @f, for the list the debugfs node prints */
+static void file_debug_add(struct file *f)
+{
+	unsigned long flags = 0;
+
+	spin_lock_irqsave(&__flock, flags);
+	atomic_inc(&nrfiles);
+	strlcpy(f->owner, current->name, sizeof(f->owner));
+	list_add_tail(&f->fnode, &__files);
+	spin_unlock_irqrestore(&__flock, flags);
+}
+
+static void file_debug_del(struct file *f)
+{
+	unsigned long flags = 0;
+
+	spin_lock_irqsave(&__flock, flags);
+	atomic_dec(&nrfiles);
+	list_del(&f->fnode);
+	spin_unlock_irqrestore(&__flock, flags);
+}
+#else
+static inline void file_debug_add(struct file *f) {}
+static inline void file_debug_del(struct file *f) {}
 #endif
 
 static inline void fd_pool_rbadd(
@@ -262,17 +287,7 @@ int file_alloc_pseudo(struct file **ppf,
 	f->flags = fflags;
 	atomic_set(&f->refc, 1);
 
-#if defined(CONFIG_FILE_DEBUG)
-	do {
-		unsigned long loflags = 0;
-
-		spin_lock_irqsave(&__flock, loflags);
-		atomic_inc(&nrfiles);
-		memcpy(f->owner, current->name, sizeof(f->owner));
-		list_add_tail(&f->fnode, &__files);
-		spin_unlock_irqrestore(&__flock, loflags);
-	} while (0);
-#endif
+	file_debug_add(f);
 
 	*ppf = f;
 	return 0;
@@ -302,17 +317,7 @@ static int file_alloc(struct file **ppf,
 	atomic_set(&f->refc, 1);
 	strlcpy(f->path, fspath_of(fs, path), path_len);
 
-#if defined(CONFIG_FILE_DEBUG)
-	do {
-		unsigned long loflags = 0;
-
-		spin_lock_irqsave(&__flock, loflags);
-		atomic_inc(&nrfiles);
-		memcpy(f->owner, current->name, sizeof(f->owner));
-		list_add_tail(&f->fnode, &__files);
-		spin_unlock_irqrestore(&__flock, loflags);
-	} while (0);
-#endif
+	file_debug_add(f);
 
 	*ppf = f;
 	return 0;
@@ -320,16 +325,7 @@ static int file_alloc(struct file **ppf,
 
 static void file_free(struct file *f)
 {
-#if defined(CONFIG_FILE_DEBUG)
-	do {
-		unsigned long loflags = 0;
-
-		spin_lock_irqsave(&__flock, loflags);
-		atomic_dec(&nrfiles);
-		list_del(&f->fnode);
-		spin_unlock_irqrestore(&__flock, loflags);
-	} while (0);
-#endif
+	file_debug_del(f);
 
 	fs_put(f->fs);
 	kfree(f);
@@ -612,13 +608,13 @@ struct file_desc *fdesc_get(int fd)
 
 int fdesc_put(struct file_desc *d)
 {
-	int freed = false;
+	bool freed = false;
 	unsigned long flags = 0;
 	struct file *f = NULL;
 	struct fdtab *fdt = NULL;
 
 	if (!d)
-		return false;
+		return 0;
 
 	fdt = &d->proc->fdt;
 
@@ -640,12 +636,13 @@ int fdesc_put(struct file_desc *d)
 		kfree(d);
 	}
 
-	/* a close error belongs to the caller that dropped the last reference */
+	/* the caller that drops the last reference owns the close error */
 	return file_put(f);
 }
 
 /* lock is held outside */
-static int __fdesc_dup_to_fd(struct file *filp, struct file_desc **ppd,
+/* a new descriptor for @filp at @fd; the caller holds @fdt->lock */
+static int __fdesc_install_at(struct file *filp, struct file_desc **ppd,
 	struct process *proc, int fd)
 {
 	struct file_desc *d = NULL;
@@ -672,7 +669,8 @@ static int __fdesc_dup_to_fd(struct file *filp, struct file_desc **ppd,
 	return 0;
 }
 
-static int fdesc_dup_to_fd(struct file *filp, struct file_desc **ppd,
+/* a new descriptor for @filp at @fd, taking the table lock itself */
+static int fdesc_install_at(struct file *filp, struct file_desc **ppd,
 	struct process *proc, int fd)
 {
 	int ret = 0;
@@ -680,7 +678,7 @@ static int fdesc_dup_to_fd(struct file *filp, struct file_desc **ppd,
 	struct fdtab *fdt = &proc->fdt;
 
 	spin_lock_irqsave(&fdt->lock, flags);
-	ret = __fdesc_dup_to_fd(filp, ppd, proc, fd);
+	ret = __fdesc_install_at(filp, ppd, proc, fd);
 	spin_unlock_irqrestore(&fdt->lock, flags);
 
 	return ret;
@@ -696,7 +694,7 @@ int fdesc_dup(struct file *filp, struct file_desc **ppd)
 	if (fd < 0)
 		return fd;
 
-	ret = fdesc_dup_to_fd(filp, ppd, proc, fd);
+	ret = fdesc_install_at(filp, ppd, proc, fd);
 	if (ret != 0)
 		fd_free(fdt, fd);
 
@@ -718,7 +716,7 @@ static int fdesc_dup_min(struct process *proc, struct file *filp,
 	if (fd < 0)
 		return fd;
 
-	ret = fdesc_dup_to_fd(filp, &newd, proc, fd);
+	ret = fdesc_install_at(filp, &newd, proc, fd);
 	if (ret != 0) {
 		fd_free(fdt, fd);
 		return ret;
@@ -751,9 +749,8 @@ int fdesc_dup_to(struct process *proc, struct file *filp, int newfd)
 	d = fdesc_find(fdt, newfd);
 	if (d) {
 		/*
-		 * Must delete from rbtree BEFORE modifying fd,
-		 * otherwise the rbtree ordering is corrupted.
-		 * Mark as closed so fdesc_put knows fd is invalid.
+		 * Out of the rbtree before its fd changes, or the ordering
+		 * breaks. The closed flag is what makes a lookup miss it.
 		 */
 		__fdesc_del(fdt, d);
 		d->flags |= FD_CLOSED;
@@ -765,7 +762,7 @@ int fdesc_dup_to(struct process *proc, struct file *filp, int newfd)
 	}
 
 	if (ret == 0) {
-		ret = __fdesc_dup_to_fd(filp, &newd, proc, newfd);
+		ret = __fdesc_install_at(filp, &newd, proc, newfd);
 		if (ret != 0) {
 			if (d) {
 				/* restore and re-add to rbtree */
@@ -894,6 +891,19 @@ int fdesc_close_cloexec(struct process *proc)
 	return closed;
 }
 
+/*
+ * A write intent is refused here, once, for every file system: a read-only
+ * mount never reaches an op that could change it.
+ */
+static int open_chk_writable(struct file_system *fs, int flags)
+{
+	if (((flags & O_ACCMODE) == O_RDONLY) &&
+		!(flags & (O_CREAT | O_TRUNC)))
+		return 0;
+
+	return fs_chk_writable(fs);
+}
+
 int fdesc_open_to(struct process *proc, const char *path,
 	int flags, mode_t mode, int fd)
 {
@@ -905,6 +915,7 @@ int fdesc_open_to(struct process *proc, const char *path,
 	if (!proc || !path)
 		return -EINVAL;
 
+	/* O_ACCMODE names two bits: 3 is not one of the access modes */
 	if ((flags & O_ACCMODE) == (O_WRONLY | O_RDWR))
 		return -EINVAL;
 
@@ -919,6 +930,12 @@ int fdesc_open_to(struct process *proc, const char *path,
 	ret = file_alloc(&f, path, oflags);
 	if (ret != 0)
 		return ret;
+
+	ret = open_chk_writable(f->fs, oflags);
+	if (ret != 0) {
+		file_free(f);
+		return ret;
+	}
 
 	if (!f->fops->open) {
 		file_free(f);
@@ -943,8 +960,8 @@ int fdesc_open_to(struct process *proc, const char *path,
 
 out:
 	/*
-	 * Drop the original file_alloc() ref
-	 * fdesc_dup_to_fd now owns the reference.
+	 * Drop the reference file_alloc() handed out: fdesc_dup_to() took its
+	 * own above, and a failed call took none.
 	 */
 	file_put(f);
 	return ret;
@@ -1040,12 +1057,17 @@ int sys_open(const char *path, int fflags, ...)
 	int ret = -1;
 	struct file_desc *d = NULL;
 
+	/* O_ACCMODE names two bits: 3 is not one of the access modes */
 	if ((fflags & O_ACCMODE) == (O_WRONLY | O_RDWR))
 		return -EINVAL;
 
 	ret = fdesc_alloc(&d, path, fflags);
 	if (ret != 0)
 		return ret;
+
+	ret = open_chk_writable(d->file->fs, fflags);
+	if (ret != 0)
+		goto out;
 
 	if (!d->file->fops->open) {
 		ret = -ENXIO;
@@ -1110,8 +1132,6 @@ ssize_t sys_read(int fd, void *buf, size_t cnt)
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed read %ld\n", (long)ret);
 	return ret;
 }
 
@@ -1172,8 +1192,6 @@ int sys_ioctl(int fd, int request, unsigned long arg)
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed ioctl %d\n", ret);
 	return ret;
 }
 
@@ -1201,8 +1219,6 @@ off_t sys_lseek(int fd, off_t offset, int whence)
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed lseek %ld\n", (long)ret);
 	return ret;
 }
 
@@ -1257,18 +1273,15 @@ ssize_t sys_pread(int fd, void *buf, size_t cnt, off_t offset)
 		goto out;
 	}
 
-	if (f->fops->lseek(f, offset, SEEK_SET) < 0) {
-		ret = -EINVAL;
+	ret = f->fops->lseek(f, offset, SEEK_SET);
+	if (ret < 0)
 		goto out;
-	}
 
 	ret = f->fops->read(f, buf, cnt);
 	f->fops->lseek(f, saved_pos, SEEK_SET);
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed pread %ld\n", (long)ret);
 	return ret;
 }
 
@@ -1324,10 +1337,9 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 		goto out;
 	}
 
-	if (f->fops->lseek(f, offset, SEEK_SET) < 0) {
-		ret = -EINVAL;
+	ret = f->fops->lseek(f, offset, SEEK_SET);
+	if (ret < 0)
 		goto out;
-	}
 
 	ret = f->fops->write(f, buf, cnt);
 	f->fops->lseek(f, saved_pos, SEEK_SET);
@@ -1358,8 +1370,6 @@ int sys_fstat(int fd, struct stat *st)
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed fstat %d\n", ret);
 	return ret;
 }
 
@@ -1378,6 +1388,58 @@ int sys_stat(const char *path, struct stat *st)
 
 	sys_close(fd);
 
+	return ret;
+}
+
+/*
+ * Total and free space of the mount @path lives on.
+ *
+ * A query of the mount, not of the file: the path prefix picks it and its
+ * statfs hook answers, so no file is opened. Whether a name exists is what
+ * open() and stat() are for.
+ */
+int sys_statfs(const char *path, struct statfs *st)
+{
+	struct file_system *fs = NULL;
+	int ret = 0;
+
+	if (!path || !st)
+		return -EINVAL;
+
+	fs = fs_get(path);
+	if (!fs)
+		return -ENOENT;
+
+	if (!fs->statfs) {
+		ret = -ENXIO;
+		goto out;
+	}
+
+	ret = fs->statfs(fs, st);
+
+out:
+	fs_put(fs);
+	return ret;
+}
+
+int sys_fsync(int fd)
+{
+	int ret = -EBADF;
+	struct file_desc *d = NULL;
+
+	d = fdesc_get(fd);
+	if (!d)
+		return ret;
+
+	if (!d->file->fops->fsync) {
+		ret = 0;
+		goto out;
+	}
+
+	ret = d->file->fops->fsync(d->file);
+
+out:
+	fdesc_put(d);
 	return ret;
 }
 
@@ -1411,8 +1473,6 @@ int sys_ftruncate(int fd, off_t length)
 
 out:
 	fdesc_put(d);
-	if (ret < 0)
-		LMSG("failed ftruncate %d\n", ret);
 	return ret;
 }
 
@@ -1433,6 +1493,10 @@ int sys_rename(const char *oldpath, const char *newpath)
 	if (!nfs)
 		goto out;
 
+	ret = fs_chk_writable(fs);
+	if (ret != 0)
+		goto out;
+
 	if (!fs->fops->rename) {
 		ret = -ENXIO;
 		goto out;
@@ -1446,10 +1510,16 @@ int sys_rename(const char *oldpath, const char *newpath)
 	oldp = fspath_of(fs, oldpath);
 	newp = fspath_of(fs, newpath);
 
-	/* Check if newpath is a subpath of oldpath (or identical) */
+	/*
+	 * The new name sits inside the old one when it repeats it and then
+	 * names something below: a directory renamed into itself, which no
+	 * file system has to look for. Everything else, the two spellings of
+	 * one entry included, goes to the file system: only it knows whether
+	 * the entry is there at all.
+	 */
 	oldlen = strlen(oldp);
-	if (strncmp(oldp, newp, oldlen) == 0 &&
-	    (newp[oldlen] == '/' || newp[oldlen] == '\0')) {
+	if ((strncmp(oldp, newp, oldlen) == 0) && (newp[oldlen] == '/') &&
+		(newp[oldlen + 1] != '\0')) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1459,9 +1529,6 @@ int sys_rename(const char *oldpath, const char *newpath)
 out:
 	fs_put(fs);
 	fs_put(nfs);
-	if (ret < 0)
-		LMSG("failed rename %s->%s %d\n",
-			oldpath, newpath, ret);
 	return ret;
 }
 
@@ -1474,6 +1541,10 @@ int sys_unlink(const char *path)
 	if (!fs)
 		return -ENOENT;
 
+	ret = fs_chk_writable(fs);
+	if (ret != 0)
+		goto out;
+
 	if (!fs->fops->unlink) {
 		ret = -ENXIO;
 		goto out;
@@ -1483,8 +1554,6 @@ int sys_unlink(const char *path)
 
 out:
 	fs_put(fs);
-	if (ret < 0)
-		LMSG("failed unlink %s %d\n", path, ret);
 	return ret;
 }
 
@@ -1497,6 +1566,10 @@ int sys_mkdir(const char *path, mode_t mode)
 	if (!fs)
 		return -ENOENT;
 
+	ret = fs_chk_writable(fs);
+	if (ret != 0)
+		goto out;
+
 	if (!fs->fops->mkdir) {
 		ret = -ENXIO;
 		goto out;
@@ -1506,8 +1579,6 @@ int sys_mkdir(const char *path, mode_t mode)
 
 out:
 	fs_put(fs);
-	if (ret < 0)
-		LMSG("failed mkdir %s %d\n", path, ret);
 	return ret;
 }
 
@@ -1520,6 +1591,10 @@ int sys_rmdir(const char *path)
 	if (!fs)
 		return -ENOENT;
 
+	ret = fs_chk_writable(fs);
+	if (ret != 0)
+		goto out;
+
 	if (!fs->fops->rmdir) {
 		ret = -ENXIO;
 		goto out;
@@ -1529,14 +1604,12 @@ int sys_rmdir(const char *path)
 
 out:
 	fs_put(fs);
-	if (ret < 0)
-		LMSG("failed rmdir %s %d\n", path, ret);
 	return ret;
 }
 
 /*
- * read multi-files in current DIR
- * return the total length in bytes
+ * Fill @e with the entries the directory at @fd holds from the open file's
+ * position, in at most @count bytes: the bytes filled, 0 at the end.
  */
 ssize_t sys_readdir(int fd, struct dirent *e, size_t count)
 {

@@ -45,6 +45,9 @@ struct rpmb_frame {
 	unsigned short req_resp;
 } __attribute__((packed));
 
+/* the hardware takes this layout field for field, so the size is fixed */
+_Static_assert(sizeof(struct rpmb_frame) == 512, "an RPMB frame is 512 bytes");
+
 /*
  * RPMB Device Information
  * Queried from hardware via sysfs (eMMC) or device capabilities

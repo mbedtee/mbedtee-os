@@ -14,11 +14,13 @@
 #include <strmisc.h>
 #include <thread.h>
 #include <kmalloc.h>
+#include <page.h>
 
-#define DEVFS_ATTR_RO	0x01
-#define DEVFS_ATTR_VOL	0x08
-#define DEVFS_ATTR_DIR	0x10
-#define DEVFS_ATTR_DEV	0x20
+/* the FAT attribute bits these values come from */
+#define DEVFS_ATTR_RO	0x01	/* read only */
+#define DEVFS_ATTR_VOL	0x08	/* the mount point itself */
+#define DEVFS_ATTR_DIR	0x10	/* a directory */
+#define DEVFS_ATTR_DEV	0x20	/* a device node */
 
 struct devfs_node {
 	/* current reference counter */
@@ -26,7 +28,11 @@ struct devfs_node {
 	short attr;
 	/* number of sub-nodes (for directory only) */
 	short sub_nodes;
-	/* idx @ its directory */
+	/*
+	 * Where this node sits in its directory, and what readdir() hands out
+	 * as the offset. A directory links its entries in ascending order of it,
+	 * so a seek can land on an entry and a read can resume from an offset.
+	 */
 	unsigned long idx;
 	/* name of this node */
 	char name[DEV_MAX_NAME];
@@ -41,6 +47,7 @@ struct devfs_node {
 	time_t mtime; /* time of last modification */
 	time_t ctime; /* time of last status change */
 
+	/* the device this node stands for */
 	void *priv;
 };
 
@@ -71,13 +78,41 @@ static struct devfs_node *devfs_find_node(
 	return NULL;
 }
 
+/*
+ * Link @n into @dir: the index after the last entry, which costs nothing, or
+ * the first free one once the counter has reached its top.
+ */
+static void devfs_link_node(struct devfs_node *dir, struct devfs_node *n)
+{
+	struct devfs_node *t = NULL;
+	unsigned long idx = 0;
+
+	t = list_last_entry_or_null(&dir->nodes, struct devfs_node, node);
+
+	/* the entry after the last one */
+	if (!t || (t->idx < ULONG_MAX)) {
+		n->idx = t ? t->idx + 1 : 0;
+		list_add_tail(&n->node, &dir->nodes);
+		return;
+	}
+
+	/* the counter is spent: the first free index, the list stays sorted */
+	list_for_each_entry(t, &dir->nodes, node) {
+		if (t->idx != idx)
+			break;
+
+		idx++;
+	}
+
+	n->idx = idx;
+	list_add_tail(&n->node, &t->node);
+}
+
 static struct devfs_node *devfs_create_node(
 	struct devfs_node *dir,
 	const char *name)
 {
 	struct devfs_node *n = NULL;
-	struct devfs_node *t = NULL;
-	struct devfs_node *f = NULL;
 
 	n = kzalloc(sizeof(struct devfs_node));
 	if (!n)
@@ -92,31 +127,8 @@ static struct devfs_node *devfs_create_node(
 	dir->sub_nodes++;
 
 	fs_update_time(&n->atime, &n->mtime, &n->ctime);
+	devfs_link_node(dir, n);
 
-	t = list_last_entry_or_null(&dir->nodes, struct devfs_node, node);
-	if (t) {
-		n->idx = t->idx + 1;
-		if (n->idx < ULONG_MAX)
-			list_add_tail(&n->node, &dir->nodes);
-		else { /* ? never meet ? */
-			while (++n->idx) {
-				list_for_each_entry(t, &dir->nodes, node) {
-					if (t->idx == n->idx)
-						break;
-					if (t->idx > n->idx) {
-						f = t;
-						break;
-					}
-				}
-				if (f)
-					break;
-			}
-			list_add(&n->node, &f->node);
-		}
-	} else {
-		n->idx = 0;
-		list_add_tail(&n->node, &dir->nodes);
-	}
 	return n;
 }
 
@@ -188,10 +200,11 @@ static struct devfs_node *devfs_get_node(
 }
 
 static int devfs_mknodes(struct devfs *fs,
-	const char *p, struct devfs_node **ppn, int isdir)
+	const char *p, struct devfs_node **ppn, bool isdir)
 {
 	char name[DEV_MAX_NAME];
-	int len = 0, ret = -1, isfinal = false;
+	bool isfinal = false;
+	int len = 0, ret = -1;
 	struct devfs_node *dir = &fs->root, *n = NULL;
 
 	while (*p == '/')
@@ -199,12 +212,12 @@ static int devfs_mknodes(struct devfs *fs,
 
 	for (;;) {
 		if (*p && *p != '/') {
-			name[len++] = *p++;
-			if ((len == DEV_MAX_NAME) &&
-				(*p != '/') && (*p)) {
+			/* leave room for the terminating NUL */
+			if (len >= DEV_MAX_NAME - 1) {
 				ret = -ENAMETOOLONG;
 				goto out;
 			}
+			name[len++] = *p++;
 		} else {
 			if (len == 0) {
 				ret = -EINVAL;
@@ -323,34 +336,21 @@ static int devfs_security_check(const char *name)
 
 static int devfs_getpath(struct file_path *p)
 {
-	char *dst = NULL;
-	int name_len = strlen(p->path) + 1;
-
-	if (name_len > DEV_MAX_NAME)
-		return -ENAMETOOLONG;
-
+	/*
+	 * The ACL is asked about the name as it came in; the path itself is
+	 * the framework's, which bounds it and adds the mount point.
+	 */
 	if (devfs_security_check(p->path) != 0)
 		return -EACCES;
 
-	dst = kmalloc(name_len);
-	if (!dst)
-		return -ENOMEM;
-
-	strlcpy(dst, p->path, name_len);
-	p->path = dst;
-	return 0;
-}
-
-static void devfs_putpath(struct file_path *p)
-{
-	kfree(p->path);
-	p->path = NULL;
+	return fs_getpath(p);
 }
 
 static int devfs_open(struct file *f, mode_t mode, void *arg)
 {
 	int flags = f->flags;
-	int ret = -1, isdir = false;
+	bool isdir = false;
+	int ret = -1;
 	struct devfs_node *n = NULL;
 	struct device *dev = NULL;
 	struct devfs *fs = file2devfs(f);
@@ -415,10 +415,8 @@ static int devfs_close(struct file *f)
 	if (dev) {
 		n = dev->fs_data;
 
-		if (!dev->fops->close)
-			return -ENXIO;
-
-		ret = dev->fops->close(f);
+		/* the node goes back whether or not the device has a close */
+		ret = dev->fops->close ? dev->fops->close(f) : -ENXIO;
 	} else {
 		/* directory ? */
 		n = f->priv;
@@ -510,7 +508,7 @@ static int devfs_poll(struct file *f, struct poll_table *wait)
 
 	/*
 	 * return the default mask for poll/epoll
- 	 */
+	 */
 	if (!dev)
 		return mask;
 	if (!dev->fops->poll)
@@ -625,7 +623,7 @@ static int devfs_fstat(struct file *f, struct stat *st)
 	}
 
 	st->st_size = 0;
-	st->st_blksize = 0;
+	st->st_blksize = PAGE_SIZE;
 	st->st_blocks = 0;
 	st->st_atime = n->atime;
 	st->st_mtime = n->mtime;
@@ -723,73 +721,8 @@ static int devfs_mount(struct file_system *pfs)
 		&fs->root.mtime, &fs->root.ctime);
 	pfs->fops = &devfs_ops;
 	pfs->priv = fs;
-	pfs->type = "devfs";
 
 	return 0;
-}
-
-static void suspend_dir(struct devfs_node *dir)
-{
-	int ret = -1;
-	struct devfs_node *n = NULL;
-	struct device *dev = NULL;
-
-	list_for_each_entry_reverse(n, &dir->nodes, node) {
-		if (n->attr & DEVFS_ATTR_DIR)
-			suspend_dir(n);
-		else {
-			dev = n->priv;
-			if (dev->sops && dev->sops->suspend) {
-				IMSG("suspend %s\n", dev->path);
-				ret = dev->sops->suspend(dev);
-				if (ret != 0)
-					EMSG("suspend %s error\n", dev->path);
-			}
-		}
-	}
-}
-
-static void resume_dir(struct devfs_node *dir)
-{
-	int ret = -1;
-	struct devfs_node *n = NULL;
-	struct device *dev = NULL;
-
-	list_for_each_entry(n, &dir->nodes, node) {
-		if (n->attr & DEVFS_ATTR_DIR)
-			resume_dir(n);
-		else {
-			dev = n->priv;
-			if (dev->sops && dev->sops->resume) {
-				IMSG("resume %s\n", dev->path);
-				ret = dev->sops->resume(dev);
-				if (ret != 0)
-					EMSG("resume %s error\n", dev->path);
-			}
-		}
-	}
-}
-
-static void devfs_suspend(struct file_system *pfs)
-{
-	struct devfs *fs = pfs->priv;
-
-	/*
-	 * suspend the all sub devices
-	 * no race condition at this moment
-	 */
-	suspend_dir(&fs->root);
-}
-
-static void devfs_resume(struct file_system *pfs)
-{
-	struct devfs *fs = pfs->priv;
-
-	/*
-	 * resume the all sub devices
-	 * no race condition at this moment
-	 */
-	resume_dir(&fs->root);
 }
 
 static int dev_null_open(struct file *f, mode_t mode, void *arg)
@@ -833,12 +766,9 @@ static void __init dev_null_init(void)
 
 static struct file_system devfs_root = {
 	.name = "devfs",
-	.mnt = {"/dev", 0, 0},
+	.mnt = {.path = "/dev"},
 	.mount = devfs_mount,
 	.getpath = devfs_getpath,
-	.putpath = devfs_putpath,
-	.suspend = devfs_suspend,
-	.resume = devfs_resume,
 	.fops = &devfs_ops,
 };
 

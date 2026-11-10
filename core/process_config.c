@@ -79,21 +79,23 @@ struct process_config *process_config_of(const char *name)
 void process_handle_fs(const char *mnt)
 {
 	struct process_config *c = NULL;
-	unsigned long l = 0;
-	char path[FS_PATH_MAX];
+	char *path = NULL;
+
+	/* one buffer for the whole walk: the mount chain has little stack */
+	path = kmalloc(FS_PATH_MAX);
+	if (!path)
+		return;
 
 	mutex_lock(&pconf_mtx);
 
 	list_for_each_entry(c, &pconfigs, node) {
-		if (!c->privilege) {
-			l = snprintf(path, sizeof(path), "%s/%s", mnt, c->name);
-			if (l >= sizeof(path))
-				continue;
-			sys_mkdir(path, 0700);
-		}
+		if (!c->privilege)
+			fs_mkdir_at(mnt, c->name, path, FS_PATH_MAX);
 	}
 
 	mutex_unlock(&pconf_mtx);
+
+	kfree(path);
 }
 
 static char *strstr_of(char *buf, const char *e)
@@ -663,7 +665,7 @@ int process_config_set(char *config, size_t size, bool privilege)
 	mutex_init(&c->inst_lock);
 
 	if (!c->privilege)
-		fs_create(c->name);
+		fs_mkdir_proc(c->name);
 
 	mutex_lock(&pconf_mtx);
 	list_add_tail(&c->node, &pconfigs);

@@ -16,6 +16,18 @@ extern "C" {
 int fat_mount(struct file_system *fs);
 int fat_umount(struct file_system *fs);
 
+/*
+ * Write a fresh FAT12/16/32 volume onto @vol, which @name identifies in the
+ * log. A volume that already holds bytes is refused with -EEXIST.
+ */
+int fat_format(struct fs_volume *vol, const char *name);
+
+/*
+ * Push every cached sector to the volume and drop the windows. The framework
+ * calls it before it flushes the volume itself.
+ */
+void fat_flush(struct file_system *fs);
+
 #ifdef __cplusplus
 }
 #endif

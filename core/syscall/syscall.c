@@ -122,12 +122,25 @@ static long syscall_fstat(struct thread_ctx *regs)
 		(struct stat *)regs->r[ARG_REG + 2]);
 }
 
+static long syscall_statfs(struct thread_ctx *regs)
+{
+	return do_syscall_statfs(
+		(const char *)regs->r[ARG_REG + 1],
+		(struct statfs *)regs->r[ARG_REG + 2]
+	);
+}
+
 static long syscall_rename(struct thread_ctx *regs)
 {
 	return do_syscall_rename(
 		(const char *)regs->r[ARG_REG + 1],
 		(const char *)regs->r[ARG_REG + 2]
 	);
+}
+
+static long syscall_fsync(struct thread_ctx *regs)
+{
+	return do_syscall_fsync(regs->r[ARG_REG + 1]);
 }
 
 static long syscall_ftruncate(struct thread_ctx *regs)
@@ -1432,6 +1445,8 @@ static const syscall_fn syscall_routines[] = {
 	syscall_fstat,		/* SYSCALL_FSTAT */
 	syscall_stat,		/* SYSCALL_STAT */
 	syscall_ftruncate,	/* SYSCALL_TRUNCATE */
+	syscall_fsync,		/* SYSCALL_FSYNC */
+	syscall_statfs,		/* SYSCALL_STATFS */
 
 	syscall_readdir,	/* SYSCALL_READDIR */
 	syscall_mkdir,		/* SYSCALL_MKDIR */

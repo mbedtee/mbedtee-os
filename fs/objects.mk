@@ -3,8 +3,9 @@
 
 fs-cflags-y +=
 
-fs-$(CONFIG_FS) += fs.o file.o dirent.o
-fs-$(CONFIG_FATFS) += fatfs/fatfs.o
+fs-$(CONFIG_FS) += fs.o file.o dirent.o volume.o
+fs-$(CONFIG_FATFS) += fatfs/fatfs.o fatfs/fatfs_io.o fatfs/fatfs_format.o
+fs-$(CONFIG_FATFS_DISK) += fatfs/fatfs_disk.o
 fs-$(CONFIG_DEVFS) += devfs/devfs.o
 fs-$(CONFIG_RAMFS) += ramfs/ramfs.o
 fs-$(CONFIG_REEFS) += reefs/reefs.o reefs/reefs_rpc.o

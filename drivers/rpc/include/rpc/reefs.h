@@ -56,9 +56,20 @@ extern "C" {
 struct reefs_cmd {
 	struct supp_cmd_hdr hdr;
 
+	/*
+	 * What the operation makes of it:
+	 * REEFS_OPEN   REEFS_O_* open flags
+	 * REEFS_MKDIR  the mode
+	 * REEFS_SEEK   REEFS_SEEK_* whence
+	 * REEFS_FSTAT  REEFS_O_DIRECTORY
+	 * PREAD/PWRITE the absolute offset, which fits because a reefs file
+	 *              is smaller than 2GB
+	 * otherwise    unused
+	 */
 	int flags;
 	int fd;
 
+	/* payload byte count, or the offset of TRUNC/SEEK/SEEKDIR */
 	uint64_t len;
 
 	char data[];

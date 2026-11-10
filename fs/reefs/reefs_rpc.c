@@ -62,24 +62,35 @@ static int reefs_rpc_call(struct reefs_cmd *cmd, size_t size)
 	return mbedtee_rpc_gp_to_errno(cmd->hdr.ret);
 }
 
-int reefs_rpc_open(const char *path, int wrflag)
+/*
+ * Run one command whose argument is a path: it travels as a NUL-terminated
+ * string right behind the header. @flags carries what the operation makes of
+ * it: the open flags or the mkdir mode.
+ */
+static int reefs_rpc_path_call(int op, int flags, const char *path)
 {
-	off_t ret = -1;
 	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
 	size_t length = pathl + sizeof(struct reefs_cmd);
 	struct reefs_cmd *cmd = NULL;
+	int ret = -1;
 
 	cmd = rpc_shm_alloc(length);
 	if (!cmd)
 		return -ENOMEM;
 
-	cmd->hdr.op = REEFS_OPEN;
-	cmd->flags = reefs_flags_to_rpc(wrflag);
+	cmd->hdr.op = op;
+	cmd->flags = flags;
 	strlcpy(cmd->data, path, pathl);
 
 	ret = reefs_rpc_call(cmd, length);
+
 	rpc_shm_free(cmd);
 	return ret;
+}
+
+int reefs_rpc_open(const char *path, int flags)
+{
+	return reefs_rpc_path_call(REEFS_OPEN, reefs_flags_to_rpc(flags), path);
 }
 
 int reefs_rpc_close(int fd)
@@ -126,7 +137,7 @@ out:
 	return ret;
 }
 
-ssize_t reefs_rpc_write(int fd, void *buff, size_t len)
+ssize_t reefs_rpc_write(int fd, const void *buff, size_t len)
 {
 	ssize_t ret = -1;
 	size_t length = len + sizeof(struct reefs_cmd);
@@ -173,81 +184,39 @@ int reefs_rpc_ftruncate(int fd, off_t len)
 
 int reefs_rpc_unlink(const char *path)
 {
-	off_t ret = -1;
-	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = REEFS_UNLINK;
-	strlcpy(cmd->data, path, pathl);
-
-	ret = reefs_rpc_call(cmd, length);
-	rpc_shm_free(cmd);
-	return ret;
+	return reefs_rpc_path_call(REEFS_UNLINK, 0, path);
 }
 
 int reefs_rpc_rename(const char *oldpath, const char *newpath)
 {
-	off_t ret = -1;
-	size_t pathl = strnlen(oldpath, FS_PATH_MAX - 1) + 1;
-	size_t pathln = strnlen(newpath, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + pathln + sizeof(struct reefs_cmd);
+	size_t oldl = strnlen(oldpath, FS_PATH_MAX - 1) + 1;
+	size_t newl = strnlen(newpath, FS_PATH_MAX - 1) + 1;
+	size_t length = oldl + newl + sizeof(struct reefs_cmd);
 	struct reefs_cmd *cmd = NULL;
+	int ret = -1;
 
 	cmd = rpc_shm_alloc(length);
 	if (!cmd)
 		return -ENOMEM;
 
 	cmd->hdr.op = REEFS_RENAME;
-	strlcpy(cmd->data, oldpath, pathl);
-	strlcpy(cmd->data + pathl, newpath, pathln);
+	strlcpy(cmd->data, oldpath, oldl);
+	strlcpy(cmd->data + oldl, newpath, newl);
 
 	ret = reefs_rpc_call(cmd, length);
+
 	rpc_shm_free(cmd);
 	return ret;
 }
 
 int reefs_rpc_mkdir(const char *path, mode_t mode)
 {
-	off_t ret = -1;
-	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = REEFS_MKDIR;
-	cmd->flags = mode;
-	strlcpy(cmd->data, path, pathl);
-
-	ret = reefs_rpc_call(cmd, length);
-	rpc_shm_free(cmd);
-	return ret;
+	return reefs_rpc_path_call(REEFS_MKDIR, mode, path);
 }
 
 int reefs_rpc_opendir(const char *path)
 {
-	off_t ret = -1;
-	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = REEFS_OPENDIR;
-	strlcpy(cmd->data, path, pathl);
-
-	ret = reefs_rpc_call(cmd, length);
-	rpc_shm_free(cmd);
-	return ret;
+	return reefs_rpc_path_call(REEFS_OPENDIR, 0, path);
 }
 
 int reefs_rpc_closedir(int dir)
@@ -304,27 +273,13 @@ int reefs_rpc_seekdir(int dir, off_t off)
 
 int reefs_rpc_rmdir(const char *path)
 {
-	off_t ret = -1;
-	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = REEFS_RMDIR;
-	strlcpy(cmd->data, path, pathl);
-
-	ret = reefs_rpc_call(cmd, length);
-	rpc_shm_free(cmd);
-	return ret;
+	return reefs_rpc_path_call(REEFS_RMDIR, 0, path);
 }
 
-off_t reefs_rpc_lseek(int fd, off_t off, int flags)
+off_t reefs_rpc_lseek(int fd, off_t off, int whence)
 {
 	struct reefs_cmd cmd = {0};
-	int rpc_whence = reefs_whence_to_rpc(flags);
+	int rpc_whence = reefs_whence_to_rpc(whence);
 
 	if (rpc_whence < 0)
 		return -EINVAL;
@@ -372,7 +327,7 @@ out:
 	return ret;
 }
 
-ssize_t reefs_rpc_pwrite(int fd, void *buff, size_t len, off_t off)
+ssize_t reefs_rpc_pwrite(int fd, const void *buff, size_t len, off_t off)
 {
 	ssize_t ret = -1;
 	size_t length = len + sizeof(struct reefs_cmd);

@@ -13,10 +13,11 @@ extern "C" {
 
 #include <fs.h>
 
-#define TFS_ATTR_RO			0x01
-#define TFS_ATTR_VOL		0x08
-#define TFS_ATTR_DIR		0x10
-#define TFS_ATTR_ARC		0x20
+/* the FAT attribute bits these values come from */
+#define TFS_ATTR_RO			0x01	/* read only */
+#define TFS_ATTR_VOL		0x08	/* the mount point itself */
+#define TFS_ATTR_DIR		0x10	/* a directory */
+#define TFS_ATTR_ARC		0x20	/* a regular file */
 
 #define tfs_lock(fs) mutex_lock(&((fs)->lock))
 #define tfs_unlock(fs) mutex_unlock(&((fs)->lock))
@@ -31,7 +32,11 @@ struct tfs_node {
 	/* current reference counter */
 	int refc;
 	short attr;
-	/* idx @ its directory */
+	/*
+	 * Where this node sits in its directory, and what readdir() hands out
+	 * as the offset. A directory links its entries in ascending order of it,
+	 * so a seek can land on an entry and a read can resume from an offset.
+	 */
 	unsigned long idx;
 
 	/* head of its nodes (for directory only) */
@@ -67,7 +72,7 @@ struct tfs {
 struct tfs_node *tfs_get_node(struct tfs *fs, const char *p);
 void tfs_put_node(struct tfs *fs, struct tfs_node *n);
 int tfs_make_node(struct tfs *fs, const char *p,
-	struct tfs_node **ppn, int isdir);
+	struct tfs_node **ppn, bool make_dir);
 
 /*
  * Open paths for the tfs-backed pseudo filesystems.
@@ -97,17 +102,13 @@ void tfs_fill_stat(struct tfs_node *n, struct stat *st);
 
 /*
  * IPC ownership check applied to every node access:
- * only the owner, a privileged process, or a peer granted in the
- * owner's ipc_acl may pass.
+ * only the owner, a privileged process, or a peer the caller's own ipc_acl
+ * names may pass.
  */
 int tfs_check(struct tfs_node *n);
 
 int tfs_mount(struct file_system *fs);
 int tfs_umount(struct file_system *fs);
-
-/* path handling for the private per-process namespace */
-int tfs_getpath(struct file_path *p);
-void tfs_putpath(struct file_path *p);
 
 /*
  * Everything a tfs-backed filesystem installs in struct file_system:
@@ -119,13 +120,15 @@ void tfs_putpath(struct file_path *p);
  *		.mnt = {...},
  *		TFS_FS_OPS(&xxx_fops, &xxx_tfs),
  *	};
+ *
+ * The path helpers are the framework's default: a tfs mount gives no
+ * process a folder of its own, and tfs_check() keeps one process out of
+ * another's nodes.
  */
 #define TFS_FS_OPS(_fops, _tfs)		\
-	.mount = tfs_mount,			\
+	.mount = tfs_mount,				\
 	.umount = tfs_umount,			\
-	.getpath = tfs_getpath,			\
-	.putpath = tfs_putpath,			\
-	.fops = (_fops),			\
+	.fops = (_fops),				\
 	.priv = (_tfs)
 
 static inline struct tfs *file2tfs(struct file *f)

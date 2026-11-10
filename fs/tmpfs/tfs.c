@@ -30,12 +30,47 @@ static struct tfs_node *__tfs_lookup_node(struct tfs_node *dir,
 	return NULL;
 }
 
+/*
+ * Link @n into @dir. The index orders the entries and readdir() hands it out as
+ * a position, so it has to be free and the list has to stay sorted by it.
+ *
+ * The last entry carries the highest index, so the next one is one more than
+ * that and costs nothing: that is what a create normally does. Only once the
+ * counter has reached its top is there no next index; then the first one
+ * nothing holds is taken instead, so a directory that runs long enough reuses
+ * the numbers of the entries it removed instead of failing for good.
+ */
+static void tfs_link_node(struct tfs_node *dir, struct tfs_node *n)
+{
+	struct tfs_node *t = NULL;
+	unsigned long idx = 0;
+
+	t = list_last_entry_or_null(&dir->nodes, struct tfs_node, node);
+
+	/* the entry after the last one */
+	if (!t || (t->idx < ULONG_MAX)) {
+		n->idx = t ? t->idx + 1 : 0;
+		list_add_tail(&n->node, &dir->nodes);
+		return;
+	}
+
+	/* the counter is spent: the first free index, the list stays sorted */
+	list_for_each_entry(t, &dir->nodes, node) {
+		if (t->idx != idx)
+			break;
+
+		idx++;
+	}
+
+	n->idx = idx;
+	list_add_tail(&n->node, &t->node);
+}
+
 static int tfs_init_node(
 	struct tfs_node *dir,
 	struct tfs_node *n,
 	const char *name)
 {
-	struct tfs_node *t = NULL, *f = NULL;
 	struct process *proc = current->proc;
 	int namel = strlen(name) + 1;
 
@@ -54,31 +89,7 @@ static int tfs_init_node(
 
 	dir->refc++;
 	tfs_update_time(&n->atime, &n->mtime, &n->ctime);
-
-	t = list_last_entry_or_null(&dir->nodes, struct tfs_node, node);
-	if (t) {
-		n->idx = t->idx + 1;
-		if (n->idx < ULONG_MAX)
-			list_add_tail(&n->node, &dir->nodes);
-		else { /* ? never meet ? */
-			while (++n->idx) {
-				list_for_each_entry(t, &dir->nodes, node) {
-					if (t->idx == n->idx)
-						break;
-					if (t->idx > n->idx) {
-						f = t;
-						break;
-					}
-				}
-				if (f)
-					break;
-			}
-			list_add(&n->node, &f->node);
-		}
-	} else {
-		n->idx = 0;
-		list_add_tail(&n->node, &dir->nodes);
-	}
+	tfs_link_node(dir, n);
 
 	return 0;
 }
@@ -159,9 +170,10 @@ struct tfs_node *tfs_get_node(struct tfs *fs, const char *p)
 }
 
 int tfs_make_node(struct tfs *fs,
-	const char *p, struct tfs_node **ppn, int isdir)
+	const char *p, struct tfs_node **ppn, bool make_dir)
 {
-	int len = 0, ret = -1, isfinal = false;
+	bool isfinal = false;
+	int len = 0, ret = -1;
 	char name[FS_NAME_MAX];
 	struct tfs_node *dir = fs->root, *n = NULL;
 
@@ -217,7 +229,7 @@ int tfs_make_node(struct tfs *fs,
 					goto out;
 				}
 
-				n->attr = isdir ? TFS_ATTR_DIR : TFS_ATTR_ARC;
+				n->attr = make_dir ? TFS_ATTR_DIR : TFS_ATTR_ARC;
 				break;
 			}
 
@@ -256,7 +268,7 @@ static ssize_t __tfs_readdir(struct tfs_node *dir, off_t *pos,
 	}
 
 	while (n && (&n->node != &dir->nodes)) {
-		type = (n->attr & TFS_ATTR_ARC) ? DT_CHR : DT_DIR;
+		type = (n->attr & TFS_ATTR_ARC) ? DT_REG : DT_DIR;
 		next_off = (n != last) ? list_next_entry(n, node)->idx : LONG_MAX;
 
 		err = fs_format_dirent(&d, &count, n->name, type, next_off);
@@ -347,32 +359,9 @@ int tfs_check(struct tfs_node *n)
 		return 0;
 
 err:
-	EMSG("%s->%s IPC permission??\n",
+	EMSG("%s: no IPC permission for the files of %s\n",
 		proc->c->name, n->owner->name);
 	return -EACCES;
-}
-
-int tfs_getpath(struct file_path *p)
-{
-	char *dst = NULL;
-	int name_len = strlen(p->path) + 1;
-
-	if (name_len > FS_NAME_MAX)
-		return -ENAMETOOLONG;
-
-	dst = kmalloc(name_len);
-	if (!dst)
-		return -ENOMEM;
-
-	strlcpy(dst, p->path, name_len);
-	p->path = dst;
-	return 0;
-}
-
-void tfs_putpath(struct file_path *p)
-{
-	kfree(p->path);
-	p->path = NULL;
 }
 
 int tfs_umount(struct file_system *pfs)
@@ -383,9 +372,6 @@ int tfs_umount(struct file_system *pfs)
 	mutex_destroy(&fs->root->lock);
 
 	fs->free(fs->root);
-
-	pfs->fops = NULL;
-	pfs->priv = NULL;
 
 	return 0;
 }
@@ -411,7 +397,6 @@ int tfs_mount(struct file_system *pfs)
 	tfs_update_time(&fs->root->atime,
 		&fs->root->mtime, &fs->root->ctime);
 
-	pfs->type = "tmpfs";
 	pfs->priv = fs;
 
 	return 0;
@@ -498,9 +483,9 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 	const char *newpath)
 {
 	int ret = -1, name_l = 0;
-	struct tfs_node *oldn = NULL, *newn = NULL, *dir = NULL, *n = NULL;
+	struct tfs_node *oldn = NULL, *newn = NULL;
+	struct tfs_node *dir = NULL, *n = NULL;
 	struct tfs_node *old_parent = NULL;
-	struct tfs_node *last = NULL;
 	char *newname = NULL, *namebuf = NULL;
 	char npath[FS_PATH_MAX];
 
@@ -525,9 +510,14 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		goto out;
 	}
 
-	/* Get and check target parent directory */
+	/* the owner of the entry decides, as it does for unlink and rmdir */
+	ret = tfs_check(oldn);
+	if (ret != 0)
+		goto out;
+
+	/* the directory that will hold the new name */
 	strlcpy(npath, newpath, sizeof(npath));
-	dir = tfs_get_node(fs, dirname(npath));
+	dir = tfs_get_node(fs, fs_dirname(npath));
 	if (!dir) {
 		ret = -ENOENT;
 		goto out;
@@ -555,9 +545,14 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		goto out;
 	}
 
-	/* Now check if target exists and validate replacement conditions */
+	/* an entry may already sit at the new name, and it has to go */
 	newn = tfs_get_node(fs, newpath);
 	if (newn) {
+		if (newn == oldn) {
+			ret = 0;
+			goto out;
+		}
+
 		/* POSIX: Cannot rename file over directory or vice versa */
 		if ((oldn->attr & TFS_ATTR_DIR) != (newn->attr & TFS_ATTR_DIR)) {
 			ret = (newn->attr & TFS_ATTR_DIR) ? -EISDIR : -ENOTDIR;
@@ -580,7 +575,7 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		if (ret != 0)
 			goto out;
 
-		/* All checks passed - now safe to delete target */
+		/* the new name is free now */
 		__tfs_del_node(fs, newn);
 		tfs_put_node(fs, newn);
 		newn = NULL;
@@ -613,9 +608,7 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		list_del(&oldn->node);
 		old_parent->refc--;
 
-		last = list_last_entry_or_null(&dir->nodes, struct tfs_node, node);
-		oldn->idx = last ? (last->idx + 1) : 0;
-		list_add_tail(&oldn->node, &dir->nodes);
+		tfs_link_node(dir, oldn);
 
 		oldn->parent = dir;
 		dir->refc++;
@@ -628,7 +621,8 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 out:
 	tfs_put_node(fs, dir);
 	tfs_put_node(fs, oldn);
-	/* newn already put if deleted */
+	/* the target lookup, when the rename did not take it over */
+	tfs_put_node(fs, newn);
 	return ret;
 }
 /*
@@ -638,7 +632,7 @@ out:
 static int __tfs_open_node(struct file *f, struct tfs_node *n)
 {
 	int flags = f->flags;
-	int isdir = fspath_isdir(f->path);
+	int want_dir = fspath_isdir(f->path);
 	int ret = 0;
 
 	/* O_CREAT | O_EXCL: the entry must not exist, but it does */
@@ -646,14 +640,12 @@ static int __tfs_open_node(struct file *f, struct tfs_node *n)
 		return -EEXIST;
 
 	if (n->attr & TFS_ATTR_DIR) {
-		if (flags & (O_ACCMODE | O_CREAT))
-			return -EISDIR;
-
-		if (flags & (O_TRUNC | O_APPEND))
+		/* a directory is never written, truncated or appended to */
+		if (flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND))
 			return -EISDIR;
 
 		f->flags |= O_DIRECTORY;
-	} else if (isdir || (flags & O_DIRECTORY))
+	} else if (want_dir || (flags & O_DIRECTORY))
 		return -ENOTDIR;
 
 	ret = tfs_check(n);
