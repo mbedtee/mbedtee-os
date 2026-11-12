@@ -873,7 +873,7 @@ static void ls_fstat(struct shell *sh,
 		fd = shell_open(path, O_RDONLY | O_DIRECTORY);
 
 		if (fd < 0) {
-			shmsg_err(sh, "open %s failed %d\n", path, fd);
+			shmsg_err(sh, "ls: %s: error %d\n", path, fd);
 			return;
 		}
 	}
@@ -894,6 +894,22 @@ static void ls_fstat(struct shell *sh,
 	shell_close(fd);
 }
 
+/* the listing is the long form already, so -l, -a and -1 ask for nothing */
+static bool ls_is_option(const char *arg)
+{
+	const char *o = arg + 1;
+
+	if ((arg[0] != '-') || (*o == '\0'))
+		return false;
+
+	for (; *o != '\0'; o++) {
+		if ((*o != 'l') && (*o != 'a') && (*o != '1'))
+			return false;
+	}
+
+	return true;
+}
+
 static void cmd_ls(struct shell *sh)
 {
 	DIR *dir = NULL;
@@ -902,9 +918,19 @@ static void cmd_ls(struct shell *sh)
 	char abspath[SHELL_PATH_MAX];
 	const char *path;
 	bool firstfile = true;
+	int i = 1;
+
+	while ((i < sh->argc) && ls_is_option(sh->argv[i]))
+		i++;
+
+	if ((i < sh->argc) && (sh->argv[i][0] == '-') && sh->argv[i][1]) {
+		shmsg_err(sh, "ls: unknown option '%s'\n", sh->argv[i]);
+		return;
+	}
 
 	/* Use current directory if no argument given */
-	path = shell_abspath(sh, sh->argv[1], abspath, sizeof(abspath));
+	path = shell_abspath(sh, (i < sh->argc) ? sh->argv[i] : NULL,
+			abspath, sizeof(abspath));
 
 	dir = opendir(path);
 	if (!dir) {
@@ -959,11 +985,14 @@ static void rmdir_recursive_impl(struct shell *sh,
 					true, depth + 1);
 			else {
 				ret = shell_rmdir(fpath);
-				shmsg(sh, "rmdir %s ret = %d\n", fpath, ret);
+				if (ret != 0)
+					shmsg_err(sh, "rm: %s: error %d\n",
+						fpath, ret);
 			}
 		} else {
 			ret = shell_unlink(fpath);
-			shmsg(sh, "unlink %s ret = %d\n", fpath, ret);
+			if (ret != 0)
+				shmsg_err(sh, "rm: %s: error %d\n", fpath, ret);
 		}
 	}
 
@@ -971,7 +1000,8 @@ static void rmdir_recursive_impl(struct shell *sh,
 
 	if (remove_self && strcmp(pattern, "*") == 0) {
 		ret = shell_rmdir(dirpath);
-		shmsg(sh, "rmdir %s ret = %d\n", dirpath, ret);
+		if (ret != 0)
+			shmsg_err(sh, "rm: %s: error %d\n", dirpath, ret);
 	}
 
 	shell_free(fpath);
@@ -1025,12 +1055,12 @@ static void cmd_rmpath(struct shell *sh, const char *arg, bool recursion)
 		else {
 			ret = shell_rmdir(path);
 			if (ret != 0)
-				shmsg_err(sh, "rmdir %s ret = %d\n", arg, ret);
+				shmsg_err(sh, "rm: %s: error %d\n", arg, ret);
 		}
 	} else {
 		ret = shell_unlink(path);
 		if (ret != 0)
-			shmsg_err(sh, "unlink %s ret = %d\n", arg, ret);
+			shmsg_err(sh, "rm: %s: error %d\n", arg, ret);
 	}
 }
 
@@ -1351,38 +1381,61 @@ static void cmd_mkdir(struct shell *sh)
 	mkmultidirs(sh, path, 0666);
 }
 
-static void cmd_mkfile(struct shell *sh)
+/*
+ * Create the file if it is not there. An existing file is opened and closed
+ * as it stands: this libc has no utime(), so touch() cannot move its times,
+ * and what it must not do is truncate it.
+ */
+static void cmd_touch(struct shell *sh)
 {
-	int fd = -1;
 	char abspath[SHELL_PATH_MAX];
 	const char *path = NULL;
-	char dir[SHELL_PATH_MAX];
-	char *dirpath = NULL;
+	int fd = -1, i = 0;
 
-	if (!sh->argv[1]) {
-		shmsg(sh, "miss file path\n");
+	if (sh->argc < 2) {
+		shmsg_err(sh, "Usage: touch <path>...\n");
 		return;
 	}
 
-	path = shell_abspath(sh, sh->argv[1], abspath, sizeof(abspath));
+	for (i = 1; i < sh->argc; i++) {
+		path = shell_abspath(sh, sh->argv[i], abspath,
+				sizeof(abspath));
 
-	strlcpy(dir, path, sizeof(dir));
-	dirpath = shell_dirname(dir);
+		/* only a name that is not there is created */
+		fd = shell_open(path, O_WRONLY);
+		if (fd == -ENOENT)
+			fd = shell_open(path, O_WRONLY | O_CREAT, 0666);
 
-	/* Only create directories if dirpath is not root and different from the full path */
-	if (strcmp(dirpath, "/") != 0 && strcmp(dirpath, path) != 0) {
-		if (mkmultidirs(sh, dirpath, 0666) != 0)
-			return;
-	}
+		if (fd < 0) {
+			shmsg_err(sh, "touch: %s: error %d\n", sh->argv[i], fd);
+			continue;
+		}
 
-	fd = shell_creat(path, 0666);
-	if (fd < 0)
-		shmsg(sh, "creat %s ret=%d\n", sh->argv[1], fd);
-	else
 		shell_close(fd);
+	}
 }
 
-/* Print current working directory */
+static void cmd_rmdir(struct shell *sh)
+{
+	char abspath[SHELL_PATH_MAX];
+	const char *path = NULL;
+	int i = 0, ret = 0;
+
+	if (sh->argc < 2) {
+		shmsg_err(sh, "Usage: rmdir <dir>\n");
+		return;
+	}
+
+	for (i = 1; i < sh->argc; i++) {
+		path = shell_abspath(sh, sh->argv[i], abspath,
+				sizeof(abspath));
+
+		ret = shell_rmdir(path);
+		if (ret != 0)
+			shmsg_err(sh, "rmdir: %s: error %d\n", sh->argv[i], ret);
+	}
+}
+
 static void cmd_pwd(struct shell *sh)
 {
 	shmsg(sh, "%s\n", sh->cwd);
@@ -2504,12 +2557,13 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"irq", "Show IRQ info\n", cmd_irq},
 	{"date", "Elapsed time since startup\n", cmd_date},
 	{"mkdir", "make a dir\n", cmd_mkdir},
-	{"mkfile", "make a file\n", cmd_mkfile},
+	{"touch", "Create a file if it is not there\n", cmd_touch},
 	{"mount", "Show the FS nodes\n", cmd_mount},
 	{"cat", "Display file contents\n", cmd_cat, CMD_READS_STDIN},
 	{"cp", "Copy file\n", cmd_cp},
 	{"mv", "Move/rename file\n", cmd_mv},
 	{"rm", "Remove files in file system\n", cmd_rm},
+	{"rmdir", "Remove an empty directory\n", cmd_rmdir},
 	{"echo", "Echo text to output\n", cmd_echo},
 	{"grep", "Search pattern in files [-rinl] [--include=PATTERN]\n", cmd_grep,
 		CMD_READS_STDIN},

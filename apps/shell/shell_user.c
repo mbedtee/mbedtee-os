@@ -82,6 +82,7 @@ int shell_thread_detach(shell_tid_t t)
 int shell_open(const char *path, int flags, ...)
 {
 	mode_t mode = 0;
+	int ret = 0;
 
 	if (flags & O_CREAT) {
 		va_list ap;
@@ -91,7 +92,9 @@ int shell_open(const char *path, int flags, ...)
 		va_end(ap);
 	}
 
-	return open(path, flags, mode);
+	ret = open(path, flags, mode);
+
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_close(int fd)
@@ -124,17 +127,23 @@ int shell_fstat(int fd, struct stat *statbuf)
 
 int shell_mkdir(const char *path, mode_t mode)
 {
-	return mkdir(path, mode);
+	int ret = mkdir(path, mode);
+
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_unlink(const char *path)
 {
-	return unlink(path);
+	int ret = unlink(path);
+
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_rmdir(const char *path)
 {
-	return rmdir(path);
+	int ret = rmdir(path);
+
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_rename(const char *oldpath, const char *newpath)
@@ -146,7 +155,9 @@ int shell_rename(const char *oldpath, const char *newpath)
 
 int shell_creat(const char *path, mode_t mode)
 {
-	return creat(path, mode);
+	int ret = creat(path, mode);
+
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_pipe(int pipefd[2])
