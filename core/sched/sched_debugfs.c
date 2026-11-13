@@ -27,7 +27,7 @@ static int sched_debugfs_info_read(struct debugfs_file *d)
 	struct timespec tmp;
 
 	static const char * const sched_type[] = {
-		"OTHER", "FIFO", "RR  "
+		"OTHER", "FIFO", "RR"
 	};
 
 	debugfs_printf(d, "TID|PID@CPU\tSTATE\tSG|UC|KC|E|B|A|PRI@POLICY\tRUNTIME\t\t\tLOADING\t\tNAME\n");
@@ -53,7 +53,7 @@ static int sched_debugfs_info_read(struct debugfs_file *d)
 		cnts[stat]++;
 
 		/* sched priority and policy */
-		debugfs_printf(d, "%02d|%02d|%02d|%01d|%01d|%lx|%02d|%02d@%s\t",
+		debugfs_printf(d, "%02d|%02d|%02d|%01d|%01d|%lx|%02d|%02d@%-4s\t",
 			sighandling(t), t->tuser ? t->tuser->critical : 0, t->critical,
 			t->tuser ? t->tuser->exiting : 0, dst->bind, *(long *)dst->affinity,
 			dst->prio, dst->priority, sched_type[dst->policy]);

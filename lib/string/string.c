@@ -14,6 +14,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <kmath.h>
 
 /*
@@ -448,242 +449,232 @@ const char _ctype_[1 + 256] = {
 };
 
 /*
- * number_x() - Print an integer argument in hexadecimal.
- *
- * Corner cases/constraints:
- * - Supports 32-bit, 64-bit, and unsigned long based on modifiers.
- * - 'minimum' controls the minimum digit count by suppressing leading zeros
- *   until the last minimum digits.
- * - Output is truncated if dst >= end; length is still counted.
+ * Field flags of a printf style conversion, following C99.  PFLAG_ZERO is
+ * ignored for a left aligned field and for a field with an explicit
+ * precision, exactly like a hosted C library does.
  */
-static int number_x(char **str, char *end,
-	int minimum, va_list *args, bool is_64bit, bool is_long, bool is_upper)
+#define PFLAG_LEFT	(1 << 0)	/* '-' */
+#define PFLAG_PLUS	(1 << 1)	/* '+' */
+#define PFLAG_SPACE	(1 << 2)	/* ' ' */
+#define PFLAG_HASH	(1 << 3)	/* '#' */
+#define PFLAG_ZERO	(1 << 4)	/* '0' */
+
+/* Length modifiers, PLEN_INT covers the unmodified int/unsigned int case */
+#define PLEN_INT	0
+#define PLEN_CHAR	1		/* hh */
+#define PLEN_SHORT	2		/* h */
+#define PLEN_LONG	3		/* l */
+#define PLEN_LLONG	4		/* ll */
+#define PLEN_SIZE	5		/* z */
+#define PLEN_PTRDIFF	6	/* t */
+#define PLEN_INTMAX	7		/* j */
+
+/*
+ * fetch_unsigned() - Read the unsigned integer argument selected by @plen.
+ *
+ * Return: the argument zero extended to 64 bits.
+ * Corner cases/constraints:
+ * - 'hh' and 'h' arguments are promoted to int by the caller, so they are
+ *   read as int and then truncated back to the smaller type.
+ */
+static uint64_t fetch_unsigned(va_list *args, int plen)
 {
-	uint64_t number = 0;
-	int i = 0, len = 0;
-	int digits_max = sizeof(uint32_t) * 2;
-	int bits = digits_max * 4;
-	int byte = 0;
-	bool nonzero = false;
-	char *dst = *str;
-
-	if (is_long) {
-		number = va_arg(*args, unsigned long);
-		if (sizeof(unsigned long) > sizeof(uint32_t)) {
-			digits_max *= 2;
-			bits *= 2;
-		}
-	} else if (!is_64bit) {
-		number = va_arg(*args, uint32_t);
-	} else {
-		number = va_arg(*args, uint64_t);
-		digits_max *= 2;
-		bits *= 2;
+	switch (plen) {
+	case PLEN_CHAR:
+		return (unsigned char)va_arg(*args, int);
+	case PLEN_SHORT:
+		return (unsigned short)va_arg(*args, int);
+	case PLEN_LONG:
+		return va_arg(*args, unsigned long);
+	case PLEN_LLONG:
+		return va_arg(*args, unsigned long long);
+	case PLEN_SIZE:
+		return va_arg(*args, size_t);
+	case PLEN_PTRDIFF:
+		return va_arg(*args, ptrdiff_t);
+	case PLEN_INTMAX:
+		return va_arg(*args, uintmax_t);
+	default:
+		return va_arg(*args, unsigned int);
 	}
-
-	for (i = 0; i < digits_max; i++) {
-		byte = number >> (bits - ((i + 1) * 4));
-		byte = byte & 0xF;
-
-		if (byte != 0)
-			nonzero = true;
-
-		if (nonzero || (i >= (digits_max - minimum))) {
-			if ((byte >= 0) && (byte <= 9))
-				byte = byte + '0';
-			else if ((byte >= 0xA) && (byte <= 0xF)) {
-				byte = 'a' + (byte - 0xA);
-				if (is_upper)
-					byte = toupper(byte);
-			}
-			if (dst < end)
-				*dst++ = byte;
-			len++;
-		}
-	}
-
-	*str = dst;
-	return len;
 }
 
 /*
- * number_x_val() - Print a uintptr_t-sized value in hexadecimal.
+ * fetch_signed() - Read the signed integer argument selected by @plen.
  *
+ * Return: the argument sign extended to 64 bits.
  * Corner cases/constraints:
- * - 'minimum' controls a minimum digit count (zero-padded by skipping leading zeros).
- * - Output is truncated if dst >= end; length is still counted.
+ * - %z takes an ssize_t, which is int on the ILP32 targets and long on the
+ *   LP64 ones, hence the size check instead of a fixed type.
  */
-static int number_x_val(char **str, char *end,
-	int minimum, uint64_t number, bool is_upper)
+static int64_t fetch_signed(va_list *args, int plen)
 {
-	int i = 0, len = 0;
-	int digits_max = sizeof(uintptr_t) * 2;
-	int bits = digits_max * 4;
-	int byte = 0;
-	bool nonzero = false;
-	char *dst = *str;
+	switch (plen) {
+	case PLEN_CHAR:
+		return (signed char)va_arg(*args, int);
+	case PLEN_SHORT:
+		return (short)va_arg(*args, int);
+	case PLEN_LONG:
+		return va_arg(*args, long);
+	case PLEN_LLONG:
+		return va_arg(*args, long long);
+	case PLEN_SIZE:
+		if (sizeof(size_t) == sizeof(int))
+			return va_arg(*args, int);
 
-	for (i = 0; i < digits_max; i++) {
-		byte = number >> (bits - ((i + 1) * 4));
-		byte = byte & 0xF;
-
-		if (byte != 0)
-			nonzero = true;
-
-		if (nonzero || (i >= (digits_max - minimum))) {
-			if ((byte >= 0) && (byte <= 9))
-				byte = byte + '0';
-			else if ((byte >= 0xA) && (byte <= 0xF)) {
-				byte = 'a' + (byte - 0xA);
-				if (is_upper)
-					byte = toupper(byte);
-			}
-			if (dst < end)
-				*dst++ = byte;
-			len++;
-		}
+		return va_arg(*args, long);
+	case PLEN_PTRDIFF:
+		return va_arg(*args, ptrdiff_t);
+	case PLEN_INTMAX:
+		return va_arg(*args, intmax_t);
+	default:
+		return va_arg(*args, int);
 	}
-
-	*str = dst;
-	return len;
 }
 
 /*
- * number_d() - Print signed/unsigned decimal integer with optional width.
+ * u64_to_str() - Render @val as digits of @base, most significant first.
  *
+ * Return: number of digits written, always at least one.
  * Corner cases/constraints:
- * - 'minimum' is the minimum digit count (leading zeros not emitted, but leading
- *   digits are suppressed until minimum is reached).
- * - digits_max is fixed at 20 (covers 64-bit unsigned max in decimal).
- * - Output is truncated if dst >= end; length is still counted.
+ * - @buf must hold 24 bytes: a 64-bit value takes 22 octal digits.
+ * - Digits are collected least significant first in a scratch buffer and
+ *   then reversed, so no division table is needed.
  */
-static int number_d(char **str, char *end,
-	int minimum, va_list *args, bool is_64bit, bool is_long, bool is_unsigned)
+static int u64_to_str(char *buf, uint64_t val, unsigned int base, bool upper)
 {
-	uint64_t num = 0;
-	int64_t num_s = 0;
-	int i = 0, val = 0, len = 0;
-	int digits_max = 20;
-	uint64_t divisor = 0;
-	char *dst = *str;
-	bool nonzero = false;
+	const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+	char tmp[24];
+	int i = 0, n = 0;
 
-	if (!is_unsigned) {
-		if (is_long)
-			num_s = va_arg(*args, long);
-		else if (is_64bit)
-			num_s = va_arg(*args, int64_t);
-		else
-			num_s = va_arg(*args, int32_t);
+	do {
+		tmp[n] = digits[val % base];
+		n++;
+		val /= base;
+	} while (val != 0);
 
-		if (num_s < 0) {
-			if (dst < end)
-				*dst++ = '-';
-			len++;
-			num_s = -(num_s);
-		}
-		num = num_s;
-	} else {
-		if (is_long)
-			num = va_arg(*args, unsigned long);
-		else if (is_64bit)
-			num = va_arg(*args, uint64_t);
-		else
-			num = va_arg(*args, uint32_t);
-	}
+	for (i = 0; i < n; i++)
+		buf[i] = tmp[n - 1 - i];
 
-	for (i = 0; i < digits_max; i++) {
-		divisor = pow_of(10, digits_max - 1 - i);
-
-		while (num >= divisor) {
-			num -= divisor;
-			val++;
-		}
-
-		if (val != 0)
-			nonzero = true;
-
-		if (nonzero || (i >= (digits_max - minimum))) {
-			if (dst < end)
-				*dst++ = val + '0';
-			len++;
-		}
-		val = 0;
-	}
-
-	*str = dst;
-	return len;
+	return n;
 }
 
 /*
- * number_o() - Print an integer in octal.
+ * emit_repeat() - Write @n copies of @c, stopping at @end.
  *
- * Corner cases/constraints:
- * - digits_max is fixed (11 for 32-bit, doubled for 64-bit).
- * - Output is truncated if dst >= end; length is still counted.
+ * Return: @n, a field keeps its length even when the buffer is full.
  */
-static int number_o(char **str, char *end,
-	int minimum, va_list *args, bool is_64bit, bool is_long)
+static int emit_repeat(char **str, char *end, int n, char c)
 {
-	uint64_t number = 0;
-	int i = 0, len = 0;
-	int digits_max = 11;
-	int bits = digits_max * 3;
-	int byte = 0;
-	bool nonzero = false;
 	char *dst = *str;
+	int i = 0;
 
-	if (is_long) {
-		number = va_arg(*args, unsigned long);
-		if (sizeof(unsigned long) > sizeof(uint32_t)) {
-			digits_max *= 2;
-			bits *= 2;
-		}
-	} else if (!is_64bit) {
-		number = va_arg(*args, uint32_t);
-	} else {
-		number = va_arg(*args, uint64_t);
-		digits_max *= 2;
-		bits *= 2;
-	}
-
-	for (i = 0; i < digits_max; i++) {
-		byte = number >> (bits - ((i + 1) * 3));
-		byte = byte & 0x7;
-
-		if (byte != 0)
-			nonzero = true;
-
-		if (nonzero || (i >= (digits_max - minimum))) {
-			if (dst < end)
-				*dst++ = byte + '0';
-			len++;
-		}
+	for (i = 0; i < n; i++) {
+		if (dst < end)
+			*dst++ = c;
 	}
 
 	*str = dst;
+
+	return (n > 0) ? n : 0;
+}
+
+/*
+ * emit_bytes() - Write @n bytes of @s, stopping at @end.
+ *
+ * Return: @n, a field keeps its length even when the buffer is full.
+ */
+static int emit_bytes(char **str, char *end, const char *s, int n)
+{
+	char *dst = *str;
+	int i = 0;
+
+	for (i = 0; i < n; i++) {
+		if (dst < end)
+			*dst++ = s[i];
+	}
+
+	*str = dst;
+
+	return (n > 0) ? n : 0;
+}
+
+/*
+ * emit_field() - Emit one converted field with its sign, prefix and padding.
+ *
+ * Return: number of characters the field occupies, truncated or not.
+ * Corner cases/constraints:
+ * - @zeros leading zeros come from the precision and sit between the prefix
+ *   and @body; @width pads the whole field.
+ * - PFLAG_ZERO fills with zeros instead of spaces.
+ * - @body is not NUL-terminated, exactly @blen bytes are used.
+ */
+static int emit_field(char **str, char *end, const char *body, int blen,
+	const char *sign, const char *prefix, int zeros, int width,
+	int flags, int precision)
+{
+	int slen = sign[0] ? 1 : 0;
+	int plen = prefix ? strnlen(prefix, 3) : 0;
+	int total = 0, pad = 0, len = 0;
+
+	if ((precision >= 0) || (flags & PFLAG_LEFT))
+		flags &= ~PFLAG_ZERO;
+
+	total = slen + plen + zeros + blen;
+	pad = (width > total) ? (width - total) : 0;
+
+	if (!(flags & (PFLAG_LEFT | PFLAG_ZERO)))
+		len += emit_repeat(str, end, pad, ' ');
+
+	if (slen)
+		len += emit_bytes(str, end, sign, 1);
+
+	if (plen)
+		len += emit_bytes(str, end, prefix, plen);
+
+	if (flags & PFLAG_ZERO)
+		len += emit_repeat(str, end, pad + zeros, '0');
+	else
+		len += emit_repeat(str, end, zeros, '0');
+
+	len += emit_bytes(str, end, body, blen);
+
+	if (flags & PFLAG_LEFT)
+		len += emit_repeat(str, end, pad, ' ');
+
 	return len;
 }
 
 /*
  * vsnprintf() - Format a string into a fixed-size buffer.
  *
- * Return: number of characters that would have been written (excluding '\0').
+ * Return: number of characters that would have been written (excluding '\0'),
+ *         C99 semantics, so the caller can size a buffer with a dry run.
  * Corner cases/constraints:
  * - If size == 0, no bytes are written; return length is still computed.
  * - If size > 0, the output buffer is NUL-terminated.
- * - Supported format subset: %d/%i/%u/%o/%x/%X/%p/%c/%s plus optional width
- *   (digits only) and length modifiers: 'l', 'll', and a limited 'z'.
- * - Precision, flags (0,+,-,#,space), and floating-point are not supported.
+ * - Follows C99 for %d/%i/%u/%o/%x/%X/%p/%c/%s/%%: the '-' '+' ' ' '#'
+ *   and '0' flags, a field width and a precision (a number or '*'), and the
+ *   'hh' 'h' 'l' 'll' 'z' 't' 'j' length modifiers.
+ * - Floating point, %n and the locale specific conversions are not
+ *   supported; an unknown conversion is copied to the output verbatim.
  * - This implementation does not set errno.
  */
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
 {
 	int len = 0;
 	char *str = NULL, *end = NULL;
+	va_list ap;
 
 	if (size > (0UL - (long)buf))
 		return 0;
+
+	/*
+	 * Work on a copy: va_list is an array type on some ABIs, so the
+	 * argument list cannot be handed to the fetch helpers by address.
+	 * Keep the caller's list untouched as well.
+	 */
+	va_copy(ap, args);
 
 	str = buf;
 	/* Handle size=0: end < str so no writes will happen */
@@ -696,120 +687,208 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
 			len++;
 			continue;
 		} else {
-			int width = 0;
-			int minimum = 1;
-			int precision = -1;
-			bool is_unsigned = false;
-			bool is_64bit = false;
-			bool is_long = false;
-			bool is_upper = false;
+			int flags = 0, width = 0, precision = -1, plen = PLEN_INT;
 
 			++fmt;
 
-			while ((*fmt >= '0') && (*fmt <= '9')) {
-				fmt++;
-				width++;
-				minimum = 0;
-			}
-
-			while (width) {
-				minimum += pow_of(10, width - 1) *
-						(*(fmt - width) - '0');
-				width--;
-			}
-
-			if (*fmt == '.') {
-				++fmt;
-				if (*fmt == '*') {
-					precision = va_arg(args, int);
-					++fmt;
-				} else {
-					precision = 0;
-					while ((*fmt >= '0') && (*fmt <= '9')) {
-						precision = (precision * 10) + (*fmt - '0');
-						++fmt;
-					}
-				}
-
-				if (precision < 0)
-					precision = -1;
-			}
-
-			if (*fmt == 'l') {
-				++fmt;
-				is_long = true;
-				if (*fmt == 'l') {
-					is_long = false;
-					is_64bit = true;
-					++fmt;
-				} else if (sizeof(unsigned long) == sizeof(uint64_t)) {
-					is_64bit = true;
-				}
-			} else if (*fmt == 'z') {
-				/* %z modifier for size_t/ssize_t */
-				++fmt;
-				if (sizeof(size_t) == sizeof(long long))
-					is_64bit = true;
-			}
-
-			switch (*fmt) {
-			case 'X':
-				is_upper = true;
-				len += number_x(&str, end, minimum, &args, is_64bit, is_long, is_upper);
-				break;
-			case 'p':
+			/* a trailing '%' is printed as is */
+			if (*fmt == 0) {
 				if (str < end)
-					*str++ = '0';
-				if (str < end)
-					*str++ = 'x';
-				/* Always count 0x prefix in return length */
-				len += 2;
-				len += number_x_val(&str, end, minimum,
-					(uintptr_t)va_arg(args, void *), false);
-				break;
-			case 'x':
-				len += number_x(&str, end, minimum, &args, is_64bit, is_long, is_upper);
-				break;
-			case 'u':
-				is_unsigned = true;
-				/* fallthrough */
-			case 'i':
-			case 'd':
-				len += number_d(&str, end, minimum, &args, is_64bit, is_long, is_unsigned);
-				break;
-			case 'o':
-				len += number_o(&str, end, minimum, &args, is_64bit, is_long);
-				break;
-
-			case 's': {
-				char c = 0;
-				char *argstr = va_arg(args, char *);
-				int rem = precision;
-
-				if (!argstr)
-					argstr = "null";
-				while ((c = *argstr++) != 0) {
-					if ((precision >= 0) && (rem <= 0))
-						break;
-					if (str < end)
-						*str++ = c;
-					len++;
-					if (precision >= 0)
-						rem--;
-				}
-				break;
-			}
-
-			case 'c': {
-				char byte = va_arg(args, int);
-
-				if (str < end)
-					*str++ = byte;
+					*str++ = '%';
 				len++;
 				break;
 			}
 
+			for (;; ++fmt) {
+				if (*fmt == '-')
+					flags |= PFLAG_LEFT;
+				else if (*fmt == '+')
+					flags |= PFLAG_PLUS;
+				else if (*fmt == ' ')
+					flags |= PFLAG_SPACE;
+				else if (*fmt == '#')
+					flags |= PFLAG_HASH;
+				else if (*fmt == '0')
+					flags |= PFLAG_ZERO;
+				else
+					break;
+			}
+
+			/* field width, '*' takes it from the argument list */
+			if (*fmt == '*') {
+				++fmt;
+				width = va_arg(ap, int);
+				if (width < 0) {
+					flags |= PFLAG_LEFT;
+					width = -width;
+				}
+			} else {
+				while ((*fmt >= '0') && (*fmt <= '9')) {
+					width = width * 10 + (*fmt - '0');
+					++fmt;
+				}
+			}
+
+			/* precision, a lone '.' means zero */
+			if (*fmt == '.') {
+				++fmt;
+				if (*fmt == '*') {
+					++fmt;
+					precision = va_arg(ap, int);
+					if (precision < 0)
+						precision = -1;
+				} else {
+					precision = 0;
+					while ((*fmt >= '0') && (*fmt <= '9')) {
+						precision = precision * 10 +
+								(*fmt - '0');
+						++fmt;
+					}
+				}
+			}
+
+			if (*fmt == 'h') {
+				++fmt;
+				if (*fmt == 'h') {
+					plen = PLEN_CHAR;
+					++fmt;
+				} else {
+					plen = PLEN_SHORT;
+				}
+			} else if (*fmt == 'l') {
+				++fmt;
+				if (*fmt == 'l') {
+					plen = PLEN_LLONG;
+					++fmt;
+				} else {
+					plen = PLEN_LONG;
+				}
+			} else if (*fmt == 'z') {
+				plen = PLEN_SIZE;
+				++fmt;
+			} else if (*fmt == 't') {
+				plen = PLEN_PTRDIFF;
+				++fmt;
+			} else if (*fmt == 'j') {
+				plen = PLEN_INTMAX;
+				++fmt;
+			}
+
+			switch (*fmt) {
+			case 'd':
+			case 'i':
+			case 'u': {
+				char body[24];
+				const char *sign = "";
+				uint64_t val = 0;
+				int blen = 0, zeros = 0;
+
+				if (*fmt == 'u') {
+					val = fetch_unsigned(&ap, plen);
+				} else {
+					int64_t sval = fetch_signed(&ap, plen);
+
+					if (sval < 0) {
+						sign = "-";
+						/* avoid INT64_MIN overflow */
+						val = -(uint64_t)sval;
+					} else {
+						val = sval;
+						if (flags & PFLAG_PLUS)
+							sign = "+";
+						else if (flags & PFLAG_SPACE)
+							sign = " ";
+					}
+				}
+
+				blen = u64_to_str(body, val, 10, false);
+				if ((precision == 0) && (val == 0))
+					blen = 0;
+				if (precision > blen)
+					zeros = precision - blen;
+
+				len += emit_field(&str, end, body, blen, sign,
+					NULL, zeros, width, flags, precision);
+				break;
+			}
+
+			case 'o':
+			case 'x':
+			case 'X': {
+				char body[24];
+				const char *prefix = NULL;
+				unsigned int base = (*fmt == 'o') ? 8 : 16;
+				bool upper = (*fmt == 'X');
+				uint64_t val = fetch_unsigned(&ap, plen);
+				int blen = 0, zeros = 0;
+
+				blen = u64_to_str(body, val, base, upper);
+				if ((precision == 0) && (val == 0))
+					blen = 0;
+				if (precision > blen)
+					zeros = precision - blen;
+
+				if ((flags & PFLAG_HASH) && (base == 16) &&
+					(val != 0))
+					prefix = upper ? "0X" : "0x";
+
+				/* '#' keeps a leading 0 in octal */
+				if ((flags & PFLAG_HASH) && (base == 8) &&
+					((blen == 0) || (body[0] != '0'))) {
+					if (zeros == 0)
+						zeros = 1;
+				}
+
+				len += emit_field(&str, end, body, blen, "",
+					prefix, zeros, width, flags, precision);
+				break;
+			}
+
+			case 'p': {
+				char body[24];
+				uint64_t val = (uintptr_t)va_arg(ap, void *);
+				int blen = 0, zeros = 0;
+
+				blen = u64_to_str(body, val, 16, false);
+				if (precision > blen)
+					zeros = precision - blen;
+
+				len += emit_field(&str, end, body, blen, "",
+					"0x", zeros, width, flags, precision);
+				break;
+			}
+
+			case 's': {
+				const char *argstr = va_arg(ap, char *);
+				int slen = 0;
+
+				if (!argstr)
+					argstr = "null";
+
+				if (precision >= 0)
+					slen = strnlen(argstr, precision);
+				else
+					slen = strlen(argstr);
+
+				len += emit_field(&str, end, argstr, slen, "",
+					NULL, 0, width,
+					flags & ~PFLAG_ZERO, -1);
+				break;
+			}
+
+			case 'c': {
+				char byte = va_arg(ap, int);
+
+				len += emit_field(&str, end, &byte, 1, "",
+					NULL, 0, width,
+					flags & ~PFLAG_ZERO, -1);
+				break;
+			}
+
 			default:
+				/* unknown conversion, copy it verbatim */
+				if (*fmt == 0)
+					break;
 				if (str < end)
 					*str++ = *fmt;
 				len++;
@@ -820,6 +899,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
 
 	if (size > 0 && str <= end)
 		*str = 0;
+
+	va_end(ap);
 
 	return len;
 }

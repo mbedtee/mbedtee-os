@@ -45,8 +45,8 @@ void process_mem_info(struct debugfs_file *d)
 	spin_lock_irqsave(&__plock, flags);
 	list_for_each_entry(p, &__procs, node) {
 		if (p->acct->limit == MEM_ACCT_UNLIMITED) {
-			debugfs_printf(d, "%s(%04d): %d/all pages\n", p->c->name,
-				p->id, atomic_read(&p->acct->pages));
+			debugfs_printf(d, "%-10.10s(%04d): %04d/%05u pages\n",
+				p->c->name, p->id, atomic_read(&p->acct->pages), 0);
 			continue;
 		}
 
@@ -57,7 +57,7 @@ void process_mem_info(struct debugfs_file *d)
 		 */
 		quota = p->acct->limit - p->acct->base;
 		inuse = atomic_read(&p->acct->pages) - p->acct->base;
-		debugfs_printf(d, "%s(%04d): %u/%u pages (image %u)\n",
+		debugfs_printf(d, "%-10.10s(%04d): %04u/%05u pages (image %04u)\n",
 			p->c->name, p->id, inuse, quota, p->acct->base);
 	}
 	spin_unlock_irqrestore(&__plock, flags);

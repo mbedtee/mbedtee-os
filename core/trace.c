@@ -17,21 +17,19 @@
 #define TRACE_SIZE (416)
 #define FUNC_SIZE (64)
 #define MISC_SIZE (32) /* for tracelevel_str + LINE */
-#define DFT_FUNC_SIZE (23)
 
 static const char * const tracelevel_str[] = {
-	NULL, "ERR", "WAR", "INF", "DBG", "LOG", "FS "
+	NULL, "ERR", "WAR", "INF", "DBG", "LOG", "FS"
 };
 
 static char strbuff[CONFIG_NR_CPUS][TRACE_SIZE + FUNC_SIZE + MISC_SIZE];
-static char func_str[CONFIG_NR_CPUS][FUNC_SIZE];
 
 void trace_kern(
 	const char *func, int line, int level,
 	const char *fmt, ...)
 {
 	va_list ap;
-	int flen = 0, l = 0, cpu = 0;
+	int l = 0, cpu = 0;
 	char *raw = NULL;
 	char *dstraw = NULL;
 	unsigned long flags = 0;
@@ -44,19 +42,9 @@ void trace_kern(
 	cpu = sched_getcpu();
 	raw = &strbuff[cpu][FUNC_SIZE + MISC_SIZE];
 
-	flen = strnlen(func, FUNC_SIZE - 1);
-
 	va_start(ap, fmt);
 	l = vsnprintf(raw, TRACE_SIZE, fmt, ap);
 	va_end(ap);
-
-	memcpy(func_str[cpu], func, flen);
-	if (flen <= DFT_FUNC_SIZE) {
-		memset(&func_str[cpu][flen], ' ', (DFT_FUNC_SIZE - flen));
-		func_str[cpu][DFT_FUNC_SIZE] = 0;
-	} else {
-		func_str[cpu][flen] = 0;
-	}
 
 	/*
 	 * raw points into strbuff[cpu][FUNC_SIZE+MISC_SIZE] and snprintf's
@@ -67,8 +55,8 @@ void trace_kern(
 	__atomic_store_n(&dstraw, raw, __ATOMIC_RELAXED);
 
 	l = snprintf(strbuff[cpu], sizeof(strbuff[cpu]),
-		 "[%s-%04u|%04u@CPU%02u]%s(%04d): %s", tracelevel_str[level],
-		 current->id, current->proc->id, cpu, func_str[cpu], line, dstraw);
+		 "[%s-%04u|%04u@CPU%02u]%-23.63s(%04d): %s", tracelevel_str[level],
+		 current->id, current->proc->id, cpu, func, line, dstraw);
 
 	if ((size_t)l < sizeof(strbuff[cpu]))
 		printk_raw(strbuff[cpu], l);

@@ -883,9 +883,10 @@ static void ls_fstat(struct shell *sh,
 	shell_time2date(st.st_mtime, &tm);
 
 	if (firstfile)
-		shmsg(sh, "Type\tSize\tBlksize\tBlocks\tMTime\t\t\tName\n");
+		shmsg(sh, "%-5s%10s%10s%10s  %-19s %s\n",
+			"Type", "Size", "Blksize", "Blocks", "MTime", "Name");
 
-	shmsg(sh, "%s\t%ld\t%ld\t%ld\t%04d-%02d-%02d %02d:%02d:%02d\t%s\n",
+	shmsg(sh, "%-5s%10ld%10ld%10ld  %04d-%02d-%02d %02d:%02d:%02d %s\n",
 		S_ISDIR(st.st_mode) ? "DIR" : "File",
 		(long)st.st_size, (long)st.st_blksize, (long)st.st_blocks,
 		tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday,
@@ -2543,7 +2544,7 @@ static void cmd_history(struct shell *sh)
 		ent = &hist->ent[idx];
 		if (!ent->len)
 			continue;
-		shmsg(sh, "%d\t%s\n", n++, &hist->buf[ent->off]);
+		shmsg(sh, "%4d %s\n", n++, &hist->buf[ent->off]);
 	}
 }
 
@@ -2586,12 +2587,9 @@ static void cmd_help(struct shell *sh)
 {
 	int i = 0;
 
-	for (i = 0; cmd_handlers[i].cmd; i++) {
-		if (strlen(cmd_handlers[i].cmd) < 8)
-			shmsg(sh, "%s\t\t%s", cmd_handlers[i].cmd, cmd_handlers[i].help);
-		else
-			shmsg(sh, "%s\t%s", cmd_handlers[i].cmd, cmd_handlers[i].help);
-	}
+	for (i = 0; cmd_handlers[i].cmd; i++)
+		shmsg(sh, "%-16s%s",
+			cmd_handlers[i].cmd, cmd_handlers[i].help);
 }
 
 /*

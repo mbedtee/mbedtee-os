@@ -1041,19 +1041,6 @@ void softint_raise(unsigned int id, unsigned int cpu)
 
 #if defined(CONFIG_DEBUGFS)
 
-static void irq_print_nr(struct debugfs_file *d,
-	unsigned long val, int nrchars)
-{
-	size_t len = 0;
-	char tmp[32] = {0};
-
-	len = snprintf(tmp, sizeof(tmp), "%ld", val);
-	if (len < nrchars && nrchars < sizeof(tmp)) {
-		memset(tmp + len, ' ', nrchars - len);
-		debugfs_printf(d, "%s", tmp);
-	}
-}
-
 static int irq_debugfs_read(struct debugfs_file *d)
 {
 	int cpu = 0, i = 0;
@@ -1062,7 +1049,7 @@ static int irq_debugfs_read(struct debugfs_file *d)
 	struct irq_controller *ic = NULL;
 	struct softint_desc *softint = &softint_desc;
 	const char *softint_names[SOFTINT_MAX] = {
-		"RPC_CALLEE: ", "IPI:   "
+		"RPC_CALLEE:", "IPI:"
 	};
 
 	debugfs_printf(d, "irq\thwirq\tparent\tchilds\tenabled\taffinity");
@@ -1097,17 +1084,17 @@ static int irq_debugfs_read(struct debugfs_file *d)
 		total = 0;
 		for (i = 0; i < CONFIG_NR_CPUS; i++)
 			total += irqd->percpucnt[i];
-		irq_print_nr(d, total, 12);
+		debugfs_printf(d, "%*lu", 12, total);
 
 		/* percpu counts */
 		for_each_online_cpu(cpu) {
 			if (cpu == 0) {
 				debugfs_printf(d, "CPU%02d: ", cpu);
-				irq_print_nr(d, irqd->percpucnt[cpu], 12);
+				debugfs_printf(d, "%*u", 12, irqd->percpucnt[cpu]);
 				debugfs_printf(d, "%s\n", ic->ops->name);
 			} else {
 				debugfs_printf(d, "\t\t\t\t\t\t\t      CPU%02d: ", cpu);
-				irq_print_nr(d, irqd->percpucnt[cpu], 12);
+				debugfs_printf(d, "%*u", 12, irqd->percpucnt[cpu]);
 				debugfs_printf(d, "\n");
 			}
 		}
@@ -1115,12 +1102,12 @@ static int irq_debugfs_read(struct debugfs_file *d)
 	}
 
 	for (i = SOFTINT_MAX - 1; i >= 0; i--) {
-		debugfs_printf(d, "%s", softint_names[i]);
+		debugfs_printf(d, "%-12s", softint_names[i]);
 
 		total = 0;
 		for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++)
 			total += softint->percpucnt[cpu][i];
-		irq_print_nr(d, total, 12);
+		debugfs_printf(d, "%*lu", 12, total);
 	}
 	debugfs_printf(d, "\n");
 
@@ -1130,7 +1117,7 @@ static int irq_debugfs_read(struct debugfs_file *d)
 				debugfs_printf(d, "CPU%02d: ", cpu);
 			else
 				debugfs_printf(d, "CPU%02d:      ", cpu);
-			irq_print_nr(d, softint->percpucnt[cpu][i], 12);
+			debugfs_printf(d, "%*u", 12, softint->percpucnt[cpu][i]);
 		}
 		debugfs_printf(d, "\n");
 	}

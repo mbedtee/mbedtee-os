@@ -604,11 +604,10 @@ static void elf_info(struct elf_obj *obj)
 	Elf_Shdr *s = NULL;
 	size_t shstrsize = shdr[hdr->e_shstrndx].sh_size;
 
-	LMSG("Addr\t\tOff\tSize\tType\t\tName\n");
+	LMSG("%-10s%-8s%-8s%-10s%s\n", "Addr", "Off", "Size", "Type", "Name");
 	for (s = shdr; s < shdr + hdr->e_shnum; s++) {
-		LMSG("%08lX\t%06lX\t%06lX\t%08lX\t%s\n", (long)s->sh_addr,
-			(long)s->sh_offset, (long)s->sh_size,
-			(long)s->sh_type,
+		LMSG("%08lX  %06lX  %06lX  %08lX  %s\n", (long)s->sh_addr,
+			(long)s->sh_offset, (long)s->sh_size, (long)s->sh_type,
 			s->sh_name < shstrsize ? shstr + s->sh_name : "?");
 	}
 }

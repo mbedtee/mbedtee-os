@@ -348,34 +348,14 @@ void fs_suspend(void)
 
 #define FS_DEBUGFS_MAX	16
 
-/* left align @s in a field of @width; the kernel printf has no '%-Ns' */
-static size_t fs_list_field(char *buf, size_t size, size_t used,
-		const char *s, size_t width)
-{
-	size_t len = strlen(s);
-	size_t i = 0;
-
-	for (i = 0; (i < len) || (i < width); i++) {
-		if (used + 1 >= size)
-			break;
-
-		buf[used++] = (i < len) ? s[i] : ' ';
-	}
-
-	buf[used] = '\0';
-
-	return used;
-}
-
 static int fs_debugfs_info(struct debugfs_file *d)
 {
 	/* name, mount point, mode, total, free, RAM image; '-' when absent */
 	struct file_system *pinned[FS_DEBUGFS_MAX];
 	struct file_system *fs = NULL;
 	struct statfs st;
-	char line[160], totsz[16], freesz[16], addr[24];
+	char totsz[16], freesz[16], addr[24];
 	unsigned long flags = 0;
-	size_t used = 0;
 	bool more = false;
 	int n = 0, i = 0;
 
@@ -415,16 +395,9 @@ static int fs_debugfs_info(struct debugfs_file *d)
 		else
 			strlcpy(addr, "-", sizeof(addr));
 
-		used = 0;
-		used = fs_list_field(line, sizeof(line), used, fs->name, 8);
-		used = fs_list_field(line, sizeof(line), used, fs->mnt.path, 8);
-		used = fs_list_field(line, sizeof(line), used,
-			(fs->flags & FS_RO) ? "ro" : "rw", 4);
-		used = fs_list_field(line, sizeof(line), used, totsz, 9);
-		used = fs_list_field(line, sizeof(line), used, freesz, 9);
-		fs_list_field(line, sizeof(line), used, addr, 0);
-
-		debugfs_printf(d, "%s\n", line);
+		debugfs_printf(d, "%-8s%-8s%-4s%-9s%-9s%s\n", fs->name,
+			fs->mnt.path, (fs->flags & FS_RO) ? "ro" : "rw",
+			totsz, freesz, addr);
 	}
 
 	/* FS_DEBUGFS_MAX entries at most, say when one was left out */
