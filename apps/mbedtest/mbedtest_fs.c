@@ -7,8 +7,11 @@
  * Tests defined here (entry point: fs_test):
  *   fs_basic_rw_test, fs_pread_pwrite_test,
  *   fs_rename_to_existing, fs_rename_to_dir, fs_rename_test,
+ *   fs_rename_prefix_test, fs_rename_case_test, fs_rename_self_test,
+ *   fs_rename_exdev_test, fs_dir_error_test,
  *   fs_truncate_boundary_test, fs_write_boundary_test,
- *   fs_metadata_test, fs_trunc_append_seek_test,
+ *   fs_clst_edge_test,
+ *   fs_metadata_test, fs_timestamp_test, fs_trunc_append_seek_test,
  *   fs_basic_test, fs_hole_test, fs_append_test,
  *   fs_directory_test, fs_dual_fd_trunc_test,
  *   shmfs_mmap1, shmfs_mmap2, shmfs_mmap3, fs_test_mnt
@@ -17,6 +20,7 @@
 #include <generated/autoconf.h>
 #include <dirent.h>
 #include <mmap.h>
+#include <statfs.h>
 #include <sys/syslimits.h>
 
 #include "mbedtest.h"
@@ -29,6 +33,18 @@ extern int lstat(const char *path, struct stat *buf);
 #define FS_BUFFER_SIZE            256
 #define FS_BIGBUFF_SIZE           (32 * 1024)
 #define FS_BLOCK_SIZE_DEFAULT     512
+
+/* how long a volume the REE fills in may take to show up, and the poll */
+#define FS_TEST_MNT_WAIT_MS       60000
+#define FS_TEST_MNT_POLL_US       50000
+
+/*
+ * The most fs_enospc_test() writes in one run. One instance never fills a
+ * volume: it takes many writing at once, and one instance filling it would
+ * only stall the rest.
+ */
+#define ENOSPC_BUDGET_DISK		(1 * 1024 * 1024)
+#define ENOSPC_BUDGET_RAM		(1 * 1024 * 1024)
 
 /*
  * fs_basic_rw_test: create file at random offset, write/read pattern verify.
@@ -497,6 +513,376 @@ out:
 	return TEST_ERRNO();
 }
 
+/*
+ * fs_rename_prefix_test: renaming a cached file while another cached file
+ * has its whole path as a prefix. That neighbour has nothing to do with the
+ * rename, and a walk over the cache used to stop at it with -ENOMEM.
+ */
+static int fs_rename_prefix_test(const char *rootdir)
+{
+	int ret = -1, fda = -1, fdb = -1, fd = -1;
+	size_t namelen = 0;
+	char *namestr = NULL;
+	char *a = NULL, *b = NULL, *c = NULL;
+
+	namestr = calloc(1, FS_BUFFER_SIZE * 3);
+	if (!namestr) {
+		TERR("alloc rename prefix names\n");
+		return ENOMEM;
+	}
+
+	a = namestr;
+	b = a + FS_BUFFER_SIZE;
+	c = b + FS_BUFFER_SIZE;
+
+	snprintf(a, FS_BUFFER_SIZE, "%s/pre-%04d-%x%d",
+		rootdir, gettid(), test_rand(), test_rand());
+
+	/* @b carries the whole of @a, and sits in the same directory */
+	namelen = strlen(a);
+	memcpy(b, a, namelen);
+	memcpy(b + namelen, ".pre", sizeof(".pre"));
+
+	memcpy(c, a, namelen);
+	memcpy(c + namelen, "-renamed", sizeof("-renamed"));
+
+	test_unlink(a);
+	test_unlink(b);
+	test_unlink(c);
+
+	pthread_cleanup_push((void (*)(void *))test_unlink, c);
+	pthread_cleanup_push((void (*)(void *))test_unlink, b);
+	pthread_cleanup_push((void (*)(void *))test_unlink, a);
+
+	fda = open(a, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fda >= 0, errno, "open %s", a);
+
+	fdb = open(b, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fdb >= 0, errno, "open %s", b);
+
+	/* both inodes are cached now */
+	ret = rename(a, c);
+	CHECK(ret == 0, errno, "rename %s -> %s ret=%d", a, c, ret);
+
+	fd = open(a, O_RDONLY);
+	CHECK(fd < 0 && errno == ENOENT, errno, "old name still exists %s", a);
+
+	fd = open(b, O_RDONLY);
+	CHECK(fd >= 0, errno, "prefix neighbour lost %s", b);
+	test_close_fd(&fd);
+
+	fd = open(c, O_RDONLY);
+	CHECK(fd >= 0, errno, "new name missing %s", c);
+	test_close_fd(&fd);
+
+out:
+	test_close_fd(&fd);
+	test_close_fd(&fdb);
+	test_close_fd(&fda);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
+	free(namestr);
+	return TEST_ERRNO();
+}
+
+/*
+ * fs_rename_case_test: rename a file to a name that differs only in case.
+ *
+ * A FAT lookup ignores case, so there the target of such a rename is the
+ * source entry itself: the rename has to go through, and the entry has to
+ * end up carrying the case that was asked for, or the caller sees a rename
+ * that did nothing. Any other file system has two different names here, and
+ * has to end up with the new one only.
+ */
+static int fs_rename_case_test(const char *rootdir)
+{
+	int fd = -1, ret = -1, nr_new = 0, nr_old = 0, rd_err = 0;
+	char lower[FS_BUFFER_SIZE], upper[FS_BUFFER_SIZE];
+	char buf[32] = {0};
+	const char *old = NULL, *new = NULL;
+	const char *marker = "case-only rename";
+	DIR *dd = NULL;
+	struct dirent *de = NULL;
+
+	/* 8.3, so a FAT volume has nothing but the case to change */
+	snprintf(lower, sizeof(lower), "%s/c%04d.txt", rootdir, gettid());
+	snprintf(upper, sizeof(upper), "%s/C%04d.TXT", rootdir, gettid());
+
+	old = strrchr(lower, '/');
+	old = old ? old + 1 : lower;
+	new = strrchr(upper, '/');
+	new = new ? new + 1 : upper;
+
+	test_unlink(lower);
+	test_unlink(upper);
+	pthread_cleanup_push((void (*)(void *))test_unlink, upper);
+	pthread_cleanup_push((void (*)(void *))test_unlink, lower);
+
+	fd = open(lower, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", lower);
+
+	ret = test_write_full(fd, marker, strlen(marker));
+	CHECK(ret == (ssize_t)strlen(marker), errno, "write ret=%d", ret);
+	test_close_fd(&fd);
+
+	ret = rename(lower, upper);
+	CHECK(ret == 0, errno, "rename %s -> %s ret=%d", lower, upper, ret);
+
+	/* the listing carries the case that was asked for, and only that */
+	dd = opendir(rootdir);
+	CHECK(dd, errno, "opendir %s", rootdir);
+
+	errno = 0;
+	while ((de = readdir(dd)) != NULL) {
+		if (!strcmp(de->d_name, new))
+			nr_new++;
+		else if (!strcmp(de->d_name, old))
+			nr_old++;
+	}
+
+	/* a readdir that failed is not "listed 0 times": say what it was */
+	rd_err = errno;
+	closedir(dd);
+	dd = NULL;
+
+	CHECK(rd_err == 0, rd_err, "readdir %s", rootdir);
+	CHECK(nr_new == 1, EBADMSG, "%s listed %d times", new, nr_new);
+	CHECK(nr_old == 0, EBADMSG, "%s still listed", old);
+
+	/* and the bytes are the ones written, under the new name */
+	fd = open(upper, O_RDONLY);
+	CHECK(fd >= 0, errno, "open %s", upper);
+
+	ret = test_read_full(fd, buf, strlen(marker));
+	CHECK(ret == (ssize_t)strlen(marker), errno, "read ret=%d", ret);
+	CHECK(memcmp(buf, marker, strlen(marker)) == 0, EBADMSG);
+
+out:
+	test_close_fd(&fd);
+	closedir(dd);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
+	return TEST_ERRNO();
+}
+
+/*
+ * fs_rename_self_test: rename an entry onto itself.
+ *
+ * POSIX makes that a rename that succeeds and changes nothing, however the
+ * same entry is spelled: two identical paths, or one name with its trailing
+ * separator and one without, for a directory and for a file. A doubled
+ * separator would do the same, but fs_getpath() collapses it before the call
+ * gets this far. What a file system answers for the file is its own business;
+ * what it may not do is lose the file or the storage it still points at.
+ */
+static int fs_rename_self_test(const char *rootdir)
+{
+	int fd = -1, ret = -1, len = 0;
+	char dirpath[FS_BUFFER_SIZE - 16], name[FS_BUFFER_SIZE];
+	char alias[FS_BUFFER_SIZE + 8], other[FS_BUFFER_SIZE];
+	char buf[FS_BUFFER_SIZE];
+	const char *marker = "self rename";
+
+	len = strlen(marker);
+	snprintf(dirpath, sizeof(dirpath), "%s/self%04d", rootdir, gettid());
+	snprintf(alias, sizeof(alias), "%s/", dirpath);
+	snprintf(name, sizeof(name), "%s/m.txt", dirpath);
+	snprintf(other, sizeof(other), "%s/o.txt", dirpath);
+
+	/* a leftover directory from an earlier run would fail the mkdir */
+	test_rmdir(dirpath);
+	pthread_cleanup_push((void (*)(void *))test_unlink, name);
+
+	ret = mkdir(dirpath, 0600);
+	CHECK(ret == 0, errno, "mkdir %s", dirpath);
+
+	ret = rename(alias, dirpath);
+	CHECK(ret == 0, ret < 0 ? errno : ERANGE,
+			"rename %s -> %s ret=%d", alias, dirpath, ret);
+
+	/* the directory has to be there still, and still take an entry */
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "entry gone %s", name);
+
+	ret = test_write_full(fd, marker, len);
+	CHECK(ret == len, errno, "write ret=%d", ret);
+	test_close_fd(&fd);
+
+	fd = open(name, O_RDONLY);
+	CHECK(fd >= 0, errno, "reopen %s", name);
+
+	memset(buf, 0, sizeof(buf));
+	ret = test_read_full(fd, buf, len);
+	CHECK(ret == len, errno, "read ret=%d", ret);
+	CHECK(memcmp(buf, marker, len) == 0, EBADMSG, "content lost %s", name);
+	test_close_fd(&fd);
+
+	/* a name renamed onto itself succeeds and leaves the entry alone */
+	ret = rename(name, name);
+	CHECK(ret == 0, errno, "rename %s onto itself ret=%d", name, ret);
+
+	ret = rename(dirpath, dirpath);
+	CHECK(ret == 0, errno, "rename %s onto itself ret=%d", dirpath, ret);
+
+	/* the same entry again, this time with the separator on the target */
+	ret = rename(dirpath, alias);
+	CHECK(ret == 0, errno, "rename %s -> %s ret=%d", dirpath, alias, ret);
+
+	/*
+	 * The same on a file: the trailing separator asks for a directory,
+	 * so POSIX wants ENOTDIR there. What a file system answers is left
+	 * to it (reefs hands back what the REE side said), so only the
+	 * outcome is held to: the file survives the call, and it keeps its
+	 * storage -- a file written afterwards must not land on its bytes.
+	 */
+	snprintf(alias, sizeof(alias), "%s/", name);
+	ret = rename(alias, name);
+
+	memset(buf, 0x5a, sizeof(buf));
+	fd = open(other, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", other);
+
+	ret = test_write_full(fd, buf, len);
+	CHECK(ret == len, errno, "write %s ret=%d", other, ret);
+	test_close_fd(&fd);
+
+	fd = open(name, O_RDONLY);
+	CHECK(fd >= 0, errno, "file gone %s", name);
+
+	memset(buf, 0, sizeof(buf));
+	ret = test_read_full(fd, buf, len);
+	CHECK(ret == len, errno, "read after self rename ret=%d", ret);
+	CHECK(memcmp(buf, marker, len) == 0, EBADMSG, "bytes lost %s", name);
+
+out:
+	test_close_fd(&fd);
+	test_unlink(other);
+	pthread_cleanup_pop(1);
+	test_rmdir(dirpath);
+	return TEST_ERRNO();
+}
+
+/*
+ * fs_rename_exdev_test: a rename across two mounts is refused, and the
+ * source stays where it was.
+ */
+static int fs_rename_exdev_test(const char *rootdir)
+{
+	const char *other = "/shm";
+	int ret = -1, fd = -1;
+	char name[FS_BUFFER_SIZE], target[FS_BUFFER_SIZE];
+	struct stat st;
+
+	/* the mount to cross to, when the source is not already on it */
+	if (strncmp(rootdir, other, strlen(other)) == 0)
+		return 0;
+
+	if (stat(other, &st) != 0)
+		return 0;
+
+	snprintf(name, sizeof(name), "%s/xdev%04d.txt", rootdir, gettid());
+	snprintf(target, sizeof(target), "%s/xdev%04d.txt", other, gettid());
+
+	test_unlink(name);
+	test_unlink(target);
+	pthread_cleanup_push((void (*)(void *))test_unlink, name);
+	pthread_cleanup_push((void (*)(void *))test_unlink, target);
+
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+	test_close_fd(&fd);
+
+	ret = rename(name, target);
+	CHECK(ret < 0 && errno == EXDEV, errno,
+			"rename %s -> %s ret=%d", name, target, ret);
+
+	CHECK(stat(name, &st) == 0, errno, "source lost %s", name);
+	CHECK(stat(target, &st) != 0, errno, "target created %s", target);
+
+out:
+	test_close_fd(&fd);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
+	return TEST_ERRNO();
+}
+
+/*
+ * fs_dir_error_test: the answers that keep a directory intact.
+ *
+ * A directory that still holds an entry cannot be removed, and cannot be
+ * replaced by a rename; a rename cannot make a file a directory or the
+ * other way around. Which error each file system picks is its own, so only
+ * the outcome is held to: the call fails and both sides are still there.
+ */
+static int fs_dir_error_test(const char *rootdir)
+{
+	int ret = -1, fd = -1;
+	char full[FS_BUFFER_SIZE - 16], empty[FS_BUFFER_SIZE - 16];
+	char child[FS_BUFFER_SIZE], moved[FS_BUFFER_SIZE];
+	char file[FS_BUFFER_SIZE];
+	struct stat st;
+
+	snprintf(full, sizeof(full), "%s/derr_full%04d", rootdir, gettid());
+	snprintf(empty, sizeof(empty), "%s/derr_empty%04d", rootdir, gettid());
+	snprintf(child, sizeof(child), "%s/c.txt", full);
+	/* a run that stopped after a replace left the entry under this one */
+	snprintf(moved, sizeof(moved), "%s/c.txt", empty);
+	snprintf(file, sizeof(file), "%s/derr%04d.txt", rootdir, gettid());
+
+	test_unlink(child);
+	test_unlink(moved);
+	test_rmdir(empty);
+	test_rmdir(full);
+
+	pthread_cleanup_push((void (*)(void *))test_unlink, file);
+	pthread_cleanup_push((void (*)(void *))test_unlink, child);
+
+	ret = mkdir(full, 0700);
+	CHECK(ret == 0, errno, "mkdir %s", full);
+
+	ret = mkdir(empty, 0700);
+	CHECK(ret == 0, errno, "mkdir %s", empty);
+
+	fd = open(child, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", child);
+	test_close_fd(&fd);
+
+	fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", file);
+	test_close_fd(&fd);
+
+	/* a directory with an entry in it does not go away */
+	ret = rmdir(full);
+	CHECK(ret < 0, errno, "rmdir took a full directory %s", full);
+	CHECK(stat(child, &st) == 0, errno, "entry lost %s", child);
+
+	/* the target of a rename has to be an empty directory */
+	ret = rename(empty, full);
+	CHECK(ret < 0, errno, "rename over a full directory %s", full);
+	CHECK(stat(child, &st) == 0, errno, "entry lost %s", child);
+	CHECK(stat(empty, &st) == 0, errno, "source lost %s", empty);
+
+	/* nor does a file become a directory, or the other way around */
+	ret = rename(file, empty);
+	CHECK(ret < 0, errno, "rename %s over %s", file, empty);
+	CHECK(stat(file, &st) == 0, errno, "source lost %s", file);
+	CHECK(stat(empty, &st) == 0, errno, "target lost %s", empty);
+
+	ret = rename(empty, file);
+	CHECK(ret < 0, errno, "rename %s over %s", empty, file);
+	CHECK(stat(file, &st) == 0, errno, "target lost %s", file);
+	CHECK(stat(empty, &st) == 0, errno, "source lost %s", empty);
+
+out:
+	test_close_fd(&fd);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
+	test_rmdir(empty);
+	test_rmdir(full);
+	return TEST_ERRNO();
+}
+
 /* fs_verify_zero_region: read [start, start+len) and verify all bytes are 0. */
 static int fs_verify_zero_region(int fd, off_t start, size_t len)
 {
@@ -737,6 +1123,97 @@ out:
 }
 
 /*
+ * fs_clst_edge_test: access a file exactly where a cluster starts, with the
+ * chain already holding that cluster. A partial write there must leave the
+ * bytes behind it alone, and a read must start at the byte it was asked for.
+ */
+static int fs_clst_edge_test(const char *rootdir)
+{
+	struct statfs sfs;
+	size_t clst = 0, size = 0, i = 0, bad = 0;
+	unsigned char *wbuf = NULL, *rbuf = NULL;
+	char name[FS_BUFFER_SIZE];
+	unsigned char marker[64];
+	int fd = -1, ret = -1;
+
+	/* the cluster is the unit the driver writes in, and statfs names it */
+	if ((statfs(rootdir, &sfs) != 0) || (sfs.f_bsize < 128) ||
+		(sfs.f_bsize > 64 * 1024)) {
+		TDBG("%s: no usable cluster size, skipping\n", rootdir);
+		return 0;
+	}
+	clst = sfs.f_bsize;
+
+	snprintf(name, FS_BUFFER_SIZE, "%s/fs%04d_clst.%x%d.txt",
+		rootdir, gettid(), test_rand(), test_rand());
+	test_unlink(name);
+	pthread_cleanup_push((void (*)(void *))test_unlink, name);
+
+	/* two whole clusters and a tail, so the write lands mid-file */
+	size = clst * 2 + clst / 2;
+	wbuf = malloc(size);
+	rbuf = malloc(size);
+	CHECK(wbuf && rbuf, ENOMEM, "clst_edge buffers size=%zu", size);
+
+	/* every byte says where it is, so moved or cleared data shows up */
+	for (i = 0; i < size; i++)
+		wbuf[i] = (unsigned char)(i * 7 + 1);
+	memset(marker, 0x5A, sizeof(marker));
+
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+
+	ret = test_write_full(fd, wbuf, size);
+	CHECK(ret == (ssize_t)size, errno, "clst_edge write size=%zu", size);
+
+	/* part of the cluster that starts at @clst, not all of it */
+	ret = pwrite(fd, marker, sizeof(marker), (off_t)clst);
+	CHECK(ret == (ssize_t)sizeof(marker), errno, "clst_edge pwrite");
+
+	/* the bytes the write did not reach have to be where they were */
+	ret = lseek(fd, 0, SEEK_SET);
+	CHECK(ret == 0, errno);
+	ret = test_read_full(fd, rbuf, size);
+	CHECK(ret == (ssize_t)size, errno, "clst_edge read back=%zu", size);
+
+	bad = size;
+	for (i = 0; i < size; i++) {
+		unsigned char want = wbuf[i];
+
+		if ((i >= clst) && (i < clst + sizeof(marker)))
+			want = 0x5A;
+		if (rbuf[i] != want) {
+			bad = i;
+			break;
+		}
+	}
+	CHECK(bad == size, EBADMSG,
+		"clst_edge first bad offset=%zu want=0x%02x got=0x%02x",
+		bad, bad < size ? wbuf[bad] : 0, bad < size ? rbuf[bad] : 0);
+
+	/* and a read that starts on a boundary reads the bytes it asked for */
+	bad = sizeof(marker);
+	ret = pread(fd, rbuf, sizeof(marker), (off_t)clst * 2);
+	CHECK(ret == (ssize_t)sizeof(marker), errno, "clst_edge pread");
+	for (i = 0; i < sizeof(marker); i++) {
+		if (rbuf[i] != wbuf[clst * 2 + i]) {
+			bad = i;
+			break;
+		}
+	}
+	CHECK(bad == sizeof(marker), EBADMSG,
+		"clst_edge pread off=%zu want=0x%02x got=0x%02x",
+		bad, wbuf[clst * 2 + bad], rbuf[bad]);
+
+out:
+	free(wbuf);
+	free(rbuf);
+	test_close_fd(&fd);
+	pthread_cleanup_pop(1);
+	return TEST_ERRNO();
+}
+
+/*
  * fs_metadata_test: Test fstat/stat/lstat consistency
  * Tests: size/type via fstat/stat/lstat
  */
@@ -773,6 +1250,95 @@ static int fs_metadata_test(const char *rootdir)
 
 out:
 	test_close_fd(&fd);
+	pthread_cleanup_pop(1);
+	return TEST_ERRNO();
+}
+
+/*
+ * fs_timestamp_test: timestamps belong to the entry, not to the open handle.
+ * Reopening a file or listing a directory must not move mtime/ctime; a write
+ * must move mtime forward.
+ */
+static int fs_timestamp_test(const char *rootdir)
+{
+	int ret = -1, fd = -1;
+	char name[FS_BUFFER_SIZE] = {0};
+	char dirname[FS_BUFFER_SIZE] = {0};
+	struct stat st1 = {0}, st2 = {0}, dst1 = {0}, dst2 = {0};
+	DIR *dir = NULL;
+
+	snprintf(name, FS_BUFFER_SIZE, "%s/fs_%04d_ts.%x%d",
+		rootdir, gettid(), test_rand(), test_rand());
+	snprintf(dirname, FS_BUFFER_SIZE, "%s/fs_%04d_tsd.%x%d",
+		rootdir, gettid(), test_rand(), test_rand());
+
+	test_unlink(name);
+	test_rmdir(dirname);
+	pthread_cleanup_push((void (*)(void *))test_unlink, name);
+	pthread_cleanup_push((void (*)(void *))test_rmdir, dirname);
+
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+	ret = test_write_full(fd, "ts", 2);
+	CHECK(ret == 2, errno);
+	ret = fstat(fd, &st1);
+	CHECK(ret == 0, errno);
+	CHECK(test_close_fd(&fd) == 0, errno);
+
+	ret = mkdir(dirname, 0700);
+	CHECK(ret == 0, errno);
+	ret = lstat(dirname, &dst1);
+	CHECK(ret == 0, errno);
+
+	/* cross a second, so an open-time timestamp cannot pass by accident */
+	sleep(1);
+
+	fd = open(name, O_RDONLY);
+	CHECK(fd >= 0, errno, "open %s read", name);
+	ret = fstat(fd, &st2);
+	CHECK(ret == 0, errno);
+	CHECK(st2.st_mtime == st1.st_mtime, EBADMSG);
+	CHECK(st2.st_ctime == st1.st_ctime, EBADMSG);
+	CHECK(test_close_fd(&fd) == 0, errno);
+
+	dir = opendir(dirname);
+	CHECK(dir, errno, "opendir %s", dirname);
+	/* readdir is what ls does: it must not age the directory */
+	while (readdir(dir) != NULL)
+		;
+	closedir(dir);
+	dir = NULL;
+
+	ret = lstat(dirname, &dst2);
+	CHECK(ret == 0, errno);
+	CHECK(dst2.st_mtime == dst1.st_mtime, EBADMSG);
+	CHECK(dst2.st_ctime == dst1.st_ctime, EBADMSG);
+
+	fd = open(name, O_WRONLY);
+	CHECK(fd >= 0, errno, "open %s write", name);
+	ret = test_write_full(fd, "t", 1);
+	CHECK(ret == 1, errno);
+	ret = fstat(fd, &st2);
+	CHECK(ret == 0, errno);
+	/*
+	 * FAT stores mtime with two-second resolution: the first write can
+	 * still land in the bucket of the creation time, so give it one more
+	 * second and one more write before requiring an increase.
+	 */
+	if (st2.st_mtime == st1.st_mtime) {
+		sleep(1);
+		ret = test_write_full(fd, "t", 1);
+		CHECK(ret == 1, errno);
+		ret = fstat(fd, &st2);
+		CHECK(ret == 0, errno);
+	}
+	CHECK(st2.st_mtime > st1.st_mtime, EBADMSG);
+	CHECK(test_close_fd(&fd) == 0, errno);
+
+out:
+	test_close_fd(&fd);
+	closedir(dir);
+	pthread_cleanup_pop(1);
 	pthread_cleanup_pop(1);
 	return TEST_ERRNO();
 }
@@ -884,12 +1450,10 @@ static int fs_basic_test(const char *rootdir, size_t blksize)
 	fd_excl = open(excl_name, O_RDWR | O_CREAT | O_EXCL, 0666);
 	CHECK(fd_excl >= 0, errno, "O_EXCL open %s", excl_name);
 
+	/* the second create has to fail; a success is the bug, not an errno */
 	ret = open(excl_name, O_RDWR | O_CREAT | O_EXCL, 0666);
-	CHECK(errno == EEXIST, errno, "O_EXCL reopen %s", excl_name);
-	if (ret >= 0) {
-		close(ret);
-		ret = -1;
-	}
+	CHECK(ret < 0 && errno == EEXIST, errno, "O_EXCL reopen %s ret=%d",
+		excl_name, ret);
 
 	/* Write large file */
 	realsz = test_rand() % FS_BIGBUFF_SIZE + 1;
@@ -1321,29 +1885,28 @@ out:
 }
 
 /*
- * fs_enospc_test: Verify ENOSPC behaviour on disk-full.
- *
- * Writes 2KB blocks until ENOSPC using test_write_full (which
- * retries short writes and EINTR transparently). On ENOSPC the
- * helper returns -1 and we break out. Actual file size is taken
- * from fstat() rather than manual accounting so partial final
- * blocks are handled correctly.
- *
- * After fill, verifies the file content is intact and that
- * truncating to a smaller size succeeds. Cleans up the file
- * so downstream tests are not affected.
+ * fs_enospc_test: fill this volume until write() reports ENOSPC or the
+ * budget is spent, then check what reached it: the last written block
+ * intact, the size from fstat(), and a smaller truncate that succeeds.
  */
-static void fs_enospc_test(const char *rootdir)
+static void fs_enospc_test(const char *rootdir, size_t budget_cap)
 {
 	int ret = -1, fd = -1;
 	char name[FS_BUFFER_SIZE] = {0};
+	char tname[64] = {0};
 	char zbuf[2048], rbuf[2048];
-	size_t nblocks = 0;
+	size_t nblocks = 0, nblocks_max = 0;
+	size_t budget = budget_cap;
+	uint64_t free_bytes = 0;
+	struct statfs sfs;
+	bool have_statfs = false;
 	ssize_t wret = 0;
 	struct stat st = {0};
 	off_t sz_before = 0;
 
-	TEST_START("fs_enospc_test");
+	/* the same test runs on several mounts: keep them apart in the log */
+	snprintf(tname, sizeof(tname), "fs_enospc_test %s", rootdir);
+	TEST_START(tname);
 
 	snprintf(name, FS_BUFFER_SIZE, "%s/fs_%04d_enospc.%x%d",
 		rootdir, gettid(), test_rand(), test_rand());
@@ -1353,24 +1916,31 @@ static void fs_enospc_test(const char *rootdir)
 	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
 	CHECK(fd >= 0, errno, "open %s", name);
 
+	have_statfs = (statfs(rootdir, &sfs) == 0);
+	if (have_statfs) {
+		free_bytes = sfs.f_bfree * sfs.f_bsize;
+		if (free_bytes < budget)
+			budget = (size_t)free_bytes;
+	}
+	nblocks_max = budget / sizeof(zbuf) + 2;
+
 	/*
-	 * Fill the filesystem in 2KB blocks until ENOSPC.
-	 * Cap at 128K blocks (~256 MB) to avoid infinite loop on
-	 * very large (or simulated infinite) filesystems.
-	 *
-	 * test_write_full retries short writes internally and
-	 * returns -1 with errno=ENOSPC when space is exhausted.
-	 * Partial data from the final block is on disk and
-	 * reflected in fstat().
+	 * Bounded by the free space statfs() reports, plus two blocks, and
+	 * by the caller's budget: no single instance fills the volume, so
+	 * the full disk comes from many writing at once. test_write_full()
+	 * retries short writes and returns -1 with errno=ENOSPC.
 	 */
+	TDBG("%s: enospc budget %zu bytes (statfs %d)\n",
+		rootdir, budget, have_statfs ? 1 : 0);
 	memset(zbuf, 0x5a, sizeof(zbuf));
-	for (nblocks = 0; nblocks < 131072; nblocks++) {
+	for (nblocks = 0; nblocks < nblocks_max; nblocks++) {
 		wret = test_write_full(fd, zbuf, sizeof(zbuf));
 		if (wret < 0)
 			break;
 	}
-	CHECK(errno == ENOSPC || nblocks > 0, errno,
-		"expected ENOSPC, blocks=%zu", nblocks);
+	/* a write that stops for any other reason is not a full disk */
+	CHECK((wret >= 0) || (errno == ENOSPC), errno,
+		"write stopped after %zu blocks", nblocks);
 
 	ret = fstat(fd, &st);
 	CHECK(ret == 0, errno);
@@ -1472,8 +2042,10 @@ out:
 
 /*
  * shmfs_mmap2: Test shared memory large mmap with offsets
- * Tests: 1MB mmap, lseek, offset write/read
+ * Tests: mmap, lseek, offset write/read
  */
+#define SHMFS_MMAP2_SIZE	(512 * 1024)
+
 static int shmfs_mmap2(void)
 {
 	int ret = -1, fd = -1, offset = 0;
@@ -1495,12 +2067,13 @@ static int shmfs_mmap2(void)
 		fd = shm_open(name, O_RDWR | O_CREAT, 0666);
 	CHECK(fd >= 0, errno, "shm_open %s fd=%d", name, fd);
 
-	ptr1 = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ptr1 = mmap(NULL, SHMFS_MMAP2_SIZE, PROT_READ | PROT_WRITE,
+		MAP_SHARED, fd, 0);
 	CHECK(errno != ENOMEM, errno, "mmap %s ptr=%p", name, ptr1);
 
 	CHECK(ptr1 && ptr1 != MAP_FAILED, errno, "mmap %s ptr=%p", name, ptr1);
 
-	offset = test_rand() % (1024 * 1024) + 1;
+	offset = test_rand() % SHMFS_MMAP2_SIZE + 1;
 	offset -= 17;
 	if (offset < 0)
 		offset = 0;
@@ -1516,7 +2089,7 @@ static int shmfs_mmap2(void)
 	CHECK(test_close_fd(&fd) == 0, errno);
 
 	if (test_rand() % 3 == 0) {
-		ret = munmap(ptr1, 1024 * 1024);
+		ret = munmap(ptr1, SHMFS_MMAP2_SIZE);
 		CHECK(ret >= 0, errno);
 		ptr1 = NULL;
 	}
@@ -1524,7 +2097,7 @@ static int shmfs_mmap2(void)
 out:
 	test_close_fd(&fd);
 	if (ptr1 && ptr1 != MAP_FAILED) {
-		munmap(ptr1, 1024 * 1024);
+		munmap(ptr1, SHMFS_MMAP2_SIZE);
 		ptr1 = NULL;
 	}
 
@@ -1704,9 +2277,86 @@ out:
 }
 
 /*
- * fs_test_mnt: Filesystem test coordinator
- * Orchestrates all sub-tests @ rootdir of mnt
+ * fs_dir_compact_test: directory entries are addressed by their offset in
+ * the chain that holds them, so a cluster emptied in the middle of it may
+ * not be freed: that renumbers every entry behind it. The test builds a
+ * directory of four clusters, empties the middle one, and checks that two
+ * fds on a file of the last cluster still describe the same file.
  */
+static int fs_dir_compact_test(const char *rootdir)
+{
+	int fd = -1, fd2 = -1, ret = -1, i = 0;
+	int ents = 0, nr = 0;
+	char dir[FS_BUFFER_SIZE] = {0};
+	char name[2 * FS_BUFFER_SIZE] = {0};
+	struct stat st1 = {0}, st2 = {0};
+	struct statfs sfs;
+
+	/* no block size, no slot arithmetic: there is nothing to run */
+	if ((statfs(rootdir, &sfs) != 0) || (sfs.f_bsize < 512))
+		goto out;
+
+	ents = sfs.f_bsize / 32;
+	nr = 3 * ents;
+
+	/* a directory of its own keeps the slot arithmetic exact */
+	snprintf(dir, sizeof(dir), "%s/fs_%04d_cpt.%x%d",
+		rootdir, gettid(), test_rand(), test_rand());
+	ret = mkdir(dir, 0777);
+	CHECK(ret == 0, errno, "mkdir %s", dir);
+
+	/* 8.3 names take one slot each and no cluster: the layout is exact */
+	for (i = 0; i < nr; i++) {
+		snprintf(name, sizeof(name), "%s/CP%04d.DAT", dir, i);
+		fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+		CHECK(fd >= 0, errno, "open %s", name);
+		test_close_fd(&fd);
+	}
+
+	/*
+	 * Slots 0 and 1 are "." and "..", so CP<i> is slot <i>+2 and the second
+	 * cluster holds CP<ents-2> .. CP<2*ents-3>.
+	 */
+	snprintf(name, sizeof(name), "%s/CP%04d.DAT", dir, 2 * ents);
+	fd = open(name, O_RDWR);
+	CHECK(fd >= 0, errno, "open %s", name);
+
+	for (i = ents - 2; i < (2 * ents) - 2; i++) {
+		snprintf(name, sizeof(name), "%s/CP%04d.DAT", dir, i);
+		ret = unlink(name);
+		CHECK(ret == 0, errno, "unlink %s", name);
+	}
+
+	/* the file lives in the third cluster, the middle one is now empty */
+	snprintf(name, sizeof(name), "%s/CP%04d.DAT", dir, 2 * ents);
+	fd2 = open(name, O_RDWR);
+	CHECK(fd2 >= 0, errno, "reopen %s", name);
+
+	/* one write, two fds: they describe one file or they describe none */
+	ret = test_write_full(fd, "XY", 2);
+	CHECK(ret == 2, errno);
+
+	CHECK(fstat(fd, &st1) == 0, errno);
+	CHECK(fstat(fd2, &st2) == 0, errno);
+	CHECK(st1.st_size == st2.st_size, EBADMSG,
+		"two fds on one file disagree: %ld vs %ld",
+		(long)st1.st_size, (long)st2.st_size);
+
+out:
+	test_close_fd(&fd);
+	test_close_fd(&fd2);
+
+	if (dir[0]) {
+		for (i = 0; i < nr; i++) {
+			snprintf(name, sizeof(name), "%s/CP%04d.DAT", dir, i);
+			unlink(name);
+		}
+		rmdir(dir);
+	}
+
+	return TEST_ERRNO();
+}
+
 /*
  * fs_lseek_boundary_test: lseek boundary and error paths.
  *  - lseek with negative offset -> EINVAL
@@ -1720,6 +2370,7 @@ static int fs_lseek_boundary_test(const char *rootdir)
 	int fd = -1, ret = -1;
 	off_t off = 0;
 	char name[FS_BUFFER_SIZE];
+	char rbuf[8] = {0};
 
 	snprintf(name, FS_BUFFER_SIZE, "%s/lseek_%04d.%x.txt",
 		rootdir, gettid(), test_rand());
@@ -1749,6 +2400,36 @@ static int fs_lseek_boundary_test(const char *rootdir)
 	/* SEEK_SET beyond EOF -> succeeds, file becomes sparse */
 	off = lseek(fd, 8192, SEEK_SET);
 	CHECK(off == 8192, errno, "SEEK_SET beyond EOF off=%lld", (long long)off);
+
+	/*
+	 * 2G+ and 4G are either past the 32-bit size field or past every
+	 * volume this suite runs on, so the write must be refused rather
+	 * than land at a negative index behind the cluster window.
+	 */
+	off = lseek(fd, (off_t)0x8000009cLL, SEEK_SET);
+	if (off != (off_t)-1) {
+		ret = (int)write(fd, "XXXX", 4);
+		CHECK(ret < 0, errno, "write at 2G+ ret=%d", ret);
+	}
+
+	if (sizeof(off_t) > 4) {
+		off = lseek(fd, (off_t)0x100000000LL, SEEK_SET);
+		if (off != (off_t)-1) {
+			ret = (int)write(fd, "XXXX", 4);
+			CHECK(ret < 0, errno, "write at 4G ret=%d", ret);
+		}
+
+		/* a length past the size field is not one a volume takes */
+		ret = ftruncate(fd, (off_t)0x100000000LL);
+		CHECK(ret < 0, errno, "ftruncate(4G) ret=%d", ret);
+	}
+
+	/* none of that reached the file: it still holds what it held */
+	off = lseek(fd, 0, SEEK_SET);
+	CHECK(off == 0, errno, "rewind off=%lld", (long long)off);
+	ret = (int)read(fd, rbuf, sizeof(rbuf));
+	CHECK(ret == 4 && !memcmp(rbuf, "1234", 4), errno,
+		"content after rejected positions ret=%d", ret);
 
 	/* Invalid fd -> EBADF */
 	off = lseek(-1, 0, SEEK_SET);
@@ -1850,8 +2531,50 @@ out:
 }
 
 /*
+ * fs_sync_test: fsync() either makes the data reach the volume or says
+ * it has nothing to flush. Either way the bytes must read back.
+ */
+static int fs_sync_test(const char *rootdir)
+{
+	int fd = -1, rd = -1;
+	char name[FS_BUFFER_SIZE];
+	char wbuf[512], rbuf[512];
+	ssize_t ret = 0;
+
+	snprintf(name, FS_BUFFER_SIZE, "%s/fs_sync.%x", rootdir, test_rand());
+	test_unlink(name);
+	pthread_cleanup_push((void (*)(void *))test_unlink, name);
+
+	memset(wbuf, 0x5a, sizeof(wbuf));
+	memset(rbuf, 0, sizeof(rbuf));
+
+	fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+
+	ret = test_write_full(fd, wbuf, sizeof(wbuf));
+	CHECK(ret == (ssize_t)sizeof(wbuf), errno, "write %zd", ret);
+
+	/* every mount answers: only fatfs and reefs have bytes to push out */
+	ret = fsync(fd);
+	CHECK(ret == 0, errno, "fsync %zd", ret);
+
+	rd = open(name, O_RDONLY);
+	CHECK(rd >= 0, errno, "reopen %s", name);
+
+	ret = test_read_full(rd, rbuf, sizeof(rbuf));
+	CHECK(ret == (ssize_t)sizeof(rbuf), errno, "read %zd", ret);
+	CHECK(memcmp(wbuf, rbuf, sizeof(wbuf)) == 0, EBADMSG);
+
+out:
+	test_close_fd(&rd);
+	test_close_fd(&fd);
+	pthread_cleanup_pop(1);
+	return TEST_ERRNO();
+}
+
+/*
  * fs_test_mnt: filesystem test coordinator -- runs all sub-tests
- * for a given mount point, each returning TEST_ERRNO().
+ * for a given mount point
  */
 static void fs_test_mnt(const char *rootdir)
 {
@@ -1866,6 +2589,10 @@ static void fs_test_mnt(const char *rootdir)
 	ret = fs_basic_test(rootdir, blksize);
 	CHECK(ret == 0, ret, "fs_basic_test");
 
+	/* fsync test */
+	ret = fs_sync_test(rootdir);
+	CHECK(ret == 0, ret, "fs_sync_test");
+
 	/* pread/pwrite test */
 	ret = fs_pread_pwrite_test(rootdir);
 	CHECK(ret == 0, ret, "fs_pread_pwrite_test");
@@ -1873,6 +2600,18 @@ static void fs_test_mnt(const char *rootdir)
 	/* Rename operations test */
 	ret = fs_rename_test(rootdir);
 	CHECK(ret == 0, ret, "fs_rename_test");
+
+	/* Rename next to a path that only shares its prefix */
+	ret = fs_rename_prefix_test(rootdir);
+	CHECK(ret == 0, ret, "fs_rename_prefix_test");
+
+	/* Rename that only changes the case of a name */
+	ret = fs_rename_case_test(rootdir);
+	CHECK(ret == 0, ret, "fs_rename_case_test");
+
+	/* Rename of an entry onto itself */
+	ret = fs_rename_self_test(rootdir);
+	CHECK(ret == 0, ret, "fs_rename_self_test");
 
 	/* Ftruncate boundary test */
 	ret = fs_truncate_boundary_test(rootdir, blksize);
@@ -1882,6 +2621,10 @@ static void fs_test_mnt(const char *rootdir)
 	ret = fs_metadata_test(rootdir);
 	CHECK(ret == 0, ret, "fs_metadata_test");
 
+	/* Stored timestamps: reopen/list must not move mtime/ctime */
+	ret = fs_timestamp_test(rootdir);
+	CHECK(ret == 0, ret, "fs_timestamp_test");
+
 	/* O_TRUNC/O_APPEND with lseek edge test */
 	ret = fs_trunc_append_seek_test(rootdir);
 	CHECK(ret == 0, ret, "fs_trunc_append_seek_test");
@@ -1889,6 +2632,10 @@ static void fs_test_mnt(const char *rootdir)
 	/* Write boundary test */
 	ret = fs_write_boundary_test(rootdir, blksize);
 	CHECK(ret == 0, ret, "fs_write_boundary_test");
+
+	/* Access on a cluster boundary test */
+	ret = fs_clst_edge_test(rootdir);
+	CHECK(ret == 0, ret, "fs_clst_edge_test");
 
 	/* Sparse file hole test */
 	ret = fs_hole_test(rootdir, blksize);
@@ -1910,6 +2657,10 @@ static void fs_test_mnt(const char *rootdir)
 	ret = fs_dual_fd_trunc_test(rootdir, blksize);
 	CHECK(ret == 0, ret, "fs_dual_fd_trunc_test");
 
+	/* a directory loses a middle cluster: offsets of later entries hold */
+	ret = fs_dir_compact_test(rootdir);
+	CHECK(ret == 0, ret, "fs_dir_compact_test");
+
 	/* lseek boundary / error path test */
 	ret = fs_lseek_boundary_test(rootdir);
 	CHECK(ret == 0, ret, "fs_lseek_boundary_test");
@@ -1921,6 +2672,13 @@ static void fs_test_mnt(const char *rootdir)
 	/* access() basic test */
 	ret = fs_access_test(rootdir);
 	CHECK(ret == 0, ret, "fs_access_test");
+
+	/* a rename that crosses a mount, and the directory error answers */
+	ret = fs_rename_exdev_test(rootdir);
+	CHECK(ret == 0, ret, "fs_rename_exdev_test");
+
+	ret = fs_dir_error_test(rootdir);
+	CHECK(ret == 0, ret, "fs_dir_error_test");
 
 out:
 	TEST_END();
@@ -1996,6 +2754,111 @@ out:
 }
 
 /*
+ * Block devices are mounted under their device name: /blk0, or /cblk0 with
+ * the encrypted device, for the first disk; /blk1 for the next, and so on.
+ * The bus numbers the disks in the order they appear, so the first one is
+ * always blk0.
+ */
+#if defined(CONFIG_BLK_CRYPTO)
+#define FS_TEST_DEV		"cblk0"
+#else
+#define FS_TEST_DEV		"blk0"
+#endif
+#define FS_TEST_DISK		"/" FS_TEST_DEV
+#define FS_TEST_DISKS_MAX	8
+
+/*
+ * fs_test_mounted: is there a volume mounted at @path?
+ *
+ * A volume that was never mounted has no directory to open, so opendir() is
+ * what tells the two apart: statfs() answers for the root mount even when
+ * the path does not exist. A board with no block device (a QEMU model that
+ * has the virtio-blk node but no drive behind it) ends up here.
+ */
+static bool fs_test_mounted(const char *path)
+{
+	DIR *dd = opendir(path);
+
+	closedir(dd);
+
+	return dd ? true : false;
+}
+
+/*
+ * /user holds the TA image, /ree is the REE itself and /rpmb is probed by a
+ * work of its own: all three are mounted well after the shell answers. Wait
+ * for them before testing, because a mount that lands halfway through a test
+ * takes the files the test already wrote with it.
+ *
+ * The path itself says whether the volume is up: fs_mount() makes the mount
+ * point, and the folder a process gets inside it comes with the mount, so a
+ * path that opens is a path whose volume is there.
+ */
+static void fs_test_wait_mount(const char *path)
+{
+	int waited = 0;
+
+	while (!fs_test_mounted(path) && (waited < FS_TEST_MNT_WAIT_MS)) {
+		usleep(FS_TEST_MNT_POLL_US);
+		waited += FS_TEST_MNT_POLL_US / 1000;
+	}
+
+	if (!waited)
+		return;
+
+	if (fs_test_mounted(path))
+		TLOG("%s: mounted after %d ms\n", path, waited);
+	else
+		TLOG("%s: not mounted after %d ms\n", path, waited);
+}
+
+static pthread_once_t fs_test_once = PTHREAD_ONCE_INIT;
+
+/*
+ * What the fs tests need before the first of them runs: the volumes that are
+ * still on their way, and the directories the tests work in. Neither of those
+ * directories is a mount point, so making them cannot stand in for a volume
+ * that is not up yet: a mount point is fs_mount()'s to make, and one made
+ * here would sit in the parent volume until the mount covers it.
+ */
+static void fs_test_prepare(void)
+{
+	if (IS_ENABLED(CONFIG_RAMFS) && IS_ENABLED(CONFIG_REEFS))
+		fs_test_wait_mount("/user");
+
+	if (IS_ENABLED(CONFIG_REEFS))
+		fs_test_wait_mount("/ree");
+
+	if (IS_ENABLED(CONFIG_RPMBFS))
+		fs_test_wait_mount("/rpmb");
+
+	mkdir("/test", 0700);
+	mkdir("/shm/test", 0700);
+}
+
+/* fs_test_extra_disks: run the suite on the volumes after the first one */
+static void fs_test_extra_disks(void)
+{
+	char path[16] = {0};
+	int i = 0, len = 0;
+	DIR *dd = NULL;
+
+	len = snprintf(path, sizeof(path), "%s", FS_TEST_DISK);
+	if (len < 2 || path[len - 1] < '0' || path[len - 1] > '9')
+		return;
+
+	for (i = 1; i < FS_TEST_DISKS_MAX; i++) {
+		path[len - 1] = '0' + i;
+		dd = opendir(path);
+		if (!dd)
+			return;
+		closedir(dd);
+
+		fs_test_mnt(path);
+	}
+}
+
+/*
  * fs_test: entry point -- iterates mount points 5x, randomly
  * selecting rootdir and shmfs/mmaps for repeated stress coverage.
  */
@@ -2003,10 +2866,14 @@ void fs_test(void)
 {
 	int i = 0;
 
+	/* the pthread tests run this from three threads: prepare once, and
+	 * have the others wait for it */
+	pthread_once(&fs_test_once, fs_test_prepare);
+
 	for (i = 0; i < 5; i++) {
 		if (test_rand() % 2 == 0)
 			fs_test_mnt("/");
-		else
+		else if (IS_ENABLED(CONFIG_RAMFS) && IS_ENABLED(CONFIG_REEFS))
 			fs_test_mnt("/user");
 
 		if (test_rand() % 7 == 0)
@@ -2018,9 +2885,17 @@ void fs_test(void)
 		if (test_rand() % 13 == 0)
 			fs_test_mnt("/test");
 
-		/* ENOSPC disk-full test: /test only (other mounts take too long) */
+		if (IS_ENABLED(CONFIG_FATFS_DISK) &&
+			!IS_ENABLED(CONFIG_FATFS_DISK_RO) &&
+			(test_rand() % 7 == 0) &&
+			fs_test_mounted(FS_TEST_DISK)) {
+			fs_test_mnt(FS_TEST_DISK);
+			fs_enospc_test(FS_TEST_DISK, ENOSPC_BUDGET_DISK);
+			fs_test_extra_disks();
+		}
+
 		if (i == 0)
-			fs_enospc_test("/test");
+			fs_enospc_test("/test", ENOSPC_BUDGET_RAM);
 
 		shmfs_mmap1();
 

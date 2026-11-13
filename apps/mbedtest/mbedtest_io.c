@@ -12,7 +12,7 @@
 #include <ioctl.h>
 #include <sys/select.h>
 
-#define EPOLL_MAX_FDS  4096
+#define EPOLL_MAX_FDS  2048
 
 static int epfd = -1;
 

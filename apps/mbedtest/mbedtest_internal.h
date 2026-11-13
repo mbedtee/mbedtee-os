@@ -173,7 +173,7 @@ int  float_f_neg_test(int rounds);
 int  float_d_neg_test(int rounds);
 
 /* rand (mbedtest_rand.c) */
-void urandom_test(void);
+int rng_test(int bytes, const char *path);
 
 /* timer/time (mbedtest_timer.c) */
 void time_test(void);

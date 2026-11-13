@@ -139,7 +139,6 @@ void *t1_routine(void *arg)
 
 	float_test();
 	fs_test();
-	urandom_test();
 	dup_test(); /* last */
 
 	for (i = 0; i < GLOBAL_MUTEXLOCK_CNT; i++) {
@@ -208,7 +207,6 @@ void *t2_routine(void *arg)
 
 	float_test();
 	fs_test();
-	urandom_test();
 	dup_test(); /* last */
 
 	for (i = 0; i < GLOBAL_MUTEXLOCK_CNT; i++) {
@@ -279,7 +277,6 @@ void *t3_routine(void *arg)
 
 	float_test();
 	fs_test();
-	urandom_test();
 	dup_test(); /* last */
 
 	for (i = 0; i < GLOBAL_MUTEXLOCK_CNT; i++) {
@@ -1213,7 +1210,7 @@ static void *tls_null_dtor_thread(void *arg)
 }
 
 /*
- * pthread_attr_test: full lifecycle of pthread_attr_t —
+ * pthread_attr_test: full lifecycle of pthread_attr_t --
  * detachstate, stacksize, guardsize, inheritsched, scope, policy.
  */
 void pthread_attr_test(void)

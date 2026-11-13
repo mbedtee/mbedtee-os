@@ -10,7 +10,7 @@
 #include "mbedtest.h"
 #include "mbedtest_internal.h"
 
-__attribute__((weak)) int mbedcrypto_test(int perf)
+__weak_symbol int mbedcrypto_test(int perf)
 {
 	printf("mbedcrypto not included - CONFIG_MBEDTEST_CRYPTO\n");
 	/* Distinct non-zero status: the suite did NOT run. */
@@ -27,16 +27,6 @@ static void mbedtest(void)
 	int ret = -1;
 
 	pthread_cleanup_push(test_abort_handler, "main");
-
-	/*
-	 * Prepare required test directories.
-	 */
-	if (access("/test", R_OK)) {
-		mkdir("/test", 0700);
-		mkdir("/ree", 0700);
-		mkdir("/user", 0700);
-		mkdir("/shm/test", 0700);
-	}
 
 	/* ==== Setup ==== */
 	time_test();
@@ -157,7 +147,7 @@ static void mbedtest(void)
 	float_test();
 	float_corner_test();
 	fs_test();
-	urandom_test();
+	rng_test(0, NULL);
 	dup_test();
 	dup_cloexec_test();
 	pthread_spin_basic_test();
@@ -174,16 +164,26 @@ out:
 	pthread_cleanup_pop(0);
 }
 
-/*
- * mbedtest_run -- run the full suite and turn the summary into an exit
- * status: 0 when no test failed (skips alone do not fail the run),
- * 1 otherwise.
- */
+/* 0 when no test failed (skips alone do not fail the run), 1 otherwise */
+static int test_exit_status(void)
+{
+	return __atomic_load_n(&g_test_stats.failed_tests, __ATOMIC_RELAXED)
+		? 1 : 0;
+}
+
+/* mbedtest_run -- run the full suite */
 static int mbedtest_run(void)
 {
 	mbedtest();
-	return __atomic_load_n(&g_test_stats.failed_tests, __ATOMIC_RELAXED)
-		? 1 : 0;
+	return test_exit_status();
+}
+
+/* the file system tests alone, for a fast check of a storage change */
+static int mbedtest_fs_run(void)
+{
+	fs_test();
+	test_summary();
+	return test_exit_status();
 }
 
 static int mbedtest_pipeline_dispatch(int argc, char *argv[])
@@ -249,6 +249,7 @@ static int mbedtest_pipeline_dispatch(int argc, char *argv[])
 
 static struct option long_options[] = {
 	{"test",                  no_argument,       NULL, 't'},
+	{"fs",                    no_argument,       NULL, 'f'},
 	{"help",                  no_argument,       NULL, 'h'},
 	{"crypto",                no_argument,       NULL, 'c'},
 	{"crypto-perf",           no_argument,       NULL, 'C'},
@@ -261,6 +262,7 @@ static struct option long_options[] = {
 	{"alarm-child",           no_argument,       NULL, 'A'},
 	{"execve-probe",          required_argument, NULL, 'e'},
 	{"execve-spawn-probe",    required_argument, NULL, 'E'},
+	{"rng",                   required_argument, NULL, 'r'},
 	{0, 0, NULL, 0}
 };
 
@@ -277,17 +279,23 @@ int main(int argc, char *argv[])
 {
 	int option_index = -1, opt = -1;
 	int show_help = 0;
+	int bytes = 0, failed = 0;
+	const char *path = NULL;
+	char *end = NULL;
+	unsigned long val = 0;
 
 	if (argc < 2) {
 		/* Backward compat: plain `mbedtest` runs the full test suite */
 		return mbedtest_run();
 	}
 
-	while ((opt = getopt_long(argc, argv, "thcCm:s:n:p:P",
+	while ((opt = getopt_long(argc, argv, "tfhcCm:s:n:p:Pr:",
 		long_options, &option_index)) != -1) {
 		switch (opt) {
 		case 't':
 			return mbedtest_run();
+		case 'f':
+			return mbedtest_fs_run();
 		case 'c':
 			return mbedcrypto_test(0);
 		case 'C':
@@ -323,6 +331,25 @@ int main(int argc, char *argv[])
 			if (optarg_bad(optarg, 1))
 				goto bad_optarg;
 			return proc_execve_spawn_probe(argv[0], optarg);
+		case 'r':
+			if (optarg_bad(optarg, 0))
+				goto bad_optarg;
+
+			/* a tail, a negative value or one that does not fit is refused */
+			errno = 0;
+			val = strtoul(optarg, &end, 0);
+			if (errno || (end == optarg) || *end != '\0' ||
+					val > (unsigned long)INT_MAX)
+				goto bad_optarg;
+
+			bytes = val;
+			path = (optind < argc) ? argv[optind] : NULL;
+			if (path && optarg_bad(path, 1))
+				goto bad_optarg;
+
+			failed = rng_test(bytes, path);
+			test_summary();
+			return failed != 0;
 
 		case 'h':
 			show_help = 1;
@@ -345,6 +372,7 @@ bad_optarg:
 err:
 	printf("help info:\n");
 	printf("--test       run full automated test suite\n");
+	printf("--fs         run the file system suite alone\n");
 	printf("--crypto     run mbedcrypto test suite\n");
 	printf("--crypto-perf run mbedcrypto perf benchmarks\n");
 	printf("--msgq       message-queue 2-proc peer\n");
@@ -357,5 +385,7 @@ err:
 	printf("  gen <nbytes> | sink <nbytes>\n");
 	printf("--execve-probe <path>\n");
 	printf("--execve-spawn-probe <path>\n");
+	printf("--rng <nbytes> [path] RNG test suite on /dev/urandom, keeping "
+		"<nbytes> of sample in <path>\n");
 	return show_help ? 0 : EINVAL;
 }
