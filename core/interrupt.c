@@ -1084,17 +1084,17 @@ static int irq_debugfs_read(struct debugfs_file *d)
 		total = 0;
 		for (i = 0; i < CONFIG_NR_CPUS; i++)
 			total += irqd->percpucnt[i];
-		debugfs_printf(d, "%*lu", 12, total);
+		debugfs_printf(d, "%-12lu", total);
 
 		/* percpu counts */
 		for_each_online_cpu(cpu) {
 			if (cpu == 0) {
 				debugfs_printf(d, "CPU%02d: ", cpu);
-				debugfs_printf(d, "%*u", 12, irqd->percpucnt[cpu]);
+				debugfs_printf(d, "%-12u", irqd->percpucnt[cpu]);
 				debugfs_printf(d, "%s\n", ic->ops->name);
 			} else {
 				debugfs_printf(d, "\t\t\t\t\t\t\t      CPU%02d: ", cpu);
-				debugfs_printf(d, "%*u", 12, irqd->percpucnt[cpu]);
+				debugfs_printf(d, "%-12u", irqd->percpucnt[cpu]);
 				debugfs_printf(d, "\n");
 			}
 		}
@@ -1102,12 +1102,15 @@ static int irq_debugfs_read(struct debugfs_file *d)
 	}
 
 	for (i = SOFTINT_MAX - 1; i >= 0; i--) {
-		debugfs_printf(d, "%-12s", softint_names[i]);
+		if (i == SOFTINT_MAX - 1)
+			debugfs_printf(d, "%-7s", softint_names[i]);
+		else
+			debugfs_printf(d, "%-12s", softint_names[i]);
 
 		total = 0;
 		for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++)
 			total += softint->percpucnt[cpu][i];
-		debugfs_printf(d, "%*lu", 12, total);
+		debugfs_printf(d, "%-12lu", total);
 	}
 	debugfs_printf(d, "\n");
 
@@ -1117,7 +1120,7 @@ static int irq_debugfs_read(struct debugfs_file *d)
 				debugfs_printf(d, "CPU%02d: ", cpu);
 			else
 				debugfs_printf(d, "CPU%02d:      ", cpu);
-			debugfs_printf(d, "%*u", 12, softint->percpucnt[cpu][i]);
+			debugfs_printf(d, "%-12u", softint->percpucnt[cpu][i]);
 		}
 		debugfs_printf(d, "\n");
 	}
