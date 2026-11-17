@@ -13,6 +13,7 @@ extern "C" {
 
 #include <mutex.h>
 #include <stddef.h>
+#include <mmu.h>
 #include <debugfs.h>
 
 struct vma {

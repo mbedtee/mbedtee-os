@@ -153,10 +153,7 @@ void vfree(void *va)
 
 void kvfree(void *va)
 {
-	unsigned long addr = (unsigned long)va;
-
-	if (addr >= KERN_VMA_START && addr <=
-		KERN_VMA_START + KERN_VMA_SIZE - 1)
+	if (kvma_contains(va))
 		vfree(va);
 	else
 		kfree(va);

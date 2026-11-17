@@ -29,6 +29,15 @@ void kvma_free(void *va);
  */
 size_t kvma_sizeof(void *va);
 
+/* an address from the kernel VA window: a range check, not a lookup */
+static inline bool kvma_contains(const void *va)
+{
+	unsigned long addr = (unsigned long)va;
+
+	return (addr >= KERN_VMA_START) &&
+		(addr - KERN_VMA_START) < KERN_VMA_SIZE;
+}
+
 void kvma_info(struct debugfs_file *d);
 
 #else
@@ -36,6 +45,7 @@ void kvma_info(struct debugfs_file *d);
 static inline void *kvma_alloc(size_t size) {return NULL; }
 static inline void kvma_free(void *va) {}
 static inline size_t kvma_sizeof(void *va) {return 0; }
+static inline bool kvma_contains(const void *va) {return false; }
 static inline void kvma_info(struct debugfs_file *d) {}
 
 #endif
