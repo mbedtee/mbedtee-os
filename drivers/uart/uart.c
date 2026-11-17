@@ -22,10 +22,26 @@
 
 #define UART_MAX_PORT 10
 
+/* how often a writer polls for FIFO room before the char is dropped */
+#define UART_TX_RETRY 2000
+
 static LIST_HEAD(uart_ports);
 static struct of_device_id of_uart_port_ids[UART_MAX_PORT] = {{0}};
+/* the port the early console writes to, and the one that stays up */
+static struct uart_port *console_port;
 
 #define for_each_uart_port(p) list_for_each_entry(p, &uart_ports, node)
+
+/* queue one character, drop it if the FIFO never drains */
+static void uart_putc(struct uart_port *p, char c)
+{
+	unsigned int retry = UART_TX_RETRY;
+
+	while (!p->suspended && !p->ops->putc(p, c)) {
+		if (--retry == 0)
+			return;
+	}
+}
 
 /*
  * Send cnt bytes, '\n' is expanded to "\r\n" for the console.
@@ -42,8 +58,8 @@ static void uart_send(struct uart_port *p, const char *buf, size_t cnt)
 
 	for (i = 0; i < cnt; i++) {
 		if (buf[i] == '\n')
-			p->ops->putc(p, '\r');
-		p->ops->putc(p, buf[i]);
+			uart_putc(p, '\r');
+		uart_putc(p, buf[i]);
 	}
 
 	spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -280,27 +296,48 @@ static void uart_stop_poll_timer(struct uart_port *p)
 static int uart_suspend(struct device *dev)
 {
 	struct uart_port *p = dev_get_drvdata(dev);
+	unsigned long flags = 0;
 
-	if (p && p->ops) {
-		uart_stop_poll_timer(p);
-		p->ops->detach(p);
+	if (!p || !p->ops)
+		return -ENODEV;
+
+	/* the console stays up: it is the only way to report the resume */
+	if (p == console_port)
 		return 0;
-	}
 
-	return -ENODEV;
+	/* close the gate first, so no writer is inside the driver */
+	spin_lock_irqsave(&p->tx_lock, flags);
+	p->suspended = true;
+	spin_unlock_irqrestore(&p->tx_lock, flags);
+
+	uart_stop_poll_timer(p);
+	p->ops->disable(p);
+
+	return 0;
 }
 
 static int uart_resume(struct device *dev)
 {
 	struct uart_port *p = dev_get_drvdata(dev);
+	unsigned long flags = 0;
 
-	if (p && p->ops) {
-		p->ops->attach(p);
-		uart_start_poll_timer(p);
+	if (!p || !p->ops)
+		return -ENODEV;
+
+	/* the console was brought back before the walk got here */
+	if (p == console_port)
 		return 0;
-	}
 
-	return -ENODEV;
+	p->ops->enable(p);
+
+	/* let writers back in */
+	spin_lock_irqsave(&p->tx_lock, flags);
+	p->suspended = false;
+	spin_unlock_irqrestore(&p->tx_lock, flags);
+
+	uart_start_poll_timer(p);
+
+	return 0;
 }
 
 static const struct file_operations uart_fops = {
@@ -351,6 +388,17 @@ static void uart_setup_poll_timer(struct uart_port *p)
 		tevent_init(&p->tevent, uart_poll_timer_event, p);
 		uart_start_poll_timer(p);
 	}
+}
+
+/* the port the console writes to; the device walk leaves it alone */
+void uart_early_resume(void)
+{
+	struct uart_port *p = console_port;
+
+	if (p == NULL || p->ops == NULL)
+		return;
+
+	p->ops->enable(p);
 }
 
 static int __init uart_probe(struct device *dev)
@@ -455,6 +503,8 @@ void __init uart_early_init(void)
 				dev_set_drvdata(&child->dev, NULL);
 				kfree(p);
 			} else {
+				if (!console_port)
+					console_port = p;
 				IMSG("%s\n", child->id.name);
 			}
 		}

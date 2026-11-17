@@ -42,6 +42,7 @@ struct power_declaration {
 	const char *name;
 	int (*suspend)(void *data);
 	int (*resume)(void *data);
+	/* passed to both callbacks, link-time constant (e.g. &my_desc) */
 	void *data;
 };
 
@@ -84,22 +85,22 @@ struct power_declaration {
 	= {.name = #id, .suspend = (susfn), .resume = (resfn), .data = (ptr)}
 
 /*
- * Suspend entry
+ * Suspend entry: flush the file systems, quiesce the devices and the
+ * declarations, then let the PMU cut the rails. It runs in its own thread, so
+ * both contexts are allowed: an interrupt hands its frame over and never
+ * returns, a thread returns 0 as soon as it is scheduled again.
  *
- * Flushes the file systems, quiesces the devices, then the registered
- * modules, and asks the PMU to cut the power rails. On success it does not
- * return, the SoC comes back through the warm-boot path in main().
- *
- * It fails only when there is no PMU (-ENOSYS) or the PMU refused; in that
- * case everything has been resumed and the TEE is alive.
+ * -ENOSYS without a PMU, -EBUSY when one is already running, -EINVAL when the
+ * suspend thread is unusable, panic when the PMU refuses. The caller must have
+ * quiesced its I/O: the transport cannot wait for a request once the peers are
+ * parked.
  */
 int power_suspend(void);
 
 /*
  * Resume entry, called from main() on the CPU that saw the warm-boot flag.
- * It does not return either: the declarations and the devices are resumed
- * here, and the schedule() at the end hands the CPU to the resume kthread,
- * where work that may block belongs.
+ * It resumes the declarations and hands the CPU to the resume kthread,
+ * which resumes the devices: it never returns.
  */
 void power_resume(void);
 

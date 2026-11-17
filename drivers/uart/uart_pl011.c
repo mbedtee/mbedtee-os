@@ -17,12 +17,15 @@
 
 #include "uart_pl011.h"
 
-static void pl011_putc(struct uart_port *p, const char c)
+/* queue one character, false when the FIFO is full */
+static bool pl011_putc(struct uart_port *p, const char c)
 {
-	while (ioread32(p->membase + PL011_FR) & PL011_FR_TXFF)
-		;
+	if (ioread32(p->membase + PL011_FR) & PL011_FR_TXFF)
+		return false;
 
 	iowrite32(c, p->membase + PL011_DR);
+
+	return true;
 }
 
 static int pl011_getc(struct uart_port *p)
@@ -60,9 +63,8 @@ static void pl011_irq_handler(struct uart_port *p)
 
 static void pl011_disable(struct uart_port *p)
 {
-	/* the UART stops here: no transmit, no receive, no interrupt */
+	/* the UART stops here: no transmit, no receive */
 	iowrite32(0, p->membase + PL011_CR);
-	irq_unregister(p->irq);
 
 	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
@@ -113,11 +115,9 @@ static void pl011_setup(struct uart_port *p)
 	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
-static void pl011_attach(struct uart_port *p)
+static void pl011_enable(struct uart_port *p)
 {
 	pl011_setup(p);
-
-	p->irq = irq_register(p->dn, (void *)pl011_irq_handler, p);
 
 	/*
 	 * Enable RX and RX interrupt
@@ -128,14 +128,25 @@ static void pl011_attach(struct uart_port *p)
 				p->membase + PL011_IMSC);
 }
 
+static void pl011_attach(struct uart_port *p)
+{
+	pl011_enable(p);
+
+	p->irq = irq_register(p->dn, (void *)pl011_irq_handler, p);
+}
+
 static void pl011_detach(struct uart_port *p)
 {
 	pl011_disable(p);
+
+	irq_unregister(p->irq);
 }
 
 static const struct uart_ops pl011_port_ops = {
 	.putc = pl011_putc,
 	.getc = pl011_getc,
+	.enable = pl011_enable,
+	.disable = pl011_disable,
 	.attach = pl011_attach,
 	.detach = pl011_detach,
 };

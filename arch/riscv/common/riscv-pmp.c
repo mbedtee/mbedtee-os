@@ -9,6 +9,7 @@
 #include <mem.h>
 #include <trace.h>
 #include <sections.h>
+#include <power.h>
 
 /*
  * Set PMP entries to enforce memory protections.
@@ -70,3 +71,15 @@ void riscv_pmp_init(void)
 
 #endif
 }
+
+/*
+ * The reset may have cleared the PMP CSRs and the boot init does not run
+ * again: put the entries back before any thread starts.
+ */
+static int pmp_resume(void *data)
+{
+	riscv_pmp_init();
+
+	return 0;
+}
+DECLARE_POWER_ARCH(pmp, NULL, pmp_resume, NULL);

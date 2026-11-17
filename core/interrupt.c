@@ -138,7 +138,7 @@ static int __irq_free(struct irq_desc *d)
 	if (IRQ_IS_PERCPU(ic, d)) {
 		cpu_affinity_clear(d->affinity, percpu_id());
 		if (!cpu_affinity_empty(d->affinity)) {
-			WMSG("irq %d hwirq %d @ %s - cpumap(%lx) inuse\n",
+			DMSG("irq %d hwirq %d @ %s - cpumap(%lx) in use\n",
 				irq, hwirq, name, ioreadl(d->affinity));
 			return -EBUSY;
 		}
@@ -653,16 +653,20 @@ int irq_set_affinity(unsigned int irq,
 }
 
 /*
- * For suspend, save the IRQ-controllers and IRQs
+ * For suspend, quiesce the IRQ-controllers and mask every irq
  */
 static int irq_suspend(void *data)
 {
 	struct irq_desc *d = NULL;
 	struct irq_controller *ic = NULL;
+	unsigned long flags = 0;
+
+	/* don't reprogram a controller while this CPU can still take its IRQs */
+	local_irq_save(flags);
 
 	rb_for_each_entry_reverse(d, __irq_rbroot, rbnode) {
-		if (d->controller->ops->irq_suspend)
-			d->controller->ops->irq_suspend(d);
+		if (d->controller->ops->irq_disable)
+			d->controller->ops->irq_disable(d);
 	}
 
 	list_for_each_entry_reverse(ic, &__controllers, node) {
@@ -670,16 +674,25 @@ static int irq_suspend(void *data)
 			ic->ops->irq_controller_suspend(ic);
 	}
 
+	local_irq_restore(flags);
+
 	return 0;
 }
 
 /*
- * For resume, restore the IRQ-controllers and IRQs
+ * For resume, restore the IRQ-controllers and re-enable the irqs that were on
  */
 static int irq_resume(void *data)
 {
 	struct irq_desc *d = NULL;
 	struct irq_controller *ic = NULL;
+	unsigned long flags = 0;
+
+	/* same reason as irq_suspend() */
+	local_irq_save(flags);
+
+	/* the interrupted handler never returned, so its flag is still set */
+	thiscpu->in_interrupt = false;
 
 	list_for_each_entry(ic, &__controllers, node) {
 		if (ic->ops->irq_controller_resume)
@@ -687,12 +700,33 @@ static int irq_resume(void *data)
 	}
 
 	rb_for_each_entry(d, __irq_rbroot, rbnode) {
-		if (d->controller->ops->irq_resume)
-			d->controller->ops->irq_resume(d);
+		if (!irq_is_enabled(d))
+			continue;
+
+		ic = d->controller;
+
+		/*
+		 * The reset wipes the per-irq routing and trigger as well, so
+		 * program them again. A per-cpu desc belongs to its own cpu
+		 * and is programmed there when that cpu registers it.
+		 */
+		if (!IRQ_IS_PERCPU(ic, d)) {
+			if (ic->ops->irq_set_affinity)
+				ic->ops->irq_set_affinity(d, d->affinity, false);
+
+			if (ic->ops->irq_set_type)
+				ic->ops->irq_set_type(d, d->flags & IRQ_TYPE_MASK);
+		}
+
+		if (ic->ops->irq_enable)
+			ic->ops->irq_enable(d);
 	}
+
+	local_irq_restore(flags);
 
 	return 0;
 }
+
 DECLARE_POWER_ARCH(irq, irq_suspend, irq_resume, NULL);
 
 /*

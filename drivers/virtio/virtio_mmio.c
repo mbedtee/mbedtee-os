@@ -24,6 +24,17 @@
 #include <kmalloc.h>
 #include <interrupt.h>
 #include <virtio.h>
+#include <power.h>
+
+/* every device the transport bound, re-armed from here after a resume */
+static LIST_HEAD(__virtio_devs);
+
+/* requests handed to a device and not completed yet, and the suspend flag */
+static struct atomic_num __virtio_inflight = ATOMIC_INIT(0);
+static struct atomic_num __virtio_frozen = ATOMIC_INIT(0);
+static DECLARE_DEFAULT_WAITQ(__virtio_idle);
+
+#define VIRTIO_DRAIN_TIMEOUT_USECS	10000000
 
 /* virtio-mmio registers */
 #define VIRTIO_MMIO_MAGIC_VALUE		    0x000
@@ -154,6 +165,50 @@ static inline void virtio_status_add(struct virtio_device *vdev, uint32_t bits)
 }
 
 /*
+ * Hand the ring to the device: the three addresses, the length and the ready
+ * bit. Called at setup and again after a reset; a queue that was written off
+ * stays off.
+ */
+static void virtqueue_program(struct virtqueue *vq)
+{
+	struct virtio_device *vdev = vq->vdev;
+	uint32_t avail = 0;
+
+	if (vq->failed)
+		return;
+
+	/* the device starts from index zero after a reset: rewind with it */
+	vq->avail->idx = 0;
+	vq->used->idx = 0;
+	vq->last_used = 0;
+	flush_cache(vq->raw, VIRTQ_AREA_SIZE);
+
+	virtio_write(vdev, VIRTIO_MMIO_QUEUE_SEL, vq->index);
+	virtio_write(vdev, VIRTIO_MMIO_QUEUE_NUM, vq->num);
+
+	if (vdev->legacy) {
+		virtio_write(vdev, VIRTIO_MMIO_GUEST_PAGE_SIZE,
+			VIRTQ_AREA_ALIGN);
+		virtio_write(vdev, VIRTIO_MMIO_QUEUE_ALIGN, VIRTQ_AREA_ALIGN);
+		virtio_write(vdev, VIRTIO_MMIO_QUEUE_PFN,
+			(uint32_t)(vq->pa >> VIRTQ_PFN_SHIFT));
+		return;
+	}
+
+	/* the device puts the available ring right behind the descriptors */
+	avail = VIRTQ_OFF_DESC + vq->num * sizeof(struct virtq_desc);
+
+	virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DESC_LOW,
+		VIRTIO_MMIO_QUEUE_DESC_HIGH, (uint64_t)vq->pa + VIRTQ_OFF_DESC);
+	virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DRIVER_LOW,
+		VIRTIO_MMIO_QUEUE_DRIVER_HIGH, (uint64_t)vq->pa + avail);
+	virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DEVICE_LOW,
+		VIRTIO_MMIO_QUEUE_DEVICE_HIGH, (uint64_t)vq->pa + VIRTQ_OFF_USED);
+
+	virtio_write(vdev, VIRTIO_MMIO_QUEUE_READY, 1);
+}
+
+/*
  * The used index is the only thing read back, and the area is cacheable, so
  * the device view is refreshed explicitly.
  */
@@ -171,6 +226,12 @@ static void virtqueue_irq(void *data)
 
 	/* the completion is in the used ring, the caller looks at it there */
 	wakeup(&vq->wq);
+}
+
+/* the request this queue waits for is over */
+static inline bool virtqueue_settled(struct virtqueue *vq)
+{
+	return virtqueue_done(vq);
 }
 
 /*
@@ -279,7 +340,7 @@ struct virtio_device *virtio_mmio_probe(struct device_node *dn,
 	int ret = 0;
 
 	/* a device with no queue would never raise the line */
-	if (nr_queues == 0)
+	if (nr_queues == 0 || nr_queues > VIRTIO_MAX_QUEUES)
 		return NULL;
 
 	vdev = kzalloc(sizeof(struct virtio_device));
@@ -332,6 +393,9 @@ struct virtio_device *virtio_mmio_probe(struct device_node *dn,
 
 	vdev->irq = ret;
 
+	/* what the driver set up, replayed when the device is re-armed */
+	list_add_tail(&vdev->node, &__virtio_devs);
+
 	return vdev;
 
 err_controller:
@@ -352,6 +416,9 @@ void virtio_mmio_free(struct virtio_device *vdev)
 {
 	if (!vdev)
 		return;
+
+	/* a device that is gone must not be re-armed on the next resume */
+	list_del(&vdev->node);
 
 	/*
 	 * The queues have to be gone by now: a child that outlives its
@@ -405,6 +472,7 @@ int virtqueue_setup(struct virtqueue *vq, struct virtio_device *vdev,
 	vq->vdev = vdev;
 	vq->index = index;
 	vq->num = num;
+	vq->failed = false;
 	waitqueue_init(&vq->wq);
 
 	virtio_write(vdev, VIRTIO_MMIO_QUEUE_SEL, index);
@@ -448,7 +516,6 @@ int virtqueue_setup(struct virtqueue *vq, struct virtio_device *vdev,
 	 * write back of one alias then overwrites what the device put there
 	 * through the other.
 	 */
-	virtio_write(vdev, VIRTIO_MMIO_QUEUE_NUM, num);
 
 	if (vdev->legacy) {
 		/*
@@ -461,27 +528,12 @@ int virtqueue_setup(struct virtqueue *vq, struct virtio_device *vdev,
 			ret = -ENOTSUP;
 			goto err_area;
 		}
-
-		virtio_write(vdev, VIRTIO_MMIO_GUEST_PAGE_SIZE,
-			VIRTQ_AREA_ALIGN);
-		virtio_write(vdev, VIRTIO_MMIO_QUEUE_ALIGN, VIRTQ_AREA_ALIGN);
-		virtio_write(vdev, VIRTIO_MMIO_QUEUE_PFN,
-			(uint32_t)(vq->pa >> VIRTQ_PFN_SHIFT));
-	} else {
-		virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DESC_LOW,
-			VIRTIO_MMIO_QUEUE_DESC_HIGH,
-			(uint64_t)vq->pa + VIRTQ_OFF_DESC);
-		virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DRIVER_LOW,
-			VIRTIO_MMIO_QUEUE_DRIVER_HIGH,
-			(uint64_t)vq->pa + avail);
-		virtio_write_pa(vdev, VIRTIO_MMIO_QUEUE_DEVICE_LOW,
-			VIRTIO_MMIO_QUEUE_DEVICE_HIGH,
-			(uint64_t)vq->pa + VIRTQ_OFF_USED);
-
-		virtio_write(vdev, VIRTIO_MMIO_QUEUE_READY, 1);
 	}
 
-	vq->last_used = 0;
+	virtqueue_program(vq);
+
+	/* the transport hands this ring back to the device on resume */
+	vdev->vqs[index] = vq;
 
 	/*
 	 * The wait has to be in place before the device may run the queue, and
@@ -517,6 +569,10 @@ void virtqueue_free(struct virtqueue *vq)
 		irq_unregister(vq->irq);
 		vq->irq = 0;
 	}
+
+	/* the ring goes away, so the transport must not program it again */
+	if (vdev && vq->index < vdev->nr_queues && vdev->vqs[vq->index] == vq)
+		vdev->vqs[vq->index] = NULL;
 
 	/*
 	 * The ring goes away, so the device has to be taken off it first: one
@@ -557,6 +613,18 @@ int virtqueue_kick(struct virtqueue *vq, unsigned int ndesc)
 	if (!vq->vdev->ready)
 		return -ENODEV;
 
+	/*
+	 * Count first, then look at the flag: the suspend sets the flag and
+	 * then counts, so whichever runs second sees the other.
+	 */
+	atomic_inc(&__virtio_inflight);
+
+	/* the machine is going down: refuse rather than lose the request */
+	if (atomic_read(&__virtio_frozen) != 0) {
+		atomic_dec(&__virtio_inflight);
+		return -EBUSY;
+	}
+
 	/* publish the descriptors, then the available entry */
 	vq->avail->ring[vq->avail->idx % vq->num] = 0;
 	flush_cache(vq->desc, sizeof(struct virtq_desc) * ndesc);
@@ -577,7 +645,7 @@ int virtqueue_kick(struct virtqueue *vq, unsigned int ndesc)
 	 * again, so the wait is repeated before the ring is written off.
 	 */
 	for (tries = 0; tries < VIRTQ_TIMEOUT_TRIES; tries++) {
-		ret = wait_event_timeout(&vq->wq, virtqueue_done(vq),
+		ret = wait_event_timeout(&vq->wq, virtqueue_settled(vq),
 				VIRTQ_TIMEOUT_USECS);
 		if (ret != 0)
 			break;
@@ -589,10 +657,17 @@ int virtqueue_kick(struct virtqueue *vq, unsigned int ndesc)
 	if (ret == 0) {
 		vq->failed = true;
 		EMSG("%s: request timed out\n", vq->vdev->name);
+
+		if (atomic_dec_return(&__virtio_inflight) == 0)
+			wakeup(&__virtio_idle);
+
 		return -ETIMEDOUT;
 	}
 
 	vq->last_used = vq->used->idx;
+
+	if (atomic_dec_return(&__virtio_inflight) == 0)
+		wakeup(&__virtio_idle);
 
 	return 0;
 }
@@ -637,3 +712,91 @@ uint32_t virtio_config_read(struct virtio_device *vdev, unsigned int off)
 
 	return virtio_read(vdev, VIRTIO_MMIO_CONFIG + off);
 }
+
+/*
+ * The walk runs with the IRQs off in this thread and past the point where
+ * the peers were parked, so a request in flight may never be completed (its
+ * interrupt can no longer be taken). Give it a window to finish anyway and go
+ * on afterwards: the devices are reset either way, the count is only what
+ * tells whether the suspend cost somebody a request.
+ */
+static void virtio_io_freeze(void)
+{
+	int left = 0;
+
+	atomic_set(&__virtio_frozen, 1);
+
+	left = atomic_read(&__virtio_inflight);
+	IMSG("virtio: freeze, %d request(s) in flight\n", left);
+
+	if (left != 0) {
+		wait_event_timeout(&__virtio_idle,
+				atomic_read(&__virtio_inflight) == 0,
+				VIRTIO_DRAIN_TIMEOUT_USECS);
+
+		left = atomic_read(&__virtio_inflight);
+		if (left != 0)
+			EMSG("virtio: %d request(s) still in flight\n", left);
+		else
+			IMSG("virtio: drained\n");
+	}
+}
+
+static void virtio_io_thaw(void)
+{
+	atomic_set(&__virtio_frozen, 0);
+}
+
+/*
+ * The transport knows how a device is programmed, so the whole of virtio
+ * rides the suspend here and no driver has to know about the reset.
+ *
+ * The drain below waits on a queue, so this has to run while the caller is
+ * still a live entity: it is declared after the scheduler in .power, which
+ * makes it the first of the two on the way down.
+ */
+static int virtio_suspend(void *data)
+{
+	struct virtio_device *vdev = NULL;
+
+	/* nothing may be in a ring before the devices are put back in reset */
+	virtio_io_freeze();
+
+	list_for_each_entry(vdev, &__virtio_devs, node) {
+		vdev->ready = false;
+		virtio_write(vdev, VIRTIO_MMIO_STATUS, 0);
+	}
+
+	return 0;
+}
+
+/* the device answers in its reset state: negotiate and re-arm it from DRAM */
+static int virtio_resume(void *data)
+{
+	struct virtio_device *vdev = NULL;
+	unsigned int i = 0;
+
+	list_for_each_entry(vdev, &__virtio_devs, node) {
+		vdev->ready = false;
+
+		if (virtio_negotiate(vdev, vdev->features) != 0) {
+			EMSG("virtio %s: came back unusable\n", vdev->name);
+			virtio_mmio_fail(vdev);
+			continue;
+		}
+
+		for (i = 0; i < vdev->nr_queues; i++) {
+			if (vdev->vqs[i])
+				virtqueue_program(vdev->vqs[i]);
+		}
+
+		virtio_ready(vdev);
+	}
+
+	/* the devices answer again */
+	virtio_io_thaw();
+
+	return 0;
+}
+
+DECLARE_POWER(virtio, virtio_suspend, virtio_resume, NULL);

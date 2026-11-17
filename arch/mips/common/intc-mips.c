@@ -104,9 +104,6 @@ static const struct irq_controller_ops mips_irq_ops = {
 	.irq_enable = mips_irq_enable,
 	.irq_disable = mips_irq_disable,
 
-	.irq_suspend = mips_irq_disable,
-	.irq_resume = mips_irq_enable,
-
 	.irq_send = mips_softint_raise,
 };
 

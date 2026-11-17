@@ -105,9 +105,6 @@ struct irq_controller_ops {
 
 	void (*irq_send)(struct irq_desc *desc, unsigned int cpu);
 
-	void (*irq_suspend)(struct irq_desc *desc);
-	void (*irq_resume)(struct irq_desc *desc);
-
 	void (*irq_controller_suspend)(struct irq_controller *controller);
 	void (*irq_controller_resume)(struct irq_controller *controller);
 };

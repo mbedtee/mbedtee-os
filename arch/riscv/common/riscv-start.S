@@ -137,6 +137,15 @@ check_set_s_mode_delege:
 	csrw sip, zero
 	csrw sstatus, zero
 
+	/*
+	 * a warm boot re-enters here with the satp of the previous life still
+	 * in force: run on physical addresses until _mmu_init() sets it again
+	 */
+#if defined(CONFIG_MMU)
+	csrw satp, zero
+	sfence.vma
+#endif
+
 	/* except the ecall from s-mode */
 	csr_write mtvec, medeleg, -1 & (~(1 << 9))
 	csr_write mtvec, mideleg, -1

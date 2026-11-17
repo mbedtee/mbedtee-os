@@ -17,12 +17,14 @@
 
 #include "uart_imx.h"
 
-static void imx_putc(struct uart_port *p, const char c)
+static bool imx_putc(struct uart_port *p, const char c)
 {
-	while (ioread32(p->membase + IMX_UTS) & IMX_UTS_TXFULL)
-		;
+	if (ioread32(p->membase + IMX_UTS) & IMX_UTS_TXFULL)
+		return false;
 
 	iowrite32(c, p->membase + IMX_TX);
+
+	return true;
 }
 
 static int imx_getc(struct uart_port *p)
@@ -56,8 +58,6 @@ static void imx_disable(struct uart_port *p)
 	iowrite32(0, p->membase + IMX_UCR3);
 	iowrite32(0, p->membase + IMX_UCR4);
 	iowrite32(0, p->membase + IMX_UFCR);
-
-	irq_unregister(p->irq);
 
 	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
@@ -106,11 +106,9 @@ static void imx_setup(struct uart_port *p)
 	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
-static void imx_attach(struct uart_port *p)
+static void imx_enable(struct uart_port *p)
 {
 	imx_setup(p);
-
-	p->irq = irq_register(p->dn, (void *)imx_irq_handler, p);
 
 	/*
 	 * Enable RX and RX interrupt
@@ -120,14 +118,25 @@ static void imx_attach(struct uart_port *p)
 	iowrite32(IMX_UCR4_OREN | IMX_UCR4_DREN, p->membase + IMX_UCR4);
 }
 
+static void imx_attach(struct uart_port *p)
+{
+	imx_enable(p);
+
+	p->irq = irq_register(p->dn, (void *)imx_irq_handler, p);
+}
+
 static void imx_detach(struct uart_port *p)
 {
 	imx_disable(p);
+
+	irq_unregister(p->irq);
 }
 
 static const struct uart_ops imx_port_ops = {
 	.putc = imx_putc,
 	.getc = imx_getc,
+	.enable = imx_enable,
+	.disable = imx_disable,
 	.attach = imx_attach,
 	.detach = imx_detach,
 };

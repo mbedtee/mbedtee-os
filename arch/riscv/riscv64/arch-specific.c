@@ -15,12 +15,9 @@
 
 void arch_specific_init(void)
 {
-	int cpu = 0;
-
 	if (percpu_id() == 0) {
-		/* up the other CPUs */
-		for_each_possible_cpu(cpu)
-			cpu_up(cpu, -1);
+		/* up the other CPUs, and record that the TEE owns them */
+		cpu_up_all();
 	}
 
 	riscv_pmp_init();

@@ -24,6 +24,12 @@ extern "C" {
 void console_init(void);
 void console_puts(const char *str, size_t cnt);
 
+/*
+ * The hardware may have been reset: bring it back before the first message of
+ * a resume, which is earlier than the device walk reaches the port.
+ */
+void console_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

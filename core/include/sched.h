@@ -118,6 +118,12 @@ bool sched_ready(pid_t id);
  */
 void sched_bind(pid_t id, int cpu);
 
+/*
+ * Hand the calling interrupt's frame over to @id and enter it; the caller
+ * does not continue. Interrupt context only.
+ */
+int sched_switch_to(pid_t id);
+
 /* user-space thread exits itself via syscall */
 void sched_exit(struct thread_ctx *regs);
 

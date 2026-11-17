@@ -51,6 +51,10 @@ static int cci_enable(void *data)
 	struct device_node *dn = ccidn;
 	void *base = NULL;
 
+	/* nothing to re-enable without a CCI */
+	if (!dn)
+		return 0;
+
 	IMSG("init %s\n", dn->id.compat);
 
 	for_each_matching_child_of_node(dn, child, &cci_slave_if) {

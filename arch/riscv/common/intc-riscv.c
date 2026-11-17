@@ -37,7 +37,10 @@
 
 struct riscv_desc {
 	bool sswi_exist;
+	/* the window this cpu programs, NULL when only M-mode can reach it */
 	void *base;
+	/* the physical base of that window, what the M-mode ecall takes */
+	unsigned long pa;
 };
 
 static void riscv_irq_disable(struct irq_desc *desc)
@@ -83,7 +86,7 @@ static void riscv_softint_raise(struct irq_desc *d,
 	if (!IS_ENABLED(CONFIG_RISCV_S_MODE) || (intc->sswi_exist))
 		iowrite32(1, (int *)intc->base + hartid);
 	else
-		ecall(ECALL_SENDIPI, hartid, 0, (long)intc->base);
+		ecall(ECALL_SENDIPI, hartid, 0, intc->pa);
 }
 
 static const struct irq_controller_ops riscv_irq_ops = {
@@ -91,9 +94,6 @@ static const struct irq_controller_ops riscv_irq_ops = {
 
 	.irq_enable = riscv_irq_enable,
 	.irq_disable = riscv_irq_disable,
-
-	.irq_suspend = riscv_irq_disable,
-	.irq_resume = riscv_irq_enable,
 
 	.irq_send = riscv_softint_raise,
 };
@@ -104,11 +104,10 @@ static const struct irq_controller_ops riscv_irq_ops = {
 static void __init riscv_intc_init(struct device_node *dn)
 {
 	int regidx = 0;
-	unsigned long base_addr = 0;
 	struct riscv_desc *d = NULL;
 	struct irq_controller *ic = NULL;
 
-	d = kmalloc(sizeof(*d));
+	d = kzalloc(sizeof(*d));
 	if (!d)
 		return;
 
@@ -122,8 +121,8 @@ static void __init riscv_intc_init(struct device_node *dn)
 		/* get the mswi base for S-Mode forwarding the swi to M-Mode */
 		if (!d->sswi_exist) {
 			iounmap(d->base);
-			of_parse_io_resource(dn, 0, &base_addr, NULL);
-			d->base = (void *)base_addr;
+			d->base = NULL;
+			of_parse_io_resource(dn, 0, &d->pa, NULL);
 		}
 
 		IMSG("sswi_exist: %d\n", d->sswi_exist);
@@ -138,7 +137,7 @@ static void __init riscv_intc_init(struct device_node *dn)
 	 * provides one SGI source for softint framework
 	 * if the imsic present, imsic provides the SGI instead clint.
 	 */
-	if (!of_find_compatible_node(NULL, "riscv,imsic") && d->base)
+	if (!of_find_compatible_node(NULL, "riscv,imsic") && (d->base || d->pa))
 		softint_init(ic, &(unsigned int){RISCV_SOFTINT_SOURCE}, 1);
 }
 IRQ_CONTROLLER(riscv, "riscv,aclint", riscv_intc_init);
@@ -150,59 +149,20 @@ IRQ_CONTROLLER(riscv, "riscv,aclint", riscv_intc_init);
  */
 extern unsigned long __plicsw;
 
-static const struct irq_controller_ops plicsw_irq_ops = {
-	.name = "andestech,plicsw",
-
-	.irq_enable = riscv_irq_enable,
-	.irq_disable = riscv_irq_disable,
-
-	.irq_suspend = riscv_irq_disable,
-	.irq_resume = riscv_irq_enable,
-
-	.irq_send = riscv_softint_raise,
-};
-
 /*
- * Initialize Andes PLICSW as the software interrupt controller.
+ * Configure PLICSW for each hart:
+ * - Use source (hartid+1) as the IPI source for each hart
+ * - Set priority = 1 so it exceeds the threshold
+ * - Enable only source (hartid+1) for context hartid
+ * - Set threshold = 0 to accept all priorities > 0
  *
- * PLICSW uses a PLIC-like register layout. Each hart is assigned
- * a dedicated IRQ source (hartid+1). The M-mode handler uses
- * pending/claim/complete registers instead of ACLINT MSWI.
+ * A reset clears all of it, so the resume path runs this again.
  */
-static void __init plicsw_intc_init(struct device_node *dn)
+static void plicsw_setup(void *base)
 {
 	int cpu = 0;
 	unsigned long hartid = 0;
-	unsigned long base_addr = 0;
-	struct riscv_desc *d = NULL;
-	struct irq_controller *ic = NULL;
-	void *base = NULL;
 
-	d = kmalloc(sizeof(*d));
-	if (!d)
-		return;
-
-	/*
-	 * Map only the region we need: up to threshold registers.
-	 * Actual size: THRESHOLD_BASE + STRIDE * NR_CPUS = ~0x204000
-	 * DTS declares full 0x400000 matching QEMU MMIO, but we
-	 * only access up to the threshold + claim/complete registers.
-	 */
-	of_parse_io_resource(dn, 0, &base_addr, NULL);
-	base = iomap(base_addr, PLICSW_THRESHOLD_BASE +
-		PLICSW_THRESHOLD_STRIDE * CONFIG_NR_CPUS);
-	if (!base) {
-		kfree(d);
-		return;
-	}
-
-	/*
-	 * Configure PLICSW for each hart:
-	 * - Use source (hartid+1) as the IPI source for each hart
-	 * - Set priority = 1 so it exceeds the threshold
-	 * - Enable only source (hartid+1) for context hartid
-	 * - Set threshold = 0 to accept all priorities > 0
-	 */
 	for_each_possible_cpu(cpu) {
 		hartid = hartid_of(cpu);
 
@@ -218,23 +178,73 @@ static void __init plicsw_intc_init(struct device_node *dn)
 		iowrite32(0, (char *)base + PLICSW_THRESHOLD_BASE +
 			hartid * PLICSW_THRESHOLD_STRIDE);
 	}
+}
 
-	iounmap(base);
+static void plicsw_resume(struct irq_controller *ic)
+{
+	struct riscv_desc *d = ic->data;
 
-	/* Physical base already parsed above for iomap */
-	d->base = (void *)base_addr;
+	plicsw_setup(d->base);
+}
+
+static const struct irq_controller_ops plicsw_irq_ops = {
+	.name = "andestech,plicsw",
+
+	.irq_enable = riscv_irq_enable,
+	.irq_disable = riscv_irq_disable,
+
+	.irq_send = riscv_softint_raise,
+
+	.irq_controller_resume = plicsw_resume,
+};
+
+/*
+ * Initialize Andes PLICSW as the software interrupt controller.
+ *
+ * PLICSW uses a PLIC-like register layout. Each hart is assigned
+ * a dedicated IRQ source (hartid+1). The M-mode handler uses
+ * pending/claim/complete registers instead of ACLINT MSWI.
+ */
+static void __init plicsw_intc_init(struct device_node *dn)
+{
+	struct riscv_desc *d = NULL;
+	struct irq_controller *ic = NULL;
+	void *base = NULL;
+
+	d = kmalloc(sizeof(*d));
+	if (!d)
+		return;
+
+	/*
+	 * Map only the region we need: up to threshold registers.
+	 * Actual size: THRESHOLD_BASE + STRIDE * NR_CPUS = ~0x204000
+	 * DTS declares full 0x400000 matching QEMU MMIO, but we
+	 * only access up to the threshold + claim/complete registers.
+	 */
+	of_parse_io_resource(dn, 0, &d->pa, NULL);
+	base = iomap(d->pa, PLICSW_THRESHOLD_BASE +
+		PLICSW_THRESHOLD_STRIDE * CONFIG_NR_CPUS);
+	if (!base) {
+		kfree(d);
+		return;
+	}
+
+	plicsw_setup(base);
+
+	/* the window stays mapped, a resume programs the registers again */
+	d->base = base;
 	d->sswi_exist = false;
 
 	/* Tell M-mode to use PLICSW protocol */
 	__plicsw = 1;
 
-	IMSG("plicsw @ 0x%lx\n", base_addr);
+	IMSG("plicsw @ 0x%lx\n", d->pa);
 
 	ic = irq_create_percpu_controller(dn, 16, &plicsw_irq_ops, d);
 
 	irq_set_root_handler(riscv_irq_handler);
 
-	if (!of_find_compatible_node(NULL, "riscv,imsic") && d->base)
+	if (!of_find_compatible_node(NULL, "riscv,imsic") && (d->base || d->pa))
 		softint_init(ic, &(unsigned int){RISCV_SOFTINT_SOURCE}, 1);
 }
 IRQ_CONTROLLER(plicsw, "andestech,plicsw", plicsw_intc_init);

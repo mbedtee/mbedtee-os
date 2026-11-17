@@ -53,12 +53,14 @@ static int u16550a_ioread(struct uart_port *p, int offset)
 	return val;
 }
 
-static void u16550a_putc(struct uart_port *p, const char c)
+static bool u16550a_putc(struct uart_port *p, const char c)
 {
-	while (!(u16550a_ioread(p, UART_LSR) & UART_LSR_THRE))
-		;
+	if ((u16550a_ioread(p, UART_LSR) & UART_LSR_THRE) == 0)
+		return false;
 
 	u16550a_iowrite(p, UART_TX, c);
+
+	return true;
 }
 
 static int u16550a_getc(struct uart_port *p)
@@ -81,8 +83,6 @@ static void u16550a_irq_handler(struct uart_port *p)
 static void u16550a_disable(struct uart_port *p)
 {
 	u16550a_iowrite(p, UART_IER, 0);
-
-	irq_unregister(p->irq);
 
 	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
@@ -120,24 +120,33 @@ static void u16550a_setup(struct uart_port *p)
 	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
-static void u16550a_attach(struct uart_port *p)
+static void u16550a_enable(struct uart_port *p)
 {
 	u16550a_setup(p);
-
-	p->irq = irq_register(p->dn, (void *)u16550a_irq_handler, p);
 
 	/* set interrupt enable reg */
 	u16550a_iowrite(p, UART_IER, 1);
 }
 
+static void u16550a_attach(struct uart_port *p)
+{
+	u16550a_enable(p);
+
+	p->irq = irq_register(p->dn, (void *)u16550a_irq_handler, p);
+}
+
 static void u16550a_detach(struct uart_port *p)
 {
 	u16550a_disable(p);
+
+	irq_unregister(p->irq);
 }
 
 static const struct uart_ops u16550a_port_ops = {
 	.putc = u16550a_putc,
 	.getc = u16550a_getc,
+	.enable = u16550a_enable,
+	.disable = u16550a_disable,
 	.attach = u16550a_attach,
 	.detach = u16550a_detach,
 };

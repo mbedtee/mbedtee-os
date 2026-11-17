@@ -17,12 +17,14 @@
 
 #include "uart_cdns.h"
 
-static void cdns_putc(struct uart_port *p, const char c)
+static bool cdns_putc(struct uart_port *p, const char c)
 {
-	while (ioread32(p->membase + CDNS_SR) & CDNS_SR_TXFULL)
-		;
+	if (ioread32(p->membase + CDNS_SR) & CDNS_SR_TXFULL)
+		return false;
 
 	iowrite32(c, p->membase + CDNS_FIFO);
+
+	return true;
 }
 
 static int cdns_getc(struct uart_port *p)
@@ -55,8 +57,6 @@ static void cdns_disable(struct uart_port *p)
 	 */
 	iowrite32(0, p->membase + CDNS_IER);
 	iowrite32(0, p->membase + CDNS_CR);
-
-	irq_unregister(p->irq);
 
 	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
@@ -109,11 +109,9 @@ static void cdns_setup(struct uart_port *p)
 
 }
 
-static void cdns_attach(struct uart_port *p)
+static void cdns_enable(struct uart_port *p)
 {
 	cdns_setup(p);
-
-	p->irq = irq_register(p->dn, (void *)cdns_irq_handler, p);
 
 	/*
 	 * Enable RX and RX interrupt
@@ -125,14 +123,25 @@ static void cdns_attach(struct uart_port *p)
 			p->membase + CDNS_IER);
 }
 
+static void cdns_attach(struct uart_port *p)
+{
+	cdns_enable(p);
+
+	p->irq = irq_register(p->dn, (void *)cdns_irq_handler, p);
+}
+
 static void cdns_detach(struct uart_port *p)
 {
 	cdns_disable(p);
+
+	irq_unregister(p->irq);
 }
 
 static const struct uart_ops cdns_port_ops = {
 	.putc = cdns_putc,
 	.getc = cdns_getc,
+	.enable = cdns_enable,
+	.disable = cdns_disable,
 	.attach = cdns_attach,
 	.detach = cdns_detach,
 };

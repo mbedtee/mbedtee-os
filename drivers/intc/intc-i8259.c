@@ -138,9 +138,6 @@ static const struct irq_controller_ops i8259_ops = {
 	.irq_enable = i8259_irq_enable,
 	.irq_disable = i8259_irq_disable,
 
-	.irq_resume = i8259_irq_enable,
-	.irq_suspend = i8259_irq_disable,
-
 	.irq_controller_resume = i8259_resume,
 };
 

@@ -69,11 +69,19 @@ static void xlnx_intc_setup(struct xlnx_intc_desc *intc)
 	iowrite32(3, intc->base + R_MER);
 }
 
+/* A reset drops the master enable, the irq core re-enables the sources after */
+static void xlnx_intc_resume(struct irq_controller *ic)
+{
+	xlnx_intc_setup(ic->data);
+}
+
 static const struct irq_controller_ops __xlnx_intc_ops = {
 	.name = "xlnx,xps-intc",
 
 	.irq_enable	= xlnx_intc_enable,
 	.irq_disable = xlnx_intc_disable,
+
+	.irq_controller_resume = xlnx_intc_resume,
 };
 
 static void __init xlnx_intc_init(struct device_node *dn)

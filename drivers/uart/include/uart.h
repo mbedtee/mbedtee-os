@@ -11,6 +11,7 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <interrupt.h>
 #include <workqueue.h>
@@ -29,6 +30,8 @@ struct uart_port {
 	struct spinlock tx_lock;
 	struct spinlock rx_lock;
 	unsigned int rd, wr;
+	/* set by the core while the port is suspended: transmit is dropped */
+	bool suspended;
 	void *membase;
 	unsigned long iobase;
 	size_t iosize;
@@ -41,10 +44,14 @@ struct uart_port {
 };
 
 struct uart_ops {
-	/* send one char, wait until the TX FIFO has room for it */
-	void (*putc)(struct uart_port *p, const char c);
+	/* queue one char, false when the FIFO has no room for it */
+	bool (*putc)(struct uart_port *p, const char c);
 	/* take one char from the RX FIFO, -1 if there is none */
 	int (*getc)(struct uart_port *p);
+	/* power state: program or stop the hardware, the port stays registered */
+	void (*enable)(struct uart_port *p);
+	void (*disable)(struct uart_port *p);
+	/* lifetime: enable/disable and own the irq registration */
 	void (*attach)(struct uart_port *p);
 	void (*detach)(struct uart_port *p);
 };
@@ -58,6 +65,7 @@ struct uart_ops {
  */
 void uart_early_init(void);
 void uart_early_puts(const char *str, size_t cnt);
+void uart_early_resume(void);
 
 int uart_register(struct uart_port *p);
 void uart_unregister(struct uart_port *p);

@@ -45,9 +45,6 @@ static const struct irq_controller_ops __intc_soc_ops = {
 
 	.irq_enable	= intc_soc_enable,
 	.irq_disable = intc_soc_disable,
-
-	.irq_resume = intc_soc_enable,
-	.irq_suspend = intc_soc_disable,
 };
 
 static void intc_soc_handler(void *data)

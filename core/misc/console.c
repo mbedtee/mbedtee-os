@@ -27,6 +27,11 @@ void console_puts(const char *str, size_t cnt)
 	uart_early_puts(str, cnt);
 }
 
+void console_resume(void)
+{
+	uart_early_resume();
+}
+
 #else
 
 void console_init(void)
@@ -34,6 +39,10 @@ void console_init(void)
 }
 
 void console_puts(const char *str, size_t cnt)
+{
+}
+
+void console_resume(void)
 {
 }
 

@@ -12,12 +12,16 @@ extern "C" {
 #endif
 
 #include <wait.h>
+#include <list.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
 struct device_node;
 struct irq_controller;
+
+/* the queues one device may hand to the transport */
+#define VIRTIO_MAX_QUEUES		4
 
 /* the device IDs a driver here speaks */
 #define VIRTIO_ID_BLOCK			2
@@ -75,6 +79,10 @@ struct virtio_device {
 	struct irq_controller *ic;
 	unsigned int irq;	/* that line, as the core knows it */
 	unsigned int nr_queues;
+
+	/* what the driver set up, replayed after the reset of a suspend */
+	struct virtqueue *vqs[VIRTIO_MAX_QUEUES];
+	struct list_head node;	/* the transport's registry */
 };
 
 struct virtqueue {

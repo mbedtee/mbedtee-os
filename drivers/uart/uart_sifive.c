@@ -53,12 +53,14 @@ static int uart_sifive_ioread(struct uart_port *p, int offset)
 	return val;
 }
 
-static void uart_sifive_putc(struct uart_port *p, const char c)
+static bool uart_sifive_putc(struct uart_port *p, const char c)
 {
-	while (uart_sifive_ioread(p, UART_TXFIFO) & UART_TXFULL)
-		;
+	if (uart_sifive_ioread(p, UART_TXFIFO) & UART_TXFULL)
+		return false;
 
 	uart_sifive_iowrite(p, UART_TXFIFO, c);
+
+	return true;
 }
 
 static int uart_sifive_getc(struct uart_port *p)
@@ -89,8 +91,6 @@ static void uart_sifive_irq_handler(struct uart_port *p)
 static void uart_sifive_disable(struct uart_port *p)
 {
 	uart_sifive_iowrite(p, UART_IE, 0);
-
-	irq_unregister(p->irq);
 
 	uart_rx_poll(p);
 	wakeup(&p->wait_queue);
@@ -138,11 +138,9 @@ static void uart_sifive_setup(struct uart_port *p)
 	spin_unlock_irqrestore(&p->tx_lock, flags);
 }
 
-static void uart_sifive_attach(struct uart_port *p)
+static void uart_sifive_enable(struct uart_port *p)
 {
 	uart_sifive_setup(p);
-
-	p->irq = irq_register(p->dn, (void *)uart_sifive_irq_handler, p);
 
 	/*
 	 * Enable RX and RX interrupt
@@ -151,14 +149,25 @@ static void uart_sifive_attach(struct uart_port *p)
 	uart_sifive_iowrite(p, UART_IE, UART_IERX);
 }
 
+static void uart_sifive_attach(struct uart_port *p)
+{
+	uart_sifive_enable(p);
+
+	p->irq = irq_register(p->dn, (void *)uart_sifive_irq_handler, p);
+}
+
 static void uart_sifive_detach(struct uart_port *p)
 {
 	uart_sifive_disable(p);
+
+	irq_unregister(p->irq);
 }
 
 static const struct uart_ops uart_sifive_port_ops = {
 	.putc = uart_sifive_putc,
 	.getc = uart_sifive_getc,
+	.enable = uart_sifive_enable,
+	.disable = uart_sifive_disable,
 	.attach = uart_sifive_attach,
 	.detach = uart_sifive_detach,
 };

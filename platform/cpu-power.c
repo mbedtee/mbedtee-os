@@ -15,6 +15,7 @@
 #include <delay.h>
 #include <timer.h>
 #include <thread.h>
+#include <tevent.h>
 #include <driver.h>
 #include <kthread.h>
 #include <cacheops.h>
@@ -35,9 +36,22 @@ static SPIN_LOCK(onlock);
 static struct cpu_pm_ops pm_ops = {NULL};
 unsigned long secondary_entry;
 
+/*
+ * Set when the TEE brought the secondaries up; a REE-owned platform keeps it
+ * 0 and does the same through MBEDTEE_RPC_CPU_ON / KILL_SECONDARY.
+ */
+static int cpu_owned;
+
+/*
+ * 750 ms in half-millisecond steps, so a stuck cpu is reported before the
+ * deadline the REE itself waits (1 s on RISC-V, 5 s on arm64). A shorter
+ * step buys nothing: a tevent is never armed for less than half a
+ * millisecond.
+ */
 static void poll_cpu(unsigned int cpu)
 {
-	unsigned int intime = 15000, error = false;
+	unsigned int intime = 1500;
+	bool error = false;
 
 	do {
 		if (cpu_online(cpu))
@@ -48,7 +62,7 @@ static void poll_cpu(unsigned int cpu)
 			break;
 		}
 
-		usleep(50);
+		usleep(500);
 	} while (--intime != 0);
 
 	if (error)
@@ -69,7 +83,7 @@ static long __cpu_up(void *data)
 	if (pm_ops.cpu_up)
 		error = pm_ops.cpu_up(cpu);
 
-	if (error)
+	if (error != 0)
 		EMSG("CPU%d: PowerOn Error\n", cpu);
 	else
 		poll_cpu(cpu);
@@ -83,13 +97,13 @@ int cpu_up(unsigned int cpu, unsigned long pa)
 	unsigned long flags = 0;
 	struct sched_param p = {SCHED_PRIO_MAX};
 
+	if (INVALID_PM_CPU(cpu) || pa == 0)
+		return -EINVAL;
+
 	if (in_interrupt())
 		IMSG("Powering on CPU%d@0x%lx\n", cpu, pa);
 	else
 		IMSG("Powering on CPU%d\n", cpu);
-
-	if (INVALID_PM_CPU(cpu) || pa == 0)
-		return -EINVAL;
 
 	spin_lock_irqsave(&onlock, flags);
 
@@ -105,6 +119,12 @@ int cpu_up(unsigned int cpu, unsigned long pa)
 
 	spin_unlock_irqrestore(&onlock, flags);
 
+	/*
+	 * One hart is handed over at a time: the platform mailbox holds a single
+	 * id, and a second cpu_up() before the peer took the first would make
+	 * one of them time out. Both callers are serial - cpu_secondaries_up()
+	 * loops here, and the REE serializes its CPU_ON.
+	 */
 	if (in_interrupt()) {
 		tid = kthread_create_on(__cpu_up,
 				(void *)(intptr_t)cpu, 0, "cpu_up");
@@ -123,33 +143,85 @@ int cpu_up(unsigned int cpu, unsigned long pa)
 	return 0;
 }
 
+/* power every secondary up, on the cold boot and again after a resume */
+static void cpu_secondaries_up(void)
+{
+	int cpu = 0;
+	unsigned long flags = 0;
+
+	/* cpu_up() reads the percpu data, it must run with IRQs off */
+	local_irq_save(flags);
+
+	for_each_possible_cpu(cpu) {
+		if (INVALID_PM_CPU(cpu))
+			continue;
+
+		/*
+		 * A warm boot leaves the peers cold while DRAM still says they
+		 * run: clear the bookkeeping, or cpu_up() refuses them and
+		 * poll_cpu() does not wait for the handshake.
+		 */
+		cpu_affinity_clear(cpus_online, cpu);
+		cpu_clear_error(cpu);
+
+		cpu_up(cpu, -1);
+	}
+
+	local_irq_restore(flags);
+}
+
+void cpu_up_all(void)
+{
+	cpu_owned = 1;
+
+	cpu_secondaries_up();
+}
+
 void cpu_down(unsigned int cpu)
 {
 	unsigned int intime = 12000;
 	unsigned long flags = 0;
 
-	IMSG("Removing Power of CPU%d\n", cpu);
-
 	if (INVALID_PM_CPU(cpu))
 		return;
 
-	spin_lock_irqsave(&onlock, flags);
+	IMSG("Removing Power of CPU%d\n", cpu);
 
+	/* the peer clears its own online bit while it runs its teardown */
 	while (cpu_online(cpu) && --intime != 0)
 		udelay(50);
+
+	/* only the power op itself has to run under the lock */
+	spin_lock_irqsave(&onlock, flags);
 
 	if (pm_ops.cpu_down)
 		pm_ops.cpu_down(cpu);
 
-	IMSG("CPU%d Powered down\n", cpu);
-
 	spin_unlock_irqrestore(&onlock, flags);
+
+	IMSG("CPU%d Powered down\n", cpu);
 }
 
 /*
- * runs on the processor to be powered off
+ * A cpu that comes back after a die or a suspend starts a new life on the
+ * per-cpu data left in DRAM, so it must not think it is still inside the
+ * interrupt the previous life went down in. sched_save_curr() is the last
+ * reader of the frame, so only call this once the teardown has run.
  */
-void cpu_die(void)
+static void cpu_drop_int_flags(void)
+{
+	thiscpu->in_interrupt = false;
+	thiscpu->int_ctx = NULL;
+}
+
+/*
+ * Take this cpu out of the system, on the processor to be powered off.
+ *
+ * A hot-plug dies for good, so its shared irqs are handed to a live cpu
+ * first. A system suspend keeps them where they are: the whole SoC is going
+ * down and the controllers are re-initialised on the way back.
+ */
+static void cpu_halt(bool migrate_irqs)
 {
 	local_irq_disable();
 
@@ -158,9 +230,18 @@ void cpu_die(void)
 	sched_down();
 	worker_down();
 
-	irq_migrating();
+	if (migrate_irqs)
+		irq_migrating();
+
+	/*
+	 * the per-cpu workers quit on a peer, the other threads follow them;
+	 * their timeouts are still queued here, so they have to follow too
+	 */
 	sched_migrating();
 	tevent_migrating();/* shall be the last one */
+
+	/* sched_down() has saved the interrupted frame, nobody reads it now */
+	cpu_drop_int_flags();
 
 	flush_cache_louis();
 
@@ -179,6 +260,65 @@ void cpu_die(void)
 
 	while (1)
 		smp_mb();
+}
+
+void cpu_die(void)
+{
+	/* a hot-plug does not come back unless a cpu_up() brings it back */
+	cpu_halt(true);
+}
+
+/*
+ * runs on a secondary that the suspend thread parks: it dies like above,
+ * but the irqs stay, because the whole SoC is going down
+ */
+static void ipi_cpu_die(void *data, size_t size)
+{
+	cpu_halt(false);
+}
+
+/*
+ * Take the secondaries the TEE owns down before the SoC goes down.
+ * cpu_down() only waits for the peer to clear its own online bit, so
+ * somebody has to make it run the suspend teardown first.
+ */
+int cpu_power_suspend(void)
+{
+	int cpu = 0;
+	int ret = 0;
+
+	if (!cpu_owned)
+		return 0;
+
+	for_each_possible_cpu(cpu) {
+		if (INVALID_PM_CPU(cpu))
+			continue;
+
+		ret = ipi_call(ipi_cpu_die, cpu, NULL, 0);
+		if (ret != 0) {
+			/* it would go down with its threads and devices live */
+			EMSG("CPU%d: no park ipi, %d\n", cpu, ret);
+			continue;
+		}
+
+		cpu_down(cpu);
+	}
+
+	return 0;
+}
+
+/*
+ * The reset went through the secondaries as well: bring them back the same
+ * way the cold boot did.
+ */
+int cpu_power_resume(void)
+{
+	if (!cpu_owned)
+		return 0;
+
+	cpu_secondaries_up();
+
+	return 0;
 }
 
 void cpu_pm_register(const struct cpu_pm_ops *ops)

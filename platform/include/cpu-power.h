@@ -36,10 +36,26 @@ void cpu_die(void);
 void cpu_down(unsigned int cpu);
 int cpu_up(unsigned int cpu, unsigned long pa);
 
+/*
+ * Bring every secondary up: the cold boot and the warm boot both go through
+ * here. Calling it is what makes the TEE the owner of the CPUs.
+ */
+void cpu_up_all(void);
+
+/*
+ * Park the secondaries before the SoC goes down and power them up again on
+ * the way back; both are a no-op when a REE owns them.
+ */
+int cpu_power_suspend(void);
+int cpu_power_resume(void);
+
 #else
 
 #define cpu_down(...) do {} while (0)
 #define cpu_die(...) do {} while (0)
+static inline void cpu_up_all(void) {}
+static inline int cpu_power_suspend(void) { return 0; }
+static inline int cpu_power_resume(void) { return 0; }
 static inline int cpu_up(unsigned int cpu, unsigned long pa) {	return -1; }
 
 #endif

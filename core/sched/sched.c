@@ -603,6 +603,38 @@ bool sched_ready(pid_t id)
 }
 
 /*
+ * Hand the calling interrupt's frame over to @id and enter it
+ */
+int sched_switch_to(pid_t id)
+{
+	struct sched_priv *sp = sched_priv();
+	struct sched *s = NULL;
+	unsigned long flags = 0;
+
+	if (!sp->pc->int_ctx)
+		return -EINVAL;
+
+	s = sched_get_lock(id, &flags);
+	if (!s)
+		return -ESRCH;
+
+	if (s->sp != sp) {
+		sched_put_lock(s, flags);
+		return -EINVAL;
+	}
+
+	sched_enqueue(s);
+	__sched_exec_specified(sp, s, sp->pc->int_ctx);
+
+	/* the frame belongs to @s now: don't let a later wakeup steal it */
+	sp->pc->int_ctx = NULL;
+
+	sched_put_lock(s, flags);
+
+	return 0;
+}
+
+/*
  * Bind a just-created sched entity to a cpu,
  * the entity which is already running shall not
  * call this function any more.
@@ -1256,56 +1288,6 @@ int sched_getaffinity(pid_t id,
 	return 0;
 }
 
-/*
- * always executes on CPU 0
- */
-static int sched_power_suspend(void *data)
-{
-	struct sched_priv *sp = sched_priv();
-
-	/*
-	 * save the current sched context
-	 */
-	spin_lock(&sp->lock);
-	sched_record_curr(sp->curr);
-	sched_update_curr(sp, sp->curr);
-	sp->archops->switch_ctx(sp->curr, sp->curr, sp->pc->int_ctx);
-	if (sp->curr && (sp->curr->state == SCHED_RUNNING))
-		sp->curr->state = SCHED_READY;
-	sched_clear_current(sp);
-	sp->pc->int_ctx = NULL;
-	spin_unlock(&sp->lock);
-
-	return 0;
-}
-
-static int sched_power_resume(void *data)
-{
-	struct sched *s = NULL;
-	struct sched_gd *gd = data;
-	unsigned long flags = 0;
-	struct sched_priv *sp = sched_priv();
-
-	spin_lock_irqsave(&gd->lock, flags);
-
-	sp->lruntime = -1;
-	sched_clear_current(sp);
-	sp->stamp = read_cycles();
-
-	/*
-	 * re-init the stamp of each sched entity
-	 */
-	list_for_each_entry(s, &gd->sl, gd_node) {
-		s->stamp = sp->stamp;
-		s->lruntime = -1;
-		s->runtime = 0;
-	}
-
-	spin_unlock_irqrestore(&gd->lock, flags);
-
-	return 0;
-}
-
 static struct atomic_num sched_ipi_pending[CONFIG_NR_CPUS];
 
 static void sched_ipi_event(void)
@@ -1421,8 +1403,7 @@ void sched_cpu_online(void)
 }
 
 /*
- * For CPU Hot-Plug
- * save the current sched context
+ * Save the current sched context, for CPU hot-plug.
  */
 static inline void sched_save_curr(struct sched_priv *sp)
 {
@@ -1536,4 +1517,56 @@ void sched_down(void)
 	sched_tasklet_deinit(sp);
 	sched_arch_deinit(sp);
 }
+
+/*
+ * Park the current entity for good; sched_dequeue() leaves the IRQs off, so
+ * the callbacks behind this one are not preempted.
+ */
+static int sched_power_suspend(void *data)
+{
+	sched_dequeue(current->sched, SCHED_SUSPEND);
+	sched_clear_current(sched_priv());
+
+	return 0;
+}
+
+/*
+ * The CPU runs the boot code, not a thread: drop the stale current and
+ * restart the time accounting.
+ */
+static int sched_power_resume(void *data)
+{
+	struct sched *s = NULL;
+	struct sched_gd *gd = data;
+	struct sched_priv *sp = sched_priv();
+	unsigned long flags = 0;
+
+	local_irq_save(flags);
+
+	sched_clear_current(sp);
+
+	memset(sched_ipi_pending, 0, sizeof(sched_ipi_pending));
+
+	spin_lock(&gd->lock);
+
+	sp->lruntime = -1;
+	sp->stamp = read_cycles();
+	sp->stamp_reward = sp->stamp;
+
+	/*
+	 * re-init the stamp of each sched entity
+	 */
+	list_for_each_entry(s, &gd->sl, gd_node) {
+		s->stamp = sp->stamp;
+		s->lruntime = -1;
+		s->runtime = 0;
+	}
+
+	spin_unlock(&gd->lock);
+
+	local_irq_restore(flags);
+
+	return 0;
+}
+
 DECLARE_POWER(sched, sched_power_suspend, sched_power_resume, &__sched_gd);

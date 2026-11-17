@@ -846,9 +846,6 @@ static const struct irq_controller_ops gic_interrupt_ops = {
 
 	.irq_is_percpu = gic_is_percpu,
 
-	.irq_resume = gic_enable_int,
-	.irq_suspend = gic_disable_int,
-
 	.irq_set_affinity = gic_set_affinity,
 
 	.irq_set_type = gic_set_type,

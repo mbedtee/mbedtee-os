@@ -70,24 +70,27 @@ static int rng_suspend(struct device *dev)
 {
 	const struct rng_struct *p = rng_current();
 
-	if (p && p->suspend) {
-		p->suspend(p);
-		return 0;
-	}
+	if (!p)
+		return -ENODEV;
 
-	return -ENODEV;
+	/* both callbacks are optional: nothing to quiesce is not an error */
+	if (p->suspend)
+		p->suspend(p);
+
+	return 0;
 }
 
 static int rng_resume(struct device *dev)
 {
 	const struct rng_struct *p = rng_current();
 
-	if (p && p->resume) {
-		p->resume(p);
-		return 0;
-	}
+	if (!p)
+		return -ENODEV;
 
-	return -ENODEV;
+	if (p->resume)
+		p->resume(p);
+
+	return 0;
 }
 
 static const struct file_operations rng_fops = {
