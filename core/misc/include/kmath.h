@@ -52,6 +52,19 @@ static inline unsigned long long pow_of(
 	return res;
 }
 
+static inline unsigned long gcd(unsigned long a, unsigned long b)
+{
+	unsigned long t = 0;
+
+	while (b != 0) {
+		t = a % b;
+		a = b;
+		b = t;
+	}
+
+	return a;
+}
+
 #ifdef __cplusplus
 }
 #endif

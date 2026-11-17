@@ -406,6 +406,37 @@ char *strchrnul(const char *s, int c)
 }
 
 /*
+ * strspn() - Length of the initial segment of s made up only of accept.
+ *
+ * Return: number of leading bytes in s that are in accept.
+ */
+size_t strspn(const char *s, const char *accept)
+{
+	size_t n = 0;
+
+	while (s[n] && strchr(accept, s[n]))
+		n++;
+
+	return n;
+}
+
+/*
+ * strcspn() - Length of the initial segment of s made up only of bytes not
+ * in reject.
+ *
+ * Return: number of leading bytes in s that are not in reject.
+ */
+size_t strcspn(const char *s, const char *reject)
+{
+	size_t n = 0;
+
+	while (s[n] && !strchr(reject, s[n]))
+		n++;
+
+	return n;
+}
+
+/*
  * strrchr() - Locate the last occurrence of c in s.
  *
  * Return: pointer to the last match, or NULL if not found.
