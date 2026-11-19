@@ -40,7 +40,7 @@ void process_mem_info(struct debugfs_file *d)
 	unsigned long flags = 0;
 	unsigned int quota = 0, inuse = 0;
 
-	debugfs_printf(d, "\nprocess mem quota (pages):\n");
+	debugfs_printf(d, "process mem quota (pages):\n");
 
 	spin_lock_irqsave(&__plock, flags);
 	list_for_each_entry(p, &__procs, node) {
@@ -61,6 +61,8 @@ void process_mem_info(struct debugfs_file *d)
 			p->c->name, p->id, inuse, quota, p->acct->base);
 	}
 	spin_unlock_irqrestore(&__plock, flags);
+
+	debugfs_printf(d, "\n\n");
 }
 
 static void process_cleanup_run(struct process *p)

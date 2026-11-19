@@ -328,9 +328,9 @@ int __init mem_early_init(void)
 static int mem_debugfs_info(struct debugfs_file *d)
 {
 	/* collects the memory related information */
+	process_mem_info(d);
 	kmalloc_info(d);
 	page_info(d);
-	process_mem_info(d);
 	kvma_info(d);
 
 	return 0;
