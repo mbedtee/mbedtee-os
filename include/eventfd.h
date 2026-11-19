@@ -17,7 +17,7 @@ extern "C" {
 
 typedef uint64_t eventfd_t;
 
-/* Linux-compatible flags (ABI values passed to the syscall) */
+/* the flag values the ABI passes to the syscall */
 #define EFD_SEMAPHORE  (1u << 0)
 #define EFD_NONBLOCK   (1u << 11)
 #define EFD_CLOEXEC    (1u << 19)

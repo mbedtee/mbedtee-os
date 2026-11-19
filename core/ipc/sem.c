@@ -472,7 +472,7 @@ static int sem_path_of(const char *name, char *out, size_t outsz)
 	if (!name || !out || outsz == 0)
 		return -EINVAL;
 
-	/* glibc/Linux convention: syscall passes name without leading '/' */
+	/* the name reaches the syscall without a leading '/': the wrapper strips it */
 	if (*p == 0)
 		return -EINVAL;
 	if (*p == '/' || strchr(p, '/'))

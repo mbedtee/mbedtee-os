@@ -13,8 +13,8 @@
 #include <sleep.h>
 
 /*
- * Linux do_nanosleep(): only the timeout or a pending signal ends a sleep;
- * any other wakeup sleeps off the remainder.
+ * Only the timeout or a pending signal ends a sleep; any other wakeup sleeps
+ * off the remainder.
  */
 static bool sleep_aborted(int interruptible)
 {

@@ -4,7 +4,7 @@
  *
  * eventfd implementation (pollable counter-based event source)
  *
- * Semantics (Linux-like):
+ * Semantics:
  * - counter is uint64_t, max is UINT64_MAX-1
  * - read() returns 8 bytes:
  *     - normal mode: returns counter and resets it to 0

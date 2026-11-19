@@ -176,7 +176,7 @@ static int msgq_open(struct file *f,
 
 	ret = tfs_open(f);
 	if (ret == -ENOENT) {
-		/* attr only matters on create; existing queue ignores it (Linux) */
+		/* attr only matters on create; an existing queue ignores it */
 		if ((f->flags & O_CREAT) && attr &&
 			((attr->mq_maxmsg > MQ_MSGMAX) ||
 			(attr->mq_msgsize > MQ_MSGSIZEMAX) ||
@@ -677,7 +677,7 @@ int mq_notify(mqd_t mqdes, const struct sigevent *evp)
 		msgn->evpset = true;
 		msgn->evppid = curr->proc->id;
 	} else {
-		/* cancel is idempotent: POSIX allows EINVAL, Linux returns 0 */
+		/* cancel is idempotent: POSIX allows EINVAL, 0 is the useful answer */
 		msgn->evpset = false;
 	}
 
