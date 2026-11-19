@@ -39,23 +39,25 @@ static void power_call(struct power_declaration *op, bool resume)
 		EMSG("%s error\n", op->name);
 }
 
-/*
- * Walk the registered declarations, in the resume order or - when asked for
- * a suspend - in the exact reverse order, so that resume always unwinds what
- * suspend did the other way around.
- */
-static void power_walk(bool resume)
+/* resume runs forward, suspend backward; sleepable declarations are a phase */
+static void power_walk(bool resume, bool sleepable)
 {
 	struct power_declaration *op = NULL;
 	struct power_declaration *start = (void *)__power_start();
 	struct power_declaration *end = (void *)__power_end();
 
 	if (resume) {
-		for (op = start; op < end; op++)
+		for (op = start; op < end; op++) {
+			if (op->sleepable != sleepable)
+				continue;
 			power_call(op, true);
+		}
 	} else {
-		for (op = end - 1; op >= start; op--)
+		for (op = end - 1; op >= start; op--) {
+			if (op->sleepable != sleepable)
+				continue;
 			power_call(op, false);
+		}
 	}
 }
 
@@ -71,6 +73,12 @@ static long post_resume(void *arg)
 	 * thread that runs meanwhile takes the interrupts.
 	 */
 	local_irq_disable();
+
+	/*
+	 * The sleepable phase: platform, irq controller and scheduler are
+	 * back; storage comes up before the devices that may use it.
+	 */
+	power_walk(true, true);
 
 	device_resume_all();
 
@@ -91,8 +99,14 @@ static long post_suspend(void *arg)
 	/* see post_resume(): the walk yields instead of re-enabling them */
 	local_irq_disable();
 
-	/* the flush issues requests of its own, so it comes first */
+	/*
+	 * The flush issues requests of its own, and a completion landing on a
+	 * cpu parked below would never be answered.
+	 */
 	fs_suspend();
+
+	/* devices are still up here: a callback may issue I/O */
+	power_walk(false, true);
 
 	/* park the secondaries while the IPIs and the tick are still alive */
 	cpu_power_suspend();
@@ -100,7 +114,7 @@ static long post_suspend(void *arg)
 	device_suspend_all();
 
 	/* current is gone after sched_power_suspend(): nothing below may sleep */
-	power_walk(false);
+	power_walk(false, false);
 
 	/* no way back: a PMU that refuses is a platform bug */
 	power_down();
@@ -178,7 +192,7 @@ void power_resume(void)
 	/* the walk below prints on it, so bring the console back first */
 	console_resume();
 
-	power_walk(true);
+	power_walk(true, false);
 
 	/* warmboot implies a suspend thread was created and parked */
 	if (sched_entry_init(suspend_tid, post_suspend, NULL, NULL) != 0)

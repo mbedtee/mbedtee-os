@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #include <list.h>
+#include <stdbool.h>
 
 struct device;
 
@@ -44,6 +45,8 @@ struct power_declaration {
 	int (*resume)(void *data);
 	/* passed to both callbacks, link-time constant (e.g. &my_desc) */
 	void *data;
+	/* run in a context where the callback may sleep */
+	bool sleepable;
 };
 
 /*
@@ -83,6 +86,47 @@ struct power_declaration {
 	static const struct power_declaration __powerlate_##id              \
 	__section(".power_late") __used                                     \
 	= {.name = #id, .suspend = (susfn), .resume = (resfn), .data = (ptr)}
+
+/*
+ * Sleepable declarations form a separate phase in the same priorities. Resume:
+ * after the normal walk, before the devices. Suspend: before the devices are
+ * parked. They may issue I/O and block.
+ */
+#define DECLARE_POWER_SLEEP_ROOT(id, susfn, resfn, ptr)                 \
+	static const struct power_declaration __powersleeproot_##id         \
+	__section(".power_root") __used                                     \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
+
+#define DECLARE_POWER_SLEEP_ARCH(id, susfn, resfn, ptr)                 \
+	static const struct power_declaration __powersleeparch_##id         \
+	__section(".power_arch") __used                                     \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
+
+#define DECLARE_POWER_SLEEP_CORE(id, susfn, resfn, ptr)                 \
+	static const struct power_declaration __powersleepcore_##id         \
+	__section(".power_core") __used                                     \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
+
+#define DECLARE_POWER_SLEEP_SYS(id, susfn, resfn, ptr)                  \
+	static const struct power_declaration __powersleepsys_##id          \
+	__section(".power_sys") __used                                      \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
+
+#define DECLARE_POWER_SLEEP(id, susfn, resfn, ptr)                      \
+	static const struct power_declaration __powersleep_##id             \
+	__section(".power_normal") __used                                   \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
+
+#define DECLARE_POWER_SLEEP_LATE(id, susfn, resfn, ptr)                 \
+	static const struct power_declaration __powersleeplate_##id         \
+	__section(".power_late") __used                                     \
+	= {.name = #id, .suspend = (susfn), .resume = (resfn),              \
+	   .data = (ptr), .sleepable = true}
 
 /*
  * Suspend entry: flush the file systems, quiesce the devices and the
