@@ -193,6 +193,30 @@ static ssize_t shm_pread(struct file *f, void *buf, size_t cnt, off_t off)
 	return shm_read_at(f, buf, cnt, &pos);
 }
 
+/*
+ * A growing file's gap reads as zeros: the page that holds @from is the last
+ * one the file has, and a shrink keeps it whole, so its tail may still hold
+ * what the smaller size cut away. Zero the part the gap exposes; the pages
+ * past it are new and come zeroed.
+ */
+static void shm_zero_gap(struct shm_fnode *fn, size_t from, size_t to)
+{
+	struct scatter_page *sp = NULL;
+	size_t start = from % PAGE_SIZE;
+	size_t end = 0;
+
+	if ((start == 0) || (to <= from))
+		return;
+
+	sp = list_last_entry(&fn->pages, struct scatter_page, node);
+
+	end = to - (from - start);
+	if (end > PAGE_SIZE)
+		end = PAGE_SIZE;
+
+	memset(page_address(sp->page) + start, 0, end - start);
+}
+
 static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 	off_t *pos, bool append)
 {
@@ -204,6 +228,7 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 	size_t wr_bytes = 0, cp_bytes = 0;
 	size_t unalign = 0, remain = 0;
 	size_t newpages = 0, total = 0;
+	size_t keep = 0, spare = 0;
 	void *va = NULL;
 
 	if (cnt == 0)
@@ -216,6 +241,10 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 
 	if (append && (f->flags & O_APPEND))
 		*pos = fn->filesize;
+
+	/* the gap a write past the end opens reads as zeros */
+	if ((*pos) > fn->filesize)
+		shm_zero_gap(fn, fn->filesize, (*pos));
 
 	/* allocate pages to cover [0, (*pos) + cnt] */
 	total = roundup((*pos) + cnt, PAGE_SIZE) >> PAGE_SHIFT;
@@ -281,15 +310,18 @@ out:
 	if (wr_off > 0) {
 		if (fn->filesize < (*pos))
 			fn->filesize = (*pos);
+
 		tfs_update_time(NULL, &n->mtime, &n->ctime);
-	} else {
-		if (newpages != 0) {
-			pages_list_free(&fn->pages, newpages);
-			mem_acct_uncharge(fn->acct, newpages);
-			/* the pages are gone with the count that named them */
-			fn->nr_pages -= newpages;
-			fn->hint_page = NULL;
-		}
+	}
+
+	/* the file keeps the pages its size names, whatever got as far */
+	keep = roundup(fn->filesize, PAGE_SIZE) >> PAGE_SHIFT;
+	if (fn->nr_pages > keep) {
+		spare = fn->nr_pages - keep;
+		pages_list_free(&fn->pages, spare);
+		mem_acct_uncharge(fn->acct, spare);
+		fn->nr_pages = keep;
+		fn->hint_page = NULL;
 	}
 	tfs_unlock_node(n);
 	return wr_off;
@@ -435,6 +467,9 @@ static int shm_ftruncate(struct file *f, off_t length)
 			fn->hint_page = NULL;
 		}
 	} else {
+		/* the gap reads as zeros before the size names it */
+		shm_zero_gap(fn, fn->filesize, length);
+
 		/* extend pages */
 		if (needed > fn->nr_pages) {
 			ret = mem_acct_charge(fn->acct, needed - fn->nr_pages);
