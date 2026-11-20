@@ -28,8 +28,8 @@ void sched_record_runtime(struct sched_priv *sp)
 	curr = read_cycles();
 
 	diff = sub_cycles(curr, sp->stamp);
-	/* SCHED_COUNT_PERIOD * 4 */
-	if (unlikely(diff >= (sp->threshold * 4))) {
+	/* one runtime counting window */
+	if (unlikely(diff >= (sp->threshold * SCHED_RUNTIME_PERIODS))) {
 		list_for_each_entry(s, &sp->sl, node) {
 			s->lruntime = s->runtime;
 			s->runtime = 0;

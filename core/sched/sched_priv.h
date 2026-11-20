@@ -40,6 +40,23 @@ extern "C" {
 	(((_x_) >= SCHED_ID_START) && ((_x_) < SCHED_ID_END))
 
 /*
+ * time window in milliseconds for
+ * counting the loading and priority
+ */
+#define SCHED_COUNT_PERIOD		(64UL)
+
+/*
+ * one runtime counting window spans this many SCHED_COUNT_PERIOD,
+ * sched.runtime is cleared once per window
+ */
+#define SCHED_RUNTIME_PERIODS		(4)
+
+/*
+ * 1ms counted over one runtime window, the unit sched.runtime is in
+ */
+#define SCHED_RUNTIME_1MS	(CYCLES_PER_MSECS * SCHED_RUNTIME_PERIODS)
+
+/*
  * Define the state constants (regular scheduling states)
  */
 #define SCHED_SUSPEND	(0x00)

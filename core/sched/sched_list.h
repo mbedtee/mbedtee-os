@@ -17,12 +17,6 @@ extern "C" {
 #include "sched_timer.h"
 
 /*
- * time window in milliseconds for
- * counting the loading and priority
- */
-#define SCHED_COUNT_PERIOD		(64UL)
-
-/*
  * Define the weight of per priority level (in cycles)
  *
  * SCHED_OTHER policy will auto-decrease the

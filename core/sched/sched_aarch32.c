@@ -235,7 +235,7 @@ static struct sched *sched_pick_hook(struct sched_priv *sp)
 	/*
 	 * Give a chance to run the REE, avoid the REE jamming
 	 */
-	if (s && (s->runtime < CYCLES_PER_MSECS))
+	if (s && (s->runtime < SCHED_RUNTIME_1MS))
 		return s;
 #endif
 
