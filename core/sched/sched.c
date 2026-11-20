@@ -1393,7 +1393,7 @@ int sched_getcpu(void)
 	if (s)
 		return s->sp->pc->id;
 
-	return 0;
+	return percpu_id();
 }
 
 void sched_cpu_online(void)
