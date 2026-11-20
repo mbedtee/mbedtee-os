@@ -79,7 +79,7 @@ static void sched_create_idle(struct sched_priv *sp)
 void *sched_exec_ree(struct thread_ctx *regs)
 {
 /* scheduler tick interval for REE IRQ */
-#define SCHED_IRQ_FORWARD_NS (500000UL) /* Nano-seconds */
+#define SCHED_IRQ_FORWARD_NS (1000000UL) /* Nano-seconds */
 
 	struct sched_priv *sp = sched_priv();
 	struct sched *next = sp->idle;
