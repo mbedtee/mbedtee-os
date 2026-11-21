@@ -70,10 +70,8 @@ void tasklet_schedule(struct tasklet *t)
 		 *
 		 * If not, raise the softint to execute taskletd ASAP.
 		 *
-		 * Linux softint borrows the current interrupted thread's stack
-		 * when exiting IRQ boundary, unlike the Linux softint execution,
-		 * TEE will use the taskletd own stack(context) instead of the
-		 * interrupted thread's stack.
+		 * The taskletd runs on its own stack, not the stack of the
+		 * thread the IRQ interrupted.
 		 */
 		if (sp->curr != taskletd) {
 			wakeup(&taskletd->thread->wait_q);
