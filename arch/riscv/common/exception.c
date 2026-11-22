@@ -215,8 +215,21 @@ static __nosprot void *instr_handler(struct thread_ctx *regs)
 
 #if defined(__riscv_flen)
 	unsigned int is_fpu = false;
-	unsigned int instr = *(unsigned int *)regs->pc;
-	unsigned int opcode = instr & OPCODE_MASK;
+	unsigned int instr = 0;
+	unsigned short instr16 = 0;
+	unsigned int opcode = 0;
+
+	/*
+	 * RVC instructions are only 2-byte aligned; a 32-bit load from
+	 * such a PC traps as a misaligned access on cores without Zicclsm.
+	 */
+	instr16 = *(unsigned short *)regs->pc;
+	if ((instr16 & 3) == 3)
+		instr = *(unsigned int *)regs->pc;
+	else
+		instr = instr16;
+
+	opcode = instr & OPCODE_MASK;
 
 	/* only check and handle the FPU instruction fault */
 	if ((regs->stat & SR_FS) != SR_FS_OFF)
