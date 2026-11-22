@@ -75,15 +75,9 @@ static inline int timer_signo(const struct utimer *t)
 	return (signo == SIGTIMER) ? SIGALRM : signo;
 }
 
-/*
- * Drop a generated-but-undelivered notification on disarm/delete.  SIGTIMER
- * is exempt: its signal must survive the worker's auto-delete.
- */
+/* Drop a generated-but-undelivered notification on disarm/delete. */
 static void timer_drop_pending(struct utimer *t)
 {
-	if (t->evp.sigev_signo == SIGTIMER)
-		return;
-
 	sigtimer_drop(t->pid, t->id);
 }
 
@@ -153,8 +147,6 @@ static void timer_worker(struct work *w)
 	struct timespec tval;
 	unsigned long flags = 0;
 	struct utimer *t = container_of(w, struct utimer, w);
-	timer_t id = t->id;
-	bool evpsigtimer = false;
 
 	spin_lock_irqsave(&t->lock, flags);
 
@@ -194,12 +186,9 @@ static void timer_worker(struct work *w)
 		siginfo_t info = {timer_signo(t), SI_TIMER, t->evp.sigev_value};
 
 		/*
-		 * SIGTIMER (alarm()): deleted right after this notification, so
-		 * the id is never reusable.
+		 * A SIGTIMER timer (alarm()) outlives its notification, so the
+		 * application's cancel is what retracts it.
 		 */
-		evpsigtimer = (t->evp.sigev_signo == SIGTIMER);
-
-		/* the core hands the id back at acceptance to latch si_overrun */
 		info.si_timerid = t->id;
 		ret = sigenqueue_info(t->pid, &info, false);
 		if (ret != 0)
@@ -233,9 +222,6 @@ out:
 	if (to_free)
 		kfree(t);
 
-	if (evpsigtimer)
-		timer_delete(id);
-
 	process_put(proc);
 }
 
@@ -262,6 +248,10 @@ static bool __timer_del(struct utimer *t)
 	return t->refc == 0;
 }
 
+/*
+ * The owner deletes its own timer: the worker never retires it, so a queued
+ * SIGTIMER notification stays retractable by the application's cancel.
+ */
 int timer_delete(timer_t timerid)
 {
 	struct utimer *t = NULL;

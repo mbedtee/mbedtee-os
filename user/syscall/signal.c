@@ -191,8 +191,8 @@ int pause(void)
 }
 
 /*
- * A SIGTIMER timer dies with its notification, so arm a fresh one per call:
- * re-arming a fired id would be cancelled by that deletion.
+ * One timer per call, so the previous alarm is read and cancelled by its own
+ * id: a shared id would leave the two alarms indistinguishable.
  */
 static int __alarm_timer_create(timer_t *timerid)
 {
@@ -241,7 +241,7 @@ unsigned int alarm(unsigned int seconds)
 			++remaining;
 	}
 
-	/* cancel it; a notification that is already queued stays queued */
+	/* cancel it: a queued notification goes with it */
 	timer_delete(old);
 
 	return remaining;
