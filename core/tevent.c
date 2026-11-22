@@ -48,29 +48,30 @@ static inline intptr_t tevent_rbadd_cmp(
 	struct tevent *t = rb_entry_of(n, struct tevent, node);
 	struct tevent *reft = rb_entry_of(ref, struct tevent, node);
 
-	if (timespeccmp(&t->expire, &reft->expire, <)) {
-		/*
-		 * put the current node into queue again,
-		 * due to there is a newer one inserted
-		 */
-		reft->ticking = false;
-		return -1;
-	}
-
-	return 1;
+	return timespeccmp(&t->expire, &reft->expire, <) ? -1 : 1;
 }
 
 static inline bool tevent_queue_add(
 	struct percpu_ti *ti,
 	struct tevent *t)
 {
+	struct tevent *prev = NULL;
+	bool front = false;
+
 	t->ti = ti;
 
 	ti->nrevents++;
 
+	prev = rb_first_entry(ti->tevents, struct tevent, node);
+
 	rb_add(&t->node, &ti->tevents, tevent_rbadd_cmp);
 
-	return &t->node == rb_first(ti->tevents);
+	front = (&t->node == rb_first(ti->tevents));
+
+	if (front && prev)
+		prev->ticking = false;
+
+	return front;
 }
 
 static inline void tevent_queue_del(
