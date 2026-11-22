@@ -83,14 +83,23 @@ void process_handle_fs(const char *mnt)
 
 	/* one buffer for the whole walk: the mount chain has little stack */
 	path = kmalloc(FS_PATH_MAX);
-	if (!path)
+	if (!path) {
+		WMSG("%s: no memory for process folders\n", mnt);
 		return;
+	}
 
 	mutex_lock(&pconf_mtx);
 
 	list_for_each_entry(c, &pconfigs, node) {
-		if (!c->privilege)
-			fs_mkdir_at(mnt, c->name, path, FS_PATH_MAX);
+		int ret = 0;
+
+		if (c->privilege)
+			continue;
+
+		ret = fs_mkdir_at(mnt, c->name, path, FS_PATH_MAX);
+		if ((ret != 0) && (ret != -EEXIST) && (ret != -EROFS))
+			WMSG("%s/%s: no process folder: %d\n",
+				mnt, c->name, ret);
 	}
 
 	mutex_unlock(&pconf_mtx);
