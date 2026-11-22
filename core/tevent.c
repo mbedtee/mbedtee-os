@@ -101,7 +101,8 @@ static void __tevent_trigger_next(
 	struct tevent *t,
 	struct timespec *next)
 {
-	uint64_t cycles = 0, minim = CYCLES_PER_MSECS >> 1;
+	/* 125 us: short enough for a sleep-poll, long enough to not storm */
+	uint64_t cycles = 0, minim = CYCLES_PER_MSECS >> 3;
 
 	cycles = time_to_cycles(next);
 
