@@ -9,6 +9,7 @@
 #include <power.h>
 #include <kmap.h>
 #include <list.h>
+#include <tty.h>
 #include <uart.h>
 #include <sched.h>
 #include <trace.h>
@@ -205,6 +206,21 @@ static int uart_close(struct file *f)
 	return 0;
 }
 
+/*
+ * What isatty() asks: a serial port is a terminal and there is no line
+ * setting to report.
+ */
+static int uart_ioctl(struct file *f, int cmd, unsigned long arg)
+{
+	if (!f->priv)
+		return -ENODEV;
+
+	if (cmd != TTY_CMD_ISATTY)
+		return -ENOTTY;
+
+	return 0;
+}
+
 static ssize_t uart_read(struct file *f,
 	void *buf, size_t count)
 {
@@ -345,6 +361,7 @@ static const struct file_operations uart_fops = {
 	.close = uart_close,
 	.read = uart_read,
 	.write = uart_write,
+	.ioctl = uart_ioctl,
 	.poll = uart_poll
 };
 

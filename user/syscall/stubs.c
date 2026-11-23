@@ -15,6 +15,7 @@
 #include <statfs.h>
 
 #include <syscall.h>
+#include <tty.h>
 
 #include <__pthread.h>
 
@@ -110,25 +111,20 @@ ssize_t pread(int fd, void *buf, size_t cnt, off_t offset)
 
 int _isatty_r(struct _reent *ptr, int fd)
 {
-	struct stat st;
 	int ret = -1;
 
-	ret = syscall2(SYSCALL_FSTAT, fd, &st);
-	if (ret < 0) {
-		if (syscall_stdfd(fd)) {
-			ptr->_errno = 0;
-			return 1;
-		}
-		ptr->_errno = syscall_errno(ret);
-		return 0;
-	}
-
-	if (S_ISCHR(st.st_mode)) {
+	/*
+	 * Ask the device, as Linux does with TCGETS: the mode bits cannot
+	 * tell, and ioctl() answers 0 for stdio without reaching the device.
+	 */
+	ret = syscall3(SYSCALL_IOCTL, fd, TTY_CMD_ISATTY, 0);
+	if (ret >= 0) {
 		ptr->_errno = 0;
 		return 1;
 	}
 
-	ptr->_errno = ENOTTY;
+	/* a bad descriptor keeps its own error, everything else is "not a tty" */
+	ptr->_errno = (syscall_errno(ret) == EBADF) ? EBADF : ENOTTY;
 	return 0;
 }
 
