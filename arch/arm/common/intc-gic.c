@@ -56,6 +56,9 @@
 #define GIC_SECURE_SGI_START		(8)
 #define GIC_SPI_START				(32)
 
+/* one target byte per interrupt: bit N selects CPU interface N */
+#define GIC_TARGET_CPUS				(8)
+
 #define GIC_SGI_MAX					U(16)
 
 #define GICD_VERSION_SHIFT			(4)
@@ -86,6 +89,11 @@ static struct gic_desc {
 static inline void gic_write_dist(uint32_t val, uint32_t offset)
 {
 	iowrite32(val, gic_desc.dist_base + offset);
+}
+
+static inline void gic_write_dist8(uint8_t val, uint32_t offset)
+{
+	iowrite8(val, gic_desc.dist_base + offset);
 }
 
 static inline uint32_t gic_read_dist(uint32_t offset)
@@ -163,15 +171,15 @@ static void gic_configure_target(unsigned int gic_num,
 	unsigned int target_cpu)
 {
 	/*
-	 * 8-bit CPU targets field for each interrupt
-	 * a value of 0x3 means that the Pending
-	 * interrupt is sent to processors 0 and 1
+	 * The CPU targets field is one byte per interrupt and the register is
+	 * byte accessible, so store just this interrupt's byte: a word wide
+	 * read-modify-write would roll back a target that the other world
+	 * changed for a neighbour interrupt in the same word.
 	 */
-	uint32_t reg_off = GICD_ITARGETS + (gic_num & ~3);
-	uint32_t bit_off = (gic_num % 4) * 8;
+	if (target_cpu >= GIC_TARGET_CPUS)
+		return;
 
-	gic_write_dist((gic_read_dist(reg_off) & ~(0xFFU << bit_off)) |
-		(1U << (target_cpu + bit_off)), reg_off);
+	gic_write_dist8(1U << target_cpu, GICD_ITARGETS + gic_num);
 }
 
 static void gic_dist_init(void)
@@ -433,27 +441,26 @@ static void gic_softint_raise(struct irq_desc *d, unsigned int cpu_id)
 }
 
 /*
- * Raise the T2R notification SPI.
+ * Raise the T2R notification SPI on every CPU.
  *
- * TrustZone shares physical CPUs between Linux and TEE; no cpumask from
- * Linux is needed.  Write 0xFF to GICD_ITARGETSR to broadcast to all
- * 8 CPU interfaces; the GIC hardware silently ignores absent ones.
+ * Never rewrite GICD_ITARGETSR per pend: changing the targets of an interrupt
+ * that is still active is ignored by the distributor (IHI0048B 4.3.12) and
+ * strands the entry the doorbell announced.  Broadcast once, pend after.
  */
 void gic_pend_spi(unsigned int spi)
 {
 	unsigned int gic_num = spi + GIC_SPI_START;
-	uint32_t reg_off = GICD_ITARGETS + (gic_num & ~3);
-	uint32_t bit_off = (gic_num % 4) * 8;
 	unsigned long flags = 0;
 
 	if (gic_num >= gic_desc.total)
 		return;
 
 	spin_lock_irqsave(&gic_desc.lock, flags);
-	/* 0xFF targets all 8 CPU interfaces; GIC delivers to present ones. */
-	gic_write_dist((gic_read_dist(reg_off) | (0xFFU << bit_off)), reg_off);
+
+	gic_write_dist8(0xFF, GICD_ITARGETS + gic_num);
 	gic_write_dist(1U << GIC_BIT_OFFSET(gic_num),
 		       GICD_ISPENDR + GIC_REG_OFFSET(gic_num));
+
 	spin_unlock_irqrestore(&gic_desc.lock, flags);
 }
 
@@ -517,8 +524,10 @@ static void gic_handler(struct irq_controller *ic,
 		/* maybe NS Interrupt */
 		if (IS_ENABLED(CONFIG_REE) && (!handled || (gic_num == 1022)))
 			smc_call(0, 0, 0, 0);
-		else
-			gic_write_cpuif(0xB, GICC_CTLR);
+		else {
+			/* the group enables and FIQEn are ours, the rest is not */
+			gic_write_cpuif(gic_read_cpuif(GICC_CTLR) | 0xB, GICC_CTLR);
+		}
 	}
 }
 

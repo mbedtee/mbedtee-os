@@ -157,16 +157,22 @@ switch_to_ns:
 
 #else
 
-/* group 0/1 and fiq enable bits */
-#define GICC_FIQ_EN 0x0B
-#define GICC_FIQ_DIS 0x03
+/*
+ * Only these GICC_CTLR bits belong to the switch: the two group enables
+ * and FIQEn.  Read the register back and leave everything else alone - a
+ * blind write also clears EOImode, which the REE programs for itself.
+ */
+#define GICC_CTLR_GRP 0x03
+#define GICC_CTLR_FIQ 0x08
 
 switch_to_ns:
 #if defined(CONFIG_REE)
 	save_s_context
 	adr_l x9, __gicc_ctlr
 	ldr w9, [x9]
-	ldr w10, =GICC_FIQ_EN
+	ldr w10, [x9]
+	orr w10, w10, #GICC_CTLR_GRP
+	orr w10, w10, #GICC_CTLR_FIQ
 	str w10, [x9]
 	set_nsbit x15
 	restore_ns_context
@@ -180,7 +186,9 @@ fiq_called_from_s:
 	stp x9, x10, [sp, #-16]!
 	adr_l x9, __gicc_ctlr
 	ldr w9, [x9]
-	ldr w10, =GICC_FIQ_DIS
+	ldr w10, [x9]
+	orr w10, w10, #GICC_CTLR_GRP
+	bic w10, w10, #GICC_CTLR_FIQ
 	str w10, [x9]
 	ldp x9, x10, [sp], #16
 	eret
@@ -190,7 +198,9 @@ fiq_called_from_ns:
 	unset_nsbit x15
 	adr_l x9, __gicc_ctlr
 	ldr w9, [x9]
-	ldr w10, =GICC_FIQ_DIS
+	ldr w10, [x9]
+	orr w10, w10, #GICC_CTLR_GRP
+	bic w10, w10, #GICC_CTLR_FIQ
 	str w10, [x9]
 	restore_s_context
 	clrex
