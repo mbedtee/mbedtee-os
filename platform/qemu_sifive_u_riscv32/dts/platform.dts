@@ -78,12 +78,14 @@
 
 		sifive@10010000 {
 			compatible = "sifive";
-			reg = <0x10010000 0x0C>;
+			reg = <0x10010000 0x1000>;
 			interrupts = <4>;
 			interrupt-parent = <&plic>;
-			clock-frequency = <3686400>;
+			/* tlclk: the div register holds the whole ratio, so no
+			 * oversampling factor to state */
+			clock-frequency = <33333333>;
 			current-speed = <115200>;
-			clock-divisor = <16>;
+			clock-divisor = <1>;
 			reg-shift = <2>;
 			reg-io-width = <4>;
 		};
