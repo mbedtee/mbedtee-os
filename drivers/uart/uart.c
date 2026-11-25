@@ -18,13 +18,13 @@
 #include <device.h>
 #include <kmalloc.h>
 #include <interrupt.h>
+#include <delay.h>
 #include <sys/poll.h>
 #include <sys/mmap.h>
 
 #define UART_MAX_PORT 10
 
-/* how often a writer polls for FIFO room before the char is dropped */
-#define UART_TX_RETRY 2000
+#define UART_TX_RETRY 5000
 
 static LIST_HEAD(uart_ports);
 static struct of_device_id of_uart_port_ids[UART_MAX_PORT] = {{0}};
@@ -41,6 +41,8 @@ static void uart_putc(struct uart_port *p, char c)
 	while (!p->suspended && !p->ops->putc(p, c)) {
 		if (--retry == 0)
 			return;
+
+		udelay(1);
 	}
 }
 
