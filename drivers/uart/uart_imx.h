@@ -21,6 +21,8 @@ extern "C" {
 #define IMX_UCR3			0x88	/* Control Register 3 */
 #define IMX_UCR4			0x8c	/* Control Register 4 */
 #define IMX_UFCR			0x90	/* FIFO Control Register */
+#define IMX_UBIR			0xa4	/* BRM Incremental Register */
+#define IMX_UBMR			0xa8	/* BRM Modulator Register */
 #define IMX_UTS				0xb4	/* UART Test Register */
 
 /* necessary bit-fields */

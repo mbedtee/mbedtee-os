@@ -87,10 +87,10 @@ static void cdns_setup(struct uart_port *p)
 
 	/*
 	 * Baud rate divisor
-	 *	BAUDDIV + 1 = (UARTCLK/ {8 * Baud rate})
+	 *	BAUDDIV + 1 = (UARTCLK / {BAUDGEN * Baud rate})
 	 */
 	bdiv = p->clk / (p->baudrate * p->divisor) - 1;
-	iowrite32(8, p->membase + CDNS_BAUDGEN);
+	iowrite32(p->divisor, p->membase + CDNS_BAUDGEN);
 	iowrite32(bdiv, p->membase + CDNS_BAUDDIV);
 
 	iowrite32(56, p->membase + CDNS_RXWM);
