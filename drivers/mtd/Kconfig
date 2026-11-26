@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
+
+config MTD
+	bool "MTD support"
+	help
+		Say Y here to enable the Memory Technology Device framework.
+		MTD is for byte addressable flash with erase blocks: NOR,
+		NAND, and the SPI-NOR parts behind an SPI controller. It is
+		not a block device and does not use the block layer.
+
+if MTD
+
+config MTD_SPI_NOR
+	bool "SPI-NOR support"
+	depends on SPI
+	help
+		Support JEDEC SPI-NOR flash. The driver reads the JEDEC ID
+		and the SFDP table when the part provides one, then registers
+		the flash and its device tree partitions with MTD.
+
+endif
