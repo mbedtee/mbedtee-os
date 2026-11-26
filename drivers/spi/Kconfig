@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
+
+config SPI
+	bool "SPI support"
+	help
+		Say Y here to enable the SPI bus framework. A controller
+		driver registers with it and a protocol driver, such as
+		SPI-NOR, builds messages on top.
+
+if SPI
+
+config SPI_SIFIVE
+	bool "SiFive SPI controller"
+	depends on SPI
+	help
+		Support the SiFive SPI controller found on the FU540/FU740
+		SoCs. QEMU's sifive_u machine models this controller with an
+		is25wp256 SPI-NOR on chip select 0.
+
+config SPI_ASPEED
+	bool "ASPEED SMC flash controller"
+	depends on SPI
+	help
+		Support the ASPEED SMC flash controllers (FMC, SPI1, SPI2)
+		found on the AST2600 and later BMC SoCs. The driver drives a
+		flash in user mode, where a byte written to the flash window
+		goes out on the bus and a byte read from it comes back, so
+		the SPI-NOR layer sends the whole command itself.
+
+config SPI_XLNX_QSPI
+	bool "Xilinx ZynqMP QSPI controller"
+	depends on SPI
+	help
+		Support the QSPI controller of the Xilinx ZynqMP SoC. The
+		driver uses the controller's generic FIFO: a script in it
+		names each phase of a command, the lines that phase uses and
+		how long it is, so the address can go out on one line and the
+		data come back on four.
+
+endif
