@@ -81,7 +81,7 @@
 		serial16550@10000000 {
 			compatible = "ns16550a";
 			reg = <0 0x10000000 0x0C>;
-			interrupts = <10 IRQ_TYPE_EDGE_RISING>;
+			interrupts = <10 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-parent = <&aplic>;
 			clock-frequency = <3686400>;
 			current-speed = <115200>;
