@@ -48,12 +48,14 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 
-		serial16550@1e784000 {
+		/*
+		 * The console is UART1, the TEE's own line; UART5 belongs to
+		 * the REE, which is the first -serial QEMU hands out.
+		 */
+		serial16550@1e783000 {
 			compatible = "ns16550a";
-			reg = <0x1e784000 0x100>;
-#if !defined(CONFIG_REE)
-			interrupts = <GIC_SPI(8)>;
-#endif
+			reg = <0x1e783000 0x100>;
+			interrupts = <GIC_SPI(47)>;
 			interrupt-parent = <&gic>;
 			clock-frequency = <1846153>;
 			current-speed = <115200>;
