@@ -65,6 +65,91 @@
 		};
 	};
 
+	/*
+	 * FMC: the boot flash, driven in user mode so the SPI-NOR layer sends
+	 * opcodes, addresses and data itself.
+	 */
+	spi@1e620000 {
+		compatible = "aspeed,ast2600-fmc";
+		reg = <0x1e620000 0x1000>,	/* SMC registers */
+			<0x20000000 0x10000000>;	/* flash window */
+		#address-cells = <1>;
+		#size-cells = <0>;
+		num-cs = <1>;
+		clock-frequency = <200000000>;
+
+		flash@0 {
+			compatible = "jedec,spi-nor";
+			reg = <0>;
+			spi-max-frequency = <50000000>;
+			spi-rx-bus-width = <4>;
+			spi-tx-bus-width = <4>;
+			/* the BMC boots from this flash: the first partition
+			 * is read-only and never formatted */
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				partition@0 {
+					label = "boot";
+					reg = <0x0 0x100000>;
+					read-only;
+				};
+
+				partition@100000 {
+					label = "data";
+					reg = <0x100000 0x200000>;
+					fstype = "littlefs";
+				};
+
+				/* the TEE's own store: REEFS keeps its files */
+				partition@300000 {
+					label = "tstore";
+					reg = <0x300000 0x200000>;
+					fstype = "littlefs";
+				};
+			};
+		};
+	};
+
+	/* SPI1: the second flash controller, with its own window */
+	spi@1e630000 {
+		compatible = "aspeed,ast2600-spi";
+		reg = <0x1e630000 0x1000>,
+			<0x30000000 0x10000000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		num-cs = <1>;
+		clock-frequency = <200000000>;
+
+		flash@0 {
+			compatible = "jedec,spi-nor";
+			reg = <0>;
+			spi-max-frequency = <50000000>;
+			spi-rx-bus-width = <4>;
+			spi-tx-bus-width = <4>;
+			/* a second plain flash: two volumes, no bootloader */
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				partition@0 {
+					label = "data2";
+					reg = <0x0 0x200000>;
+					fstype = "littlefs";
+				};
+
+				partition@200000 {
+					label = "data3";
+					reg = <0x200000 0x200000>;
+					fstype = "littlefs";
+				};
+			};
+		};
+	};
+
 	/* interrupt-controller: CPU side */
 	gic: interrupt-controller@40461000 {
 		compatible = "arm,gic-v2";
