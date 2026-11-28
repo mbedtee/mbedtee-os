@@ -33,6 +33,15 @@ static struct block_device *blkdev_find(const char *name)
 	return NULL;
 }
 
+/*
+ * With the key material only an encrypted device is opened: a disk is
+ * reachable through its device, or not at all.
+ */
+static bool blkdev_hidden(const struct block_device *bd)
+{
+	return IS_ENABLED(CONFIG_BLK_CRYPTO) && !bd->disk;
+}
+
 int blkdev_register(struct block_device *bd)
 {
 	int ret = 0;
@@ -78,7 +87,11 @@ int blkdev_register(struct block_device *bd)
 		bd->blk_shift++;
 
 	mutex_init(&bd->lock);
-	bd->open_cnt = 0;
+	bd->writers = 0;
+	bd->readers = 0;
+	/* a device stacked on a read-only disk inherits the limit */
+	if (bd->disk)
+		bd->read_only |= bd->disk->read_only;
 
 	spin_lock_irqsave(&__blklock, flags);
 	if (blkdev_find(bd->name)) {
@@ -98,10 +111,8 @@ int blkdev_register(struct block_device *bd)
 		(unsigned int)bd->blk_size);
 
 	/*
-	 * A disk is not ready to be mounted before the encrypted device that
-	 * hides its bytes is there. Building it here, rather than at the first
-	 * open, is what keeps the bytes in the clear from ever being reachable:
-	 * a mount that found only the disk would mount the disk.
+	 * Build the encrypted device now, before any mount can run: a mount
+	 * walk that finds the disk without its encrypted face skips it.
 	 */
 	if (!bd->disk)
 		blk_crypto_attach(bd);
@@ -122,7 +133,7 @@ struct block_device *blkdev_next(struct block_device *bd)
 	return list_entry(bd->node.next, struct block_device, node);
 }
 
-struct block_device *blkdev_open(const char *name)
+struct block_device *blkdev_open(const char *name, bool write)
 {
 	struct block_device *bd = NULL;
 	unsigned long flags = 0;
@@ -133,24 +144,26 @@ struct block_device *blkdev_open(const char *name)
 	spin_lock_irqsave(&__blklock, flags);
 	bd = blkdev_find(name);
 
-	/*
-	 * With the key material only an encrypted device is opened: a disk is
-	 * either wrapped, and then reachable through its device, or it could
-	 * not be wrapped at all, and its bytes are nobody's to read. The
-	 * single opener rule refuses the second open of either.
-	 */
-	if (bd && (bd->open_cnt ||
-			(IS_ENABLED(CONFIG_BLK_CRYPTO) && !bd->disk)))
+	if (bd && blkdev_hidden(bd))
 		bd = NULL;
-	else if (bd)
-		bd->open_cnt++;
+
+	/* a writer takes the device alone; a reader may join anyone */
+	if (bd && write && (bd->writers || bd->readers))
+		bd = NULL;
+
+	if (bd) {
+		if (write)
+			bd->writers++;
+		else
+			bd->readers++;
+	}
 
 	spin_unlock_irqrestore(&__blklock, flags);
 
 	return bd;
 }
 
-void blkdev_put(struct block_device *bd)
+void blkdev_put(struct block_device *bd, bool write)
 {
 	unsigned long flags = 0;
 
@@ -158,8 +171,12 @@ void blkdev_put(struct block_device *bd)
 		return;
 
 	spin_lock_irqsave(&__blklock, flags);
-	if (bd->open_cnt > 0)
-		bd->open_cnt--;
+	if (write) {
+		if (bd->writers > 0)
+			bd->writers--;
+	} else if (bd->readers > 0) {
+		bd->readers--;
+	}
 	spin_unlock_irqrestore(&__blklock, flags);
 }
 

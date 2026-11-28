@@ -52,47 +52,39 @@ struct block_device {
 
 	/* the driver sets the block size and the count in those units, the
 	 * layer works the shift out of the size */
-	uint32_t blk_size;
 	uint32_t blk_shift;
 	uint64_t nr_blocks;
+	uint32_t blk_size;
+
+	/* the medium itself refuses writes, whatever the opener asks */
+	bool read_only;
 
 	const struct block_operations *ops;
 	void *priv;
 
-	/*
-	 * The disk an encrypted device is built on, NULL for a plain one. The
-	 * bus knows an encrypted device by this, and refuses the disk itself to
-	 * every opener, so the bytes below have no second user.
-	 */
+	/* the disk an encrypted device is built on, NULL for a plain one */
 	struct block_device *disk;
 
-	/* serializes the requests of the only opener */
+	/* serializes the requests of every opener */
 	struct mutex lock;
-	/* how many callers hold it open, one at most */
-	int open_cnt;
+	/* a writer owns the device; readers may share it */
+	int writers;
+	int readers;
 
 	struct list_head node;
 };
 
 /*
- * Publish a device. The bus gives a disk its name and, in a build with the
- * key material, builds the encrypted device that goes with it, so a disk is
- * never openable in the clear. The encrypted device arrives already named
- * and is only made by blk_crypto_attach().
- *
- * A device is published once and stays: the names only count up and there is
- * no unregister. A name is an identity here, part of the key an encrypted
- * volume is derived with, so a device that went away and came back under
- * another name would no longer open its own volume. A device that can come
- * and go needs an identity that is not its position, and that is a different
- * bus than this one.
+ * Publish a device, once and for good: a name is part of the key an encrypted
+ * volume derives, so a device that came back under another name would no
+ * longer open its own volume. The encrypted device is built by
+ * blk_crypto_attach().
  */
 int blkdev_register(struct block_device *bd);
 
 /*
- * Every registered device, in registration order, encrypted devices
- * included: a consumer lists the devices that exist instead of guessing
- * their names. Devices are only ever added, so the walk needs no lock.
+ * Every registered device, in registration order, encrypted ones included;
+ * devices are only added, so the walk needs no lock.
  */
 struct block_device *blkdev_first(void);
 struct block_device *blkdev_next(struct block_device *bd);
@@ -107,13 +99,12 @@ static inline bool blkdev_is_encrypted(const struct block_device *bd)
 }
 
 /*
- * One opener at a time: a file system mount owns the device. A disk that has
- * an encrypted device is opened through it only. Return NULL when the device
- * is missing, refused (a disk that is not wrapped, in a build that wraps
- * every disk), or already opened.
+ * Take the device: a writer takes the writer slot alone, a reader may join.
+ * A disk with an encrypted device is opened through it only. NULL when the
+ * device is missing, hidden or taken for writing.
  */
-struct block_device *blkdev_open(const char *name);
-void blkdev_put(struct block_device *bd);
+struct block_device *blkdev_open(const char *name, bool write);
+void blkdev_put(struct block_device *bd, bool write);
 
 int blk_read(struct block_device *bd, uint64_t lba, void *buf, size_t nblk);
 int blk_write(struct block_device *bd, uint64_t lba, const void *buf,

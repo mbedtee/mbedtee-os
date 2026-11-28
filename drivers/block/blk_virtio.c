@@ -188,7 +188,7 @@ static int vblk_write(struct block_device *bd, uint64_t lba,
 	struct vblk *v = bd->priv;
 
 	/* having accepted VIRTIO_BLK_F_RO, the driver must not send a write */
-	if (v->ro)
+	if (bd->read_only)
 		return -EROFS;
 
 	return vblk_transfer(v, VIRTIO_BLK_T_OUT, lba << bd->blk_shift,
