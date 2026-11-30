@@ -3,10 +3,9 @@
  * Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
  * virtio-blk
  *
- * One request is in flight at a time: the block layer serializes the
- * callers and the ring only ever holds a single descriptor chain.
- * Requests are bounced through a private buffer, so a caller may pass any
- * buffer without worrying about alignment or cache upkeep.
+ * One request in flight; the data goes straight into the caller's buffer
+ * when it lies in the linear map, and through a private page otherwise
+ * (user memory, vmalloc).
  */
 
 #include <of.h>
@@ -14,12 +13,15 @@
 #include <trace.h>
 #include <cache.h>
 #include <errno.h>
+#include <kvma.h>
 #include <block.h>
 #include <driver.h>
 #include <kmalloc.h>
+#include <vma.h>
 #include <virtio.h>
 
 /* struct virtio_blk_config: capacity, size_max, seg_max, geometry, blk_size */
+#define VBLK_CFG_SIZE_MAX		8
 #define VBLK_CFG_BLK_SIZE		20
 
 #define VBLK_QUEUE_NUM			8
@@ -27,6 +29,7 @@
 #define VBLK_QUEUE_INDEX		0
 
 /* feature bits */
+#define VIRTIO_BLK_F_SIZE_MAX		1
 #define VIRTIO_BLK_F_RO			5
 #define VIRTIO_BLK_F_BLK_SIZE		6
 #define VIRTIO_BLK_F_FLUSH		9
@@ -34,7 +37,8 @@
 /* everything the driver knows how to use, the rest stays off */
 #define VBLK_FEATURES			((1u << VIRTIO_BLK_F_FLUSH) | \
 					(1u << VIRTIO_BLK_F_RO) | \
-					(1u << VIRTIO_BLK_F_BLK_SIZE))
+					(1u << VIRTIO_BLK_F_BLK_SIZE) | \
+					(1u << VIRTIO_BLK_F_SIZE_MAX))
 
 /* block request types */
 #define VIRTIO_BLK_T_IN			0
@@ -46,7 +50,8 @@
 #define VBLK_OFF_STATUS			(sizeof(struct virtio_blk_req))
 #define VBLK_OFF_BOUNCE			64
 #define VBLK_BOUNCE_SIZE		4096
-#define VBLK_MAX_SECTORS		(VBLK_BOUNCE_SIZE >> BLK_SECTOR_SHIFT)
+/* what one request carries when the device names no limit */
+#define VBLK_MAX_SECTORS		256
 
 struct virtio_blk_req {
 	uint32_t type;
@@ -58,6 +63,13 @@ struct virtio_blk_req {
 _Static_assert(VBLK_OFF_STATUS < VBLK_OFF_BOUNCE,
 	"the status byte runs into the bounce buffer");
 
+/* where the data of a request is, and what the device is handed for it */
+struct vblk_io {
+	void *va;		/* what the cache upkeep runs on */
+	unsigned long pa;	/* what the descriptor points at */
+	size_t len;		/* zero when the request carries no data */
+};
+
 struct vblk {
 	struct block_device bd;
 	struct virtio_device *vdev;
@@ -67,15 +79,34 @@ struct vblk {
 	uint8_t *status;
 	uint8_t *bounce;
 
-	uint32_t len;		/* payload of the request in flight */
-	bool ro;		/* the device announced VIRTIO_BLK_F_RO */
+	size_t max_xfer;	/* the most one request may carry, in bytes */
+
 	bool flush;		/* the device announced VIRTIO_BLK_F_FLUSH */
 };
 
+/* a buffer the device can be pointed at as it stands: the linear map only */
+static bool vblk_dma_addressable(const void *buf)
+{
+	if ((unsigned long)buf < USER_VA_TOP)
+		return false;
+
+	/* memory vmalloc handed out is scattered over the physical memory */
+	return !kvma_contains(buf);
+}
+
+/* the buffer the driver falls back to when it cannot point the device at one */
+static void vblk_io_bounce(struct vblk *v, size_t len, struct vblk_io *io)
+{
+	io->va = v->bounce;
+	io->pa = v->vq.tail_pa + VBLK_OFF_BOUNCE;
+	io->len = len;
+}
+
 static void vblk_chain(struct vblk *v, uint32_t type, uint64_t sector,
-		unsigned long buf_pa, uint32_t len)
+		const struct vblk_io *io)
 {
 	struct virtq_desc *desc = v->vq.desc;
+	unsigned int data = (io->len != 0) ? 1 : 0;
 
 	v->req->type = type;
 	v->req->reserved = 0;
@@ -87,51 +118,47 @@ static void vblk_chain(struct vblk *v, uint32_t type, uint64_t sector,
 	desc[0].flags = VIRTQ_DESC_F_NEXT;
 	desc[0].next = 1;
 
-	desc[1].addr = buf_pa;
-	desc[1].len = len;
-	desc[1].flags = VIRTQ_DESC_F_NEXT;
-	if (type == VIRTIO_BLK_T_IN)
-		desc[1].flags |= VIRTQ_DESC_F_WRITE;
-	desc[1].next = 2;
+	/* a flush carries no data, so the header links straight to the status */
+	if (data) {
+		desc[1].addr = io->pa;
+		desc[1].len = io->len;
+		desc[1].flags = VIRTQ_DESC_F_NEXT;
+		if (type == VIRTIO_BLK_T_IN)
+			desc[1].flags |= VIRTQ_DESC_F_WRITE;
+		desc[1].next = 2;
+	}
 
-	/* a flush carries no data, the header links straight to the status */
-	if (!len)
-		desc[0].next = 2;
-
-	desc[2].addr = v->vq.tail_pa + VBLK_OFF_STATUS;
-	desc[2].len = 1;
-	desc[2].flags = VIRTQ_DESC_F_WRITE;
-	desc[2].next = 0;
-
-	v->len = len;
+	desc[1 + data].addr = v->vq.tail_pa + VBLK_OFF_STATUS;
+	desc[1 + data].len = 1;
+	desc[1 + data].flags = VIRTQ_DESC_F_WRITE;
+	desc[1 + data].next = 0;
 }
 
 /*
- * Push everything the device has to see before the index moves: the request
- * header, the status byte and the bounce buffer.
- *
- * Both directions need a clean: a dirty line over an address the device
- * touches can be evicted mid-transfer and overwrite what it fetched or
- * wrote. That is why the bounce buffer is flushed for a read as well.
+ * Flush everything the device must see before the index moves. Both
+ * directions need it: a dirty line evicted mid-transfer would overwrite what
+ * it fetched or wrote, so a read flushes the buffer as well.
  */
-static int vblk_kick(struct vblk *v)
+static int vblk_kick(struct vblk *v, const struct vblk_io *io)
 {
 	int ret = 0;
 
 	flush_cache(v->req, sizeof(struct virtio_blk_req));
 	flush_cache(v->status, sizeof(v->status[0]));
-	if (v->len)
-		flush_cache(v->bounce, v->len);
+	if (io->len)
+		flush_cache(io->va, io->len);
 
-	ret = virtqueue_kick(&v->vq, 3);
+	ret = virtqueue_kick(&v->vq, io->len ? 3 : 2);
 	if (ret != 0)
 		return ret;
 
 	/*
-	 * The status byte is written by the device, and the hand-over may have
-	 * left its line in the cache, so drop it before it is looked at.
+	 * The status byte was written by the device: drop its line before
+	 * reading it, and the data lines the same way.
 	 */
 	invalidate_cache(v->status, sizeof(v->status[0]));
+	if (io->len)
+		invalidate_cache(io->va, io->len);
 
 	return v->status[0] ? -EIO : 0;
 }
@@ -140,34 +167,47 @@ static int vblk_kick(struct vblk *v)
 static int vblk_transfer(struct vblk *v, uint32_t type, uint64_t off,
 		void *buf, size_t len)
 {
-	int ret = 0;
+	int ret = 0, direct = 0;
 	size_t done = 0, chunk = 0;
-	size_t max = (size_t)VBLK_MAX_SECTORS << BLK_SECTOR_SHIFT;
-	uint32_t bytes = 0;
 	uint8_t *data = buf;
-	unsigned long bounce_pa = v->vq.tail_pa + VBLK_OFF_BOUNCE;
+	struct vblk_io io;
+
+	/* a length that is not whole sectors cannot be expressed: refuse it */
+	if (len & (BLK_SECTOR_SIZE - 1))
+		return -EINVAL;
 
 	while (done < len) {
+		direct = vblk_dma_addressable(data + done);
 		chunk = len - done;
-		if (chunk > max)
-			chunk = max;
 
-		bytes = chunk;
+		/*
+		 * At most what the device allows; a buffer it cannot be
+		 * pointed at stops at the end of the bounce buffer.
+		 */
+		if (chunk > v->max_xfer)
+			chunk = v->max_xfer;
 
-		if (type == VIRTIO_BLK_T_OUT)
-			memcpy(v->bounce, data + done, bytes);
+		if (!direct && (chunk > VBLK_BOUNCE_SIZE))
+			chunk = VBLK_BOUNCE_SIZE;
 
-		vblk_chain(v, type, (off + done) >> BLK_SECTOR_SHIFT,
-			bounce_pa, bytes);
+		if (direct) {
+			io.va = data + done;
+			io.pa = virt_to_phys(data + done);
+			io.len = chunk;
+		} else {
+			if (type == VIRTIO_BLK_T_OUT)
+				memcpy(v->bounce, data + done, chunk);
 
-		ret = vblk_kick(v);
+			vblk_io_bounce(v, chunk, &io);
+		}
+
+		vblk_chain(v, type, (off + done) >> BLK_SECTOR_SHIFT, &io);
+		ret = vblk_kick(v, &io);
 		if (ret != 0)
 			break;
 
-		if (type == VIRTIO_BLK_T_IN) {
-			invalidate_cache(v->bounce, bytes);
-			memcpy(data + done, v->bounce, bytes);
-		}
+		if (!direct && (type == VIRTIO_BLK_T_IN))
+			memcpy(data + done, v->bounce, chunk);
 
 		done += chunk;
 	}
@@ -198,15 +238,15 @@ static int vblk_write(struct block_device *bd, uint64_t lba,
 static int vblk_flush(struct block_device *bd)
 {
 	struct vblk *v = bd->priv;
+	struct vblk_io io = {.len = 0};
 
 	/* a device that never announced a cache has nothing to push out */
 	if (!v->flush)
 		return 0;
 
-	vblk_chain(v, VIRTIO_BLK_T_FLUSH, 0,
-		v->vq.tail_pa + VBLK_OFF_BOUNCE, 0);
+	vblk_chain(v, VIRTIO_BLK_T_FLUSH, 0, &io);
 
-	return vblk_kick(v);
+	return vblk_kick(v, &io);
 }
 
 static const struct block_operations vblk_ops = {
@@ -220,7 +260,7 @@ static int __init vblk_probe(struct device *dev)
 	int ret = 0;
 	struct vblk *v = NULL;
 	struct device_node *dn = NULL;
-	uint32_t features = 0, blk_size = 0;
+	uint32_t features = 0, blk_size = 0, size_max = 0;
 	uint64_t capacity = 0;
 
 	dn = container_of(dev, struct device_node, dev);
@@ -281,9 +321,8 @@ static int __init vblk_probe(struct device *dev)
 			blk_size = BLK_SECTOR_SIZE;
 
 		/*
-		 * One request carries at most the bounce buffer, so a device
-		 * whose block is larger than that cannot be driven here: it
-		 * would have to be asked for a part of a block.
+		 * A block larger than the bounce buffer would have to be
+		 * asked for a part of a block: not supported.
 		 */
 		if (blk_size > VBLK_BOUNCE_SIZE) {
 			ret = -ENOTSUP;
@@ -291,10 +330,18 @@ static int __init vblk_probe(struct device *dev)
 		}
 	}
 
+	/* what the device names, or the conservative default */
+	v->max_xfer = (size_t)VBLK_MAX_SECTORS << BLK_SECTOR_SHIFT;
+	if (features & (1u << VIRTIO_BLK_F_SIZE_MAX)) {
+		size_max = virtio_config_read(v->vdev, VBLK_CFG_SIZE_MAX);
+		if (size_max >= blk_size)
+			v->max_xfer = size_max & ~(blk_size - 1);
+	}
+
 	/* the bus gives it a name, and works the shift out, as it registers */
 	v->bd.blk_size = blk_size;
 	v->bd.nr_blocks = capacity / (blk_size >> BLK_SECTOR_SHIFT);
-	v->ro = !!(features & (1u << VIRTIO_BLK_F_RO));
+	v->bd.read_only = !!(features & (1u << VIRTIO_BLK_F_RO));
 	v->flush = !!(features & (1u << VIRTIO_BLK_F_FLUSH));
 
 	v->bd.ops = &vblk_ops;
@@ -316,7 +363,8 @@ static int __init vblk_probe(struct device *dev)
 
 	IMSG("virtio-blk %s: %llu blocks of %u bytes%s\n", v->bd.name,
 		(unsigned long long)v->bd.nr_blocks,
-		(unsigned int)v->bd.blk_size, v->ro ? " (read-only)" : "");
+		(unsigned int)v->bd.blk_size,
+		v->bd.read_only ? " (read-only)" : "");
 
 	return 0;
 
