@@ -14,6 +14,7 @@
 #include <of.h>
 
 #include <mtd.h>
+#include <volume_dev.h>
 
 static LIST_HEAD(mtd_list);
 static DECLARE_MUTEX(mtd_list_lock);
@@ -103,6 +104,10 @@ static int mtd_publish(struct mtd_info *mtd, bool locked)
 		(unsigned long)mtd->erasesize,
 		(unsigned long)mtd->writesize,
 		mtd->master ? " (partition)" : "");
+
+	/* a node that cannot be made is not a device that failed */
+	if (volume_dev_add_mtd(mtd->name) != 0)
+		WMSG("%s: no node under /dev\n", mtd->name);
 
 	return 0;
 }

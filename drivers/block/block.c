@@ -11,6 +11,8 @@
 #include <string.h>
 #include <spinlock.h>
 
+#include <volume_dev.h>
+
 static LIST_HEAD(__blkdevs);
 static SPIN_LOCK(__blklock);
 
@@ -116,6 +118,13 @@ int blkdev_register(struct block_device *bd)
 	 */
 	if (!bd->disk)
 		blk_crypto_attach(bd);
+
+	/*
+	 * Publish the node last, as the device ended up; a hidden disk gets
+	 * none, and a node that cannot be made is not a disk that failed.
+	 */
+	if (!blkdev_hidden(bd) && (volume_dev_add_bdev(bd->name) != 0))
+		WMSG("%s: no node under /dev\n", bd->name);
 
 	return 0;
 }

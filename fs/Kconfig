@@ -20,6 +20,33 @@ config DEVFS
 		/dev for the devices drivers.
 		By default this option is essential.
 
+config FS_VOLUME_DEV
+	bool "Storages under /dev"
+	depends on DEVFS && (BLK || MTD)
+	default n
+	help
+		Publish every storage the build knows as a node under /dev:
+		each disk the block bus publishes, and each flash the MTD
+		layer publishes, the whole device as well as every partition
+		of it. A process the device tree lets through can then read
+		and write the medium as it stands: dump a partition with dd,
+		check a magic number, put an image back.
+
+		The node is one open volume, so what it can do is what the
+		storage can do. A disk is given to one writer at a time, and
+		a reader may look at one a mount already holds; a flash has
+		no such rule, and an erase is a request of its own
+		(STORAGE_CMD_ERASE, whose block size STORAGE_CMD_INFO
+		answers), only for a caller that opened the node for writing.
+		A node opened for writing on a storage that cannot take it --
+		a read-only partition, a read-only disk -- is refused at open,
+		the way the block layer and the MTD character device refuse
+		one; a reader node still reports the geometry.
+
+		This is a debugging and bring-up facility, not a way to store
+		anything: the layers above a raw window do not know about it.
+		Leave it off on a product build.
+
 config FATFS
 	bool "Support the fatfs (fat12/16/32)"
 	help
