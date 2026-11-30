@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
  * Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
- * Volumes: byte addressable storage a file system can live on
- *
- * Two backends for now, one interface: a RAM image that is its own
- * storage, and a block device that has to be staged through buffers.
+ * Volumes: one byte-addressable interface over RAM, a block device or MTD.
  */
 
 #include <errno.h>
@@ -19,6 +16,10 @@
 #include <block.h>
 #endif
 
+#if defined(CONFIG_MTD)
+#include <mtd.h>
+#endif
+
 /* every transfer has to stay inside the volume */
 static inline bool vol_in_range(const struct fs_volume *vol, uint64_t off,
 		size_t len)
@@ -31,10 +32,7 @@ static inline bool vol_in_range(const struct fs_volume *vol, uint64_t off,
 static int ram_vol_read(struct fs_volume *vol, uint64_t off, void *buf,
 		size_t len)
 {
-	if (!vol_in_range(vol, off, len))
-		return -EINVAL;
-
-	memcpy(buf, (char *)vol->ctx + vol->off + off, len);
+	memcpy(buf, (char *)vol->ctx + off, len);
 
 	return 0;
 }
@@ -42,10 +40,7 @@ static int ram_vol_read(struct fs_volume *vol, uint64_t off, void *buf,
 static int ram_vol_write(struct fs_volume *vol, uint64_t off,
 		const void *buf, size_t len)
 {
-	if (!vol_in_range(vol, off, len))
-		return -EINVAL;
-
-	memcpy((char *)vol->ctx + vol->off + off, buf, len);
+	memcpy((char *)vol->ctx + off, buf, len);
 
 	return 0;
 }
@@ -56,7 +51,7 @@ static const struct fs_volume_ops ram_volume_ops = {
 	.write = ram_vol_write,
 };
 
-int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size)
+int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size, bool write)
 {
 	if (!vol || !addr || !size)
 		return -EINVAL;
@@ -66,6 +61,9 @@ int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size)
 	vol->ops = &ram_volume_ops;
 	vol->ctx = addr;
 	vol->capacity = size;
+	vol->erasesize = 0;
+	vol->blksize = 1;
+	vol->writable = write;
 
 	return 0;
 }
@@ -85,6 +83,7 @@ struct blk_volume {
 	uint64_t cache_lba;
 	bool cache_valid;
 	bool cache_dirty;
+	bool holds_reader;	/* opened with the reader slot */
 };
 
 static int blk_vol_flush_block(struct blk_volume *bvol)
@@ -157,11 +156,8 @@ static int blk_vol_xfer(struct blk_volume *bvol, uint64_t pos, char *buf,
 			return ret;
 
 		/*
-		 * The request bypasses the cache, so a copy of a block it
-		 * covers is no longer the bytes the device holds: drop it
-		 * instead of handing the stale copy out on the next partial
-		 * access. The flush above already put back whatever was
-		 * dirty, so nothing is lost here.
+		 * The request bypassed the cache; the flush above put back
+		 * whatever was dirty, so dropping the copy loses nothing.
 		 */
 		if (bvol->cache_valid && (bvol->cache_lba >= lba) &&
 				(bvol->cache_lba - lba < nblk))
@@ -200,19 +196,13 @@ static int blk_vol_xfer(struct blk_volume *bvol, uint64_t pos, char *buf,
 static int blk_vol_read(struct fs_volume *vol, uint64_t off, void *buf,
 		size_t len)
 {
-	if (!vol_in_range(vol, off, len))
-		return -EINVAL;
-
-	return blk_vol_xfer(vol->ctx, vol->off + off, buf, len, false);
+	return blk_vol_xfer(vol->ctx, off, buf, len, false);
 }
 
 static int blk_vol_write(struct fs_volume *vol, uint64_t off,
 		const void *buf, size_t len)
 {
-	if (!vol_in_range(vol, off, len))
-		return -EINVAL;
-
-	return blk_vol_xfer(vol->ctx, vol->off + off, (char *)buf, len, true);
+	return blk_vol_xfer(vol->ctx, off, (char *)buf, len, true);
 }
 
 static int blk_vol_sync(struct fs_volume *vol)
@@ -237,7 +227,8 @@ static void blk_vol_destroy(struct fs_volume *vol)
 	/* the volume goes away, give the device its cached block */
 	blk_vol_flush_block(bvol);
 	kfree(bvol->cache);
-	blkdev_put(bvol->bd);
+	/* give the device back the slot this volume took */
+	blkdev_put(bvol->bd, !bvol->holds_reader);
 	kfree(bvol);
 
 	vol->ctx = NULL;
@@ -250,7 +241,7 @@ static const struct fs_volume_ops blk_volume_ops = {
 	.destroy = blk_vol_destroy,
 };
 
-int fs_volume_bdev(struct fs_volume *vol, const char *name, uint64_t off)
+int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write)
 {
 	struct block_device *bd = NULL;
 	struct blk_volume *bvol = NULL;
@@ -259,47 +250,58 @@ int fs_volume_bdev(struct fs_volume *vol, const char *name, uint64_t off)
 	if (!vol || !name)
 		return -EINVAL;
 
-	bd = blkdev_open(name);
+	bd = blkdev_open(name, write);
 	if (!bd)
 		return -ENODEV;
 
 	capacity = (uint64_t)bd->nr_blocks << bd->blk_shift;
 
-	/* a volume starts on a block boundary and inside the device */
-	if ((off & (bd->blk_size - 1)) || (off >= capacity)) {
-		blkdev_put(bd);
-		return -EINVAL;
-	}
-
 	bvol = kzalloc(sizeof(struct blk_volume));
 	if (!bvol) {
-		blkdev_put(bd);
+		blkdev_put(bd, write);
 		return -ENOMEM;
 	}
 
 	bvol->cache = kmalloc(bd->blk_size);
 	if (!bvol->cache) {
 		kfree(bvol);
-		blkdev_put(bd);
+		blkdev_put(bd, write);
 		return -ENOMEM;
 	}
 
 	bvol->bd = bd;
+	bvol->holds_reader = !write;
 
 	/* nothing of the previous volume may survive, @vol belongs to us */
 	memset(vol, 0, sizeof(*vol));
 
 	vol->ops = &blk_volume_ops;
 	vol->ctx = bvol;
-	vol->off = off;
-	vol->capacity = capacity - off;
+	vol->capacity = capacity;
+	vol->erasesize = 0;
+	vol->blksize = bd->blk_size;
+	/* a device that announced read-only stays one for a write open */
+	vol->writable = write && !bd->read_only;
 
 	return 0;
 }
 
-/* one mount of @tmpl, at the name the storage is known by */
+#else /* !CONFIG_BLK */
+
+int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write)
+{
+	return -ENODEV;
+}
+
+#endif /* CONFIG_BLK */
+
+#if defined(CONFIG_BLK) || defined(CONFIG_MTD)
+/*
+ * One mount of @tmpl, named after the storage, with mount and path on the
+ * heap (FS_MNT_ALLOC). @ro mounts read-only.
+ */
 static int fs_volume_mount_storage(const struct file_system *tmpl,
-		const char *name)
+		const char *name, bool ro)
 {
 	struct file_system *fs = NULL;
 	char *dir = NULL;
@@ -321,6 +323,9 @@ static int fs_volume_mount_storage(const struct file_system *tmpl,
 	*fs = *tmpl;
 	fs->mnt.path = dir;
 	fs->mnt.dev = name;
+	fs->flags |= FS_MNT_ALLOC;
+	if (ro)
+		fs->flags |= FS_RO;
 
 	ret = fs_mount(fs);
 	if (ret == 0)
@@ -332,38 +337,159 @@ out:
 
 	return ret;
 }
+#endif /* CONFIG_BLK || CONFIG_MTD */
 
 /*
- * The storages are the list on the block bus; which of them a mount may use
- * is decided next to the code that opens one.
+ * Walk the storages of the kind this build offers; each file system type
+ * answers which of them are its own.
  */
-void fs_volume_mount_all(const struct file_system *tmpl)
+#if defined(CONFIG_BLK)
+static void fs_volume_mount_bdevs(const struct file_system *tmpl)
 {
 	struct block_device *bd = NULL;
 	int ret = 0;
-
-	if (!tmpl || !tmpl->mount)
-		return;
 
 	for_each_blkdev(bd) {
 		/* a mount uses the encrypted device when there is a key */
 		if (blkdev_is_encrypted(bd) != IS_ENABLED(CONFIG_BLK_CRYPTO))
 			continue;
 
-		ret = fs_volume_mount_storage(tmpl, bd->name);
+		ret = fs_volume_mount_storage(tmpl, bd->name, bd->read_only);
 		if (ret != 0)
 			WMSG("/%s not mounted: %d\n", bd->name, ret);
 	}
 }
+#else
+static void fs_volume_mount_bdevs(const struct file_system *tmpl) {}
+#endif
 
-#else /* !CONFIG_BLK */
+#if defined(CONFIG_MTD)
+static void fs_volume_mount_mtds(const struct file_system *tmpl)
+{
+	struct mtd_info *mtd = NULL;
+	int ret = 0;
 
-int fs_volume_bdev(struct fs_volume *vol, const char *name, uint64_t off)
+	for (mtd = mtd_next(NULL); mtd; mtd = mtd_next(mtd)) {
+		/*
+		 * A partition is a mount. A master is a mount only when it
+		 * has no partitions (a flash that the device tree exposes
+		 * as one whole device).
+		 */
+		if (!mtd->master && mtd_has_partitions(mtd))
+			continue;
+
+		/*
+		 * What a storage holds is the board's, spelled in its fstype
+		 * property. Trying every file system in turn would say the
+		 * same thing with a WMSG per mismatch.
+		 */
+		if (!mtd->fstype[0] || (strcmp(mtd->fstype, tmpl->name) != 0))
+			continue;
+
+		/* a medium that cannot be written is mounted read-only */
+		ret = fs_volume_mount_storage(tmpl, mtd->name,
+				!(mtd->flags & MTD_WRITEABLE));
+		if (ret != 0)
+			WMSG("/%s not mounted: %d\n", mtd->name, ret);
+	}
+}
+#else
+static void fs_volume_mount_mtds(const struct file_system *tmpl) {}
+#endif
+
+void fs_volume_mount_all(const struct file_system *tmpl)
+{
+	if (!tmpl || !tmpl->mount)
+		return;
+
+	switch (fs_source(tmpl)) {
+	case FS_SRC_BDEV:
+		fs_volume_mount_bdevs(tmpl);
+		break;
+
+	case FS_SRC_MTD:
+		fs_volume_mount_mtds(tmpl);
+		break;
+
+	default:
+		break;
+	}
+}
+
+/* ---- an MTD device or partition ----------------------------------- */
+
+#if defined(CONFIG_MTD)
+
+static int mtd_vol_read(struct fs_volume *vol, uint64_t off, void *buf,
+		size_t len)
+{
+	return mtd_read(vol->ctx, off, buf, len);
+}
+
+static int mtd_vol_write(struct fs_volume *vol, uint64_t off,
+		const void *buf, size_t len)
+{
+	return mtd_write(vol->ctx, off, buf, len);
+}
+
+static int mtd_vol_erase(struct fs_volume *vol, uint64_t off, size_t len)
+{
+	return mtd_erase(vol->ctx, off, len);
+}
+
+static int mtd_vol_is_locked(struct fs_volume *vol, uint64_t off, size_t len)
+{
+	return mtd_is_locked(vol->ctx, off, len);
+}
+
+static int mtd_vol_sync(struct fs_volume *vol)
+{
+	return mtd_sync(vol->ctx);
+}
+
+static const struct fs_volume_ops mtd_volume_ops = {
+	.read = mtd_vol_read,
+	.write = mtd_vol_write,
+	.erase = mtd_vol_erase,
+	.is_locked = mtd_vol_is_locked,
+	.sync = mtd_vol_sync,
+};
+
+int fs_volume_mtd(struct fs_volume *vol, const char *name, bool write)
+{
+	struct mtd_info *mtd = NULL;
+
+	if (!vol || !name)
+		return -EINVAL;
+
+	mtd = mtd_by_name(name);
+	if (!mtd)
+		return -ENODEV;
+
+	memset(vol, 0, sizeof(*vol));
+
+	/*
+	 * An MTD device lives for good, so the volume borrows it: there is
+	 * nothing to allocate and nothing to release.
+	 */
+	vol->ops = &mtd_volume_ops;
+	vol->ctx = mtd;
+	vol->capacity = mtd->size;
+	vol->erasesize = mtd->erasesize;
+	vol->blksize = mtd->writesize;
+	vol->writable = write && (mtd->flags & MTD_WRITEABLE);
+
+	return 0;
+}
+
+#else /* !CONFIG_MTD */
+
+int fs_volume_mtd(struct fs_volume *vol, const char *name, bool write)
 {
 	return -ENODEV;
 }
 
-#endif /* CONFIG_BLK */
+#endif /* CONFIG_MTD */
 
 void fs_volume_destroy(struct fs_volume *vol)
 {
@@ -383,13 +509,21 @@ int fs_volume_setup(struct file_system *fs)
 	if (!fs)
 		return -EINVAL;
 
+	/* what the mount asked for; the medium has its say below */
 	switch (fs_source(fs)) {
 	case FS_SRC_RAM:
-		ret = fs_volume_ram(&fs->mnt.vol, fs->mnt.addr, fs->mnt.size);
+		ret = fs_volume_ram(&fs->mnt.vol, fs->mnt.addr, fs->mnt.size,
+				!(fs->flags & FS_RO));
 		break;
 
 	case FS_SRC_BDEV:
-		ret = fs_volume_bdev(&fs->mnt.vol, fs->mnt.dev, fs->mnt.off);
+		ret = fs_volume_bdev(&fs->mnt.vol, fs->mnt.dev,
+				!(fs->flags & FS_RO));
+		break;
+
+	case FS_SRC_MTD:
+		ret = fs_volume_mtd(&fs->mnt.vol, fs->mnt.dev,
+				!(fs->flags & FS_RO));
 		break;
 
 	case FS_SRC_NONE:
@@ -398,6 +532,14 @@ int fs_volume_setup(struct file_system *fs)
 	default:
 		return -EINVAL;
 	}
+
+	/*
+	 * The medium has the last word: a read-only disk or a protected
+	 * partition makes the mount read-only however the caller asked.
+	 */
+	if ((ret == 0) && (fs_source(fs) != FS_SRC_NONE) &&
+			!fs->mnt.vol.writable)
+		fs->flags |= FS_RO;
 
 	return ret;
 }
@@ -416,4 +558,63 @@ int fs_volume_sync(struct fs_volume *vol)
 		synced = vol->ops->sync(vol);
 
 	return latched ? latched : synced;
+}
+
+int fs_volume_read(struct fs_volume *vol, uint64_t off, void *buf, size_t len)
+{
+	if (!vol || !vol->ops || !vol->ops->read)
+		return -EINVAL;
+
+	if (!vol_in_range(vol, off, len))
+		return -EINVAL;
+
+	return vol->ops->read(vol, off, buf, len);
+}
+
+int fs_volume_write(struct fs_volume *vol, uint64_t off, const void *buf,
+		size_t len)
+{
+	if (!vol || !vol->ops || !vol->ops->write)
+		return -EINVAL;
+
+	/* one place answers for every backend: a reader cannot write */
+	if (!vol->writable)
+		return -EROFS;
+
+	if (!vol_in_range(vol, off, len))
+		return -EINVAL;
+
+	return vol->ops->write(vol, off, buf, len);
+}
+
+int fs_volume_erase(struct fs_volume *vol, uint64_t off, size_t len)
+{
+	if (!vol || !vol->ops)
+		return -EINVAL;
+
+	/* a block device has nothing to erase */
+	if (!vol->ops->erase)
+		return -ENOTSUP;
+
+	if (!vol->writable)
+		return -EROFS;
+
+	if (!vol_in_range(vol, off, len))
+		return -EINVAL;
+
+	return vol->ops->erase(vol, off, len);
+}
+
+int fs_volume_is_locked(struct fs_volume *vol, uint64_t off, size_t len)
+{
+	if (!vol || !vol->ops)
+		return -EINVAL;
+
+	if (!vol->ops->is_locked)
+		return -ENOTSUP;
+
+	if (!vol_in_range(vol, off, len))
+		return -EINVAL;
+
+	return vol->ops->is_locked(vol, off, len);
 }

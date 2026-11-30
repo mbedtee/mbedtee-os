@@ -45,17 +45,21 @@ extern "C" {
 #define FS_SRC_NONE		0	/* the FS brings its own storage */
 #define FS_SRC_RAM		1	/* a plain image in memory */
 #define FS_SRC_BDEV		2	/* a block device */
+#define FS_SRC_MTD		3	/* an MTD device or partition */
 
 #define FS_PROC_PREFIX	(1u << 8)	/* each process gets its own folder */
 #define FS_RO			(1u << 9)	/* mount it read only */
-/* absence is expected, so a failed mount is not worth a message */
-#define FS_OPTIONAL		(1u << 10)
+#define FS_OPTIONAL		(1u << 10)	/* absent is possible */
+
+/* the framework allocated mount and path; the teardown frees both */
+#define FS_MNT_ALLOC	(1u << 11)
+
+/* fs_mount() made the directory, so the teardown removes it */
+#define FS_MNT_MADE		(1u << 12)
 
 /*
- * The mount point and, once fs_mount() ran, the volume behind it. The union
- * holds what the mount declared: fs_volume_setup() builds the volume from
- * them, and the storage owner keeps reading them (@addr, @dev). The volume,
- * not the file system, owns the latched write-back error.
+ * The mount point and, once mounted, the volume behind it. The union is what
+ * the mount declared; @dev is never freed on its own.
  */
 struct fs_mnt {
 	const char *path;	/* mount point */
@@ -68,19 +72,16 @@ struct fs_mnt {
 			void *addr;	/* FS_SRC_RAM: the image */
 			size_t size;
 		};
-		struct {
-			const char *dev; /* FS_SRC_BDEV: device name */
-			uint64_t off;
-		};
+		const char *dev;	/* FS_SRC_BDEV/MTD: device name */
 	};
 };
 
 struct file_system {
-	/* instance label, for display only */
+	/*
+	 * The type name: the fstype a storage carries, the name sys_mount()
+	 * takes, and the label a debug dump shows.
+	 */
 	const char *name;
-
-	/* what this mount declared, FS_SRC_* | FS_* */
-	uint16_t flags;
 
 	/* mount point, volume and the parameters it was built from */
 	struct fs_mnt mnt;
@@ -93,18 +94,21 @@ struct file_system {
 	/* what can be done with a file of this FS */
 	const struct file_operations *fops;
 
-	/* FS reference counter */
+	/* holders using the mount; the table keeps it alive, not this count */
 	int refc;
+	/* what this mount declared, FS_SRC_* | FS_* */
+	uint16_t flags;
 
 	/* FS specific callbacks */
 	int (*mount)(struct file_system *fs);
 	int (*umount)(struct file_system *fs);
 	/*
-	 * Push this FS's own caches to the volume and drop them; the
-	 * framework flushes the volume itself. It cannot fail: a failed
-	 * write-back is recorded on the volume and reported from there.
+	 * Push caches and volume out under the FS lock, so no write slips
+	 * between the two halves. Leave it out when the volume caches nothing
+	 * (RAM, MTD): the framework then syncs the volume. A mount with no
+	 * volume of its own (REEFS) commits through this hook.
 	 */
-	void (*flush)(struct file_system *fs);
+	int (*flush)(struct file_system *fs);
 	/* total and free space on the mount, for statfs() */
 	int (*statfs)(struct file_system *fs, struct statfs *st);
 	int (*getpath)(struct file_path *path);
@@ -233,19 +237,31 @@ int alloc_kpath(const char *src, struct file_path *p);
 int alloc_path(const char *src, struct file_path *p);
 void free_path(struct file_path *p);
 
-/* mount / unmount the known FS */
+/* mount @fs at the point it names */
 int fs_mount(struct file_system *fs);
+
+/*
+ * Take @fs down: hooks, volume, point and memory. The caller holds the only
+ * reference and the call consumes it; -EBUSY changes nothing.
+ */
 int fs_umount(struct file_system *fs);
+
+/* a type a caller may name at run time; storage-backed types only */
+void fs_type_register(const struct file_system *tmpl);
 
 /* common FS path handling  */
 int fs_getpath(struct file_path *path);
 void fs_putpath(struct file_path *path);
 
-/* flush every mount and the volume behind it, for a system suspend */
+/* push every mount out for a system suspend; the table cannot change */
 void fs_suspend(void);
 
 /* reference counter will be increased / decreased */
 struct file_system *fs_get(const char *path);
+
+/* the mount at exactly @path, unlike fs_get() which takes the deepest */
+struct file_system *fs_get_exact(const char *path);
+
 void fs_put(struct file_system *fs);
 
 #ifdef __cplusplus

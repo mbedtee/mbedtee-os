@@ -31,7 +31,7 @@ static int win_mirror(struct fatfs *fs, struct win *w, int bytes,
 		return 0;
 
 	for (j = 1; (j < fs->nr_fats) && (ret == 0); j++)
-		ret = w->vol->ops->write(w->vol,
+		ret = fs_volume_write(w->vol,
 				(uint64_t)(w->sect + j * fs->fsize) * fs->ssize,
 				src, bytes);
 
@@ -131,7 +131,7 @@ uint8_t *win_load(struct fatfs *fs, struct win *w, int sect, bool read)
 	if (!read)
 		return w->buf;
 
-	ret = w->vol->ops->read(w->vol, off, w->buf, w->size);
+	ret = fs_volume_read(w->vol, off, w->buf, w->size);
 	if (ret != 0) {
 		/* the window holds nothing usable: the next load reads again */
 		w->sect = -1;
@@ -189,7 +189,7 @@ int win_flush(struct fatfs *fs, struct win *w)
 	off = w->dirty_from;
 	len = w->dirty_to - off;
 
-	ret = w->vol->ops->write(w->vol, win_off(fs, w) + off,
+	ret = fs_volume_write(w->vol, win_off(fs, w) + off,
 			w->buf + off, len);
 
 	/* a whole sector at the window start is what the second FAT copies */

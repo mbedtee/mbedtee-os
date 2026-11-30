@@ -15,6 +15,10 @@ extern "C" {
 #define STORAGE_NAME_MAX	32
 #define STORAGE_FSTYPE_MAX	16
 
+/* "/dev/" + name: enough for any storage path, no size arithmetic needed */
+#define STORAGE_DEV_PREFIX		"/dev/"
+#define STORAGE_DEV_PATH_MAX	(sizeof(STORAGE_DEV_PREFIX) + STORAGE_NAME_MAX)
+
 #ifdef __cplusplus
 }
 #endif

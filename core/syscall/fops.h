@@ -46,6 +46,10 @@ long do_syscall_mkdir(const char *path, mode_t mode);
 
 long do_syscall_rmdir(const char *path);
 
+long do_syscall_mount(const char *fstype, const char *dev, const char *path);
+
+long do_syscall_umount(const char *path);
+
 long do_syscall_readdir(int fd, void *buf, size_t cnt);
 
 long do_syscall_mmap(void *addr, size_t length, int prot,

@@ -14,6 +14,12 @@ static SPIN_LOCK(__fslock);
 static LIST_HEAD(__fslist);
 
 /*
+ * Serializes table changes against walks that cannot hold the spinlock
+ * (the suspend flush, the per-process folders).
+ */
+static DECLARE_MUTEX(__fsmount_lock);
+
+/*
  * create "<mnt>/<name>" below a mount point. @path is the caller's
  * scratch buffer: this runs while a mount is being set up, and another
  * FS_PATH_MAX buffer on that stack does not fit a 32-bit kernel (usually 4KB).
@@ -45,11 +51,14 @@ void fs_mkdir_proc(const char *name)
 	if (!path)
 		return;
 
+	mutex_lock(&__fsmount_lock);
 	list_for_each_entry_safe(fs, _fs, &__fslist, node) {
 		if (!(fs->flags & FS_PROC_PREFIX))
 			continue;
+
 		fs_mkdir_at(fs->mnt.path, name, path, FS_PATH_MAX);
 	}
+	mutex_unlock(&__fsmount_lock);
 
 	kfree(path);
 }
@@ -63,31 +72,91 @@ static void fs_default_ops(struct file_system *fs)
 		fs->putpath = fs_putpath;
 }
 
+/*
+ * Land on a real directory, creating it (and marking it for the teardown)
+ * when missing.
+ */
+static int fs_mount_point(struct file_system *fs, bool *made)
+{
+	struct stat st;
+	int ret = 0;
+
+	/* the root is the tree every other path is resolved through */
+	if (strcmp(fs->mnt.path, "/") == 0)
+		return 0;
+
+	ret = sys_mkdir(fs->mnt.path, 0700);
+	if (ret == 0) {
+		*made = true;
+		return 0;
+	}
+
+	if (ret != -EEXIST)
+		return ret;
+
+	ret = sys_stat(fs->mnt.path, &st);
+	if (ret != 0)
+		return ret;
+
+	return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+}
+
+/*
+ * Two mounts cannot share a point, nor a storage: each would keep its own
+ * idea of what is on it. Caller holds the table lock.
+ */
+static int fs_conflict_locked(const struct file_system *fs)
+{
+	uint8_t src = fs_source(fs);
+	struct file_system *curr = NULL;
+
+	list_for_each_entry(curr, &__fslist, node) {
+		if (strcmp(curr->mnt.path, fs->mnt.path) == 0)
+			return -EEXIST;
+
+		if (((src == FS_SRC_MTD) || (src == FS_SRC_BDEV)) &&
+			(fs_source(curr) == src) && curr->mnt.dev &&
+			(strcmp(curr->mnt.dev, fs->mnt.dev) == 0))
+			return -EBUSY;
+	}
+
+	return 0;
+}
+
 int fs_mount(struct file_system *fs)
 {
 	int ret = 0;
 	unsigned long flags = 0;
-	struct file_system *curr = NULL;
 	bool made = false;
+
+	if (!fs)
+		return -EINVAL;
 
 	fs_default_ops(fs);
 
-	/* one mount per point */
+	/* the table stays still for every step of a mount, not just the link */
+	mutex_lock(&__fsmount_lock);
+
 	spin_lock_irqsave(&__fslock, flags);
-	list_for_each_entry(curr, &__fslist, node) {
-		if (strcmp(curr->mnt.path, fs->mnt.path) == 0) {
-			spin_unlock_irqrestore(&__fslock, flags);
-			return -EEXIST;
-		}
-	}
+	ret = fs_conflict_locked(fs);
 	spin_unlock_irqrestore(&__fslock, flags);
+
+	if (ret != 0)
+		goto out;
 
 	ret = fs_volume_setup(fs);
 	if (ret != 0)
-		return ret;
+		goto out;
 
 	if (fs->mount) {
-		made = (sys_mkdir(fs->mnt.path, 0700) == 0);
+		ret = fs_mount_point(fs, &made);
+		if (ret != 0) {
+			if (!(fs->flags & FS_OPTIONAL))
+				EMSG("mount point %s @ %s failed: %d\n",
+					fs->name, fs->mnt.path, ret);
+			fs_volume_destroy(&fs->mnt.vol);
+			goto out;
+		}
 
 		ret = fs->mount(fs);
 		if (ret != 0) {
@@ -101,22 +170,16 @@ int fs_mount(struct file_system *fs)
 			if (made)
 				sys_rmdir(fs->mnt.path);
 			fs_volume_destroy(&fs->mnt.vol);
-			return ret;
+			goto out;
 		}
+
+		/* the point is this mount's to remove, not somebody else's */
+		if (made)
+			fs->flags |= FS_MNT_MADE;
 	}
 
+	/* nothing else changes the table while this holds, so no second look */
 	spin_lock_irqsave(&__fslock, flags);
-	/* another mount may have taken the point while this one was set up */
-	list_for_each_entry(curr, &__fslist, node) {
-		if (strcmp(curr->mnt.path, fs->mnt.path) == 0) {
-			spin_unlock_irqrestore(&__fslock, flags);
-			/* the mount succeeded, so take it down again */
-			if (fs->umount)
-				fs->umount(fs);
-			fs_volume_destroy(&fs->mnt.vol);
-			return -EEXIST;
-		}
-	}
 	list_add_tail(&fs->node, &__fslist);
 	spin_unlock_irqrestore(&__fslock, flags);
 
@@ -125,53 +188,79 @@ int fs_mount(struct file_system *fs)
 		(fs->flags & FS_PROC_PREFIX))
 		process_handle_fs(fs->mnt.path);
 
-	return 0;
-}
+out:
+	mutex_unlock(&__fsmount_lock);
 
-int fs_umount(struct file_system *fs)
-{
-	int ret = -EINVAL;
-	unsigned long flags = 0;
-	const char *path = NULL;
-	int synced = 0;
-	int (*umount_fn)(struct file_system *fs) = NULL;
-
-	if (fs) {
-		spin_lock_irqsave(&__fslock, flags);
-		if (fs->refc == 0) {
-			path = fs->mnt.path;
-			list_del(&fs->node);
-			umount_fn = fs->umount;
-			ret = 0;
-		} else {
-			ret = -EBUSY;
-		}
-		spin_unlock_irqrestore(&__fslock, flags);
-	}
-
-	if (ret != 0)
-		return ret;
-
-	/* cached bytes first, then the FS state, then the volume */
-	if (fs->flush)
-		fs->flush(fs);
-
-	/* the FS gets to say what its own teardown found */
-	if (umount_fn)
-		ret = umount_fn(fs);
-
-	synced = fs_volume_sync(&fs->mnt.vol);
-	fs_volume_destroy(&fs->mnt.vol);
-	sys_rmdir(path);
-
-	return ret != 0 ? ret : synced;
+	return ret;
 }
 
 /*
- * Does @path land inside the FS mounted at @mnt, and how much of it does the
- * mount point cover? 0 when @path is not below @mnt at all.
- *
- * A bare prefix is not enough, "/blk10" is not inside "/blk1".
+ * Take down what fs_mount() built: flush, umount, volume, point, memory.
+ */
+static int fs_teardown(struct file_system *fs)
+{
+	const char *path = fs->mnt.path;
+	int flushed = 0, synced = 0;
+	int ret = 0;
+
+	/* cached bytes first, the volume with them, then the FS state */
+	if (fs->flush)
+		flushed = fs->flush(fs);
+
+	if (fs->umount)
+		ret = fs->umount(fs);
+
+	/* whatever the umount wrote still sits in the volume */
+	synced = fs_volume_sync(&fs->mnt.vol);
+	fs_volume_destroy(&fs->mnt.vol);
+
+	/* only a point this mount made goes away with it */
+	if (fs->flags & FS_MNT_MADE)
+		sys_rmdir(path);
+
+	if (fs->flags & FS_MNT_ALLOC) {
+		kfree((char *)path);
+		kfree(fs);
+	}
+
+	if (ret == 0)
+		ret = flushed;
+
+	if (ret == 0)
+		ret = synced;
+
+	return ret;
+}
+
+/*
+ * Take @fs off the table; it goes when it has no other holder and nothing
+ * is mounted below it.
+ */
+static int fs_detach_locked(struct file_system *fs)
+{
+	struct file_system *curr = NULL;
+	size_t len = strlen(fs->mnt.path);
+
+	if (fs->refc != 1)
+		return -EBUSY;
+
+	/* a mount below this one has to go first */
+	list_for_each_entry(curr, &__fslist, node) {
+		if ((curr != fs) &&
+			(strncmp(curr->mnt.path, fs->mnt.path, len) == 0) &&
+			(curr->mnt.path[len] == '/'))
+			return -EBUSY;
+	}
+
+	fs->refc = 0;
+	list_del(&fs->node);
+
+	return 0;
+}
+
+/*
+ * How much of @path the mount point covers; 0 when it is not below it
+ * ("/blk10" is not inside "/blk1").
  */
 static size_t fs_path_match(const char *path, const char *mnt)
 {
@@ -227,6 +316,10 @@ static struct file_system *fs_of(const char *path)
 	return best_match;
 }
 
+/*
+ * The deepest mount @path falls under, with one hold taken on it, or NULL
+ * when there is no mount at all. While it is held it cannot be taken down.
+ */
 struct file_system *fs_get(const char *path)
 {
 	unsigned long flags = 0;
@@ -244,6 +337,30 @@ struct file_system *fs_get(const char *path)
 	return fs;
 }
 
+/* the mount at exactly @path, not the deepest mount @path falls under */
+struct file_system *fs_get_exact(const char *path)
+{
+	unsigned long flags = 0;
+	struct file_system *fs = NULL;
+	bool found = false;
+
+	if (!path)
+		return NULL;
+
+	spin_lock_irqsave(&__fslock, flags);
+	list_for_each_entry(fs, &__fslist, node) {
+		if (strcmp(fs->mnt.path, path) == 0) {
+			fs->refc++;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&__fslock, flags);
+
+	return found ? fs : NULL;
+}
+
+/* drop the hold fs_get() took; nothing is unmounted when it reaches zero */
 void fs_put(struct file_system *fs)
 {
 	unsigned long flags = 0;
@@ -254,6 +371,36 @@ void fs_put(struct file_system *fs)
 		fs->refc--;
 		spin_unlock_irqrestore(&__fslock, flags);
 	}
+}
+
+int fs_umount(struct file_system *fs)
+{
+	unsigned long flags = 0;
+	int ret = 0;
+
+	if (!fs)
+		return -EINVAL;
+
+	/* every other path is resolved through the root, so it never goes */
+	if (strcmp(fs->mnt.path, "/") == 0)
+		return -EBUSY;
+
+	/* the unmount is one table change, like the mount it undoes */
+	mutex_lock(&__fsmount_lock);
+	spin_lock_irqsave(&__fslock, flags);
+	ret = fs_detach_locked(fs);
+	spin_unlock_irqrestore(&__fslock, flags);
+
+	/*
+	 * Keep the table still until storage and point are gone: a mount
+	 * that slipped in could open the same device again.
+	 */
+	if (ret == 0)
+		ret = fs_teardown(fs);
+
+	mutex_unlock(&__fsmount_lock);
+
+	return ret;
 }
 
 int fs_getpath(struct file_path *p)
@@ -278,7 +425,7 @@ int fs_getpath(struct file_path *p)
 
 	/*
 	 * Calculate suffix: the path relative to the mount point.
-	 * For "/ree/file" on mount "/ree", suffix is "/file".
+	 * For "/ts/file" on mount "/ts", suffix is "/file".
 	 */
 	suffix = p->path + mnt_len;
 	if (p->path[0] != '/' && mnt_len > 0)
@@ -296,7 +443,7 @@ int fs_getpath(struct file_path *p)
 	ptr = dst;
 	end = dst + alloc_len;
 
-	/* 1. Mount point (e.g. "/ree" or "/") */
+	/* 1. Mount point (e.g. "/ts" or "/") */
 	ptr += strlcpy(ptr, fs->mnt.path, end - ptr);
 
 	/* 2. Prefix for non-privileged processes */
@@ -327,23 +474,29 @@ void fs_putpath(struct file_path *p)
 }
 
 /*
- * Prepare every mount for a system suspend.
- *
- * Per mount: the FS pushes its own caches out and drops them, then the
- * framework flushes the volume. This runs before the drivers are quiesced,
- * and because the caches are dropped, resuming needs nothing from the FS.
+ * Last mounted first, like the device walk that follows. A FS with a cache
+ * flushes it and the volume under its own lock; one without leaves the
+ * volume to the framework; one with no volume at all commits through its
+ * own flush.
  */
 void fs_suspend(void)
 {
 	struct file_system *fs = NULL;
+	int ret = 0;
+
+	mutex_lock(&__fsmount_lock);
 
 	list_for_each_entry_reverse(fs, &__fslist, node) {
 		if (fs->flush)
-			fs->flush(fs);
+			ret = fs->flush(fs);
+		else
+			ret = fs_volume_sync(&fs->mnt.vol);
 
-		if (fs_volume_sync(&fs->mnt.vol) != 0)
-			EMSG("%s: volume flush failed\n", fs->mnt.path);
+		if (ret != 0)
+			EMSG("%s: flush failed, %d\n", fs->mnt.path, ret);
 	}
+
+	mutex_unlock(&__fsmount_lock);
 }
 
 #define FS_DEBUGFS_MAX	16
@@ -395,7 +548,7 @@ static int fs_debugfs_info(struct debugfs_file *d)
 		else
 			strlcpy(addr, "-", sizeof(addr));
 
-		debugfs_printf(d, "%-8s%-8s%-4s%-9s%-9s%s\n", fs->name,
+		debugfs_printf(d, "%-10s%-8s%-4s%-9s%-9s%s\n", fs->name,
 			fs->mnt.path, (fs->flags & FS_RO) ? "ro" : "rw",
 			totsz, freesz, addr);
 	}

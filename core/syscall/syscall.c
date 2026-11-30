@@ -40,6 +40,7 @@
 
 #include <sys/eventfd.h>
 #include <file.h>
+#include <fs.h>
 #include <sys/spawn.h>
 
 #include "fops.h"
@@ -1391,6 +1392,28 @@ static long syscall_get_proc_info(struct thread_ctx *regs)
 	return 0;
 }
 
+/*
+ * Mounting and taking a mount down change the tree every process sees, so
+ * they are the privileged caller's calls to make and nobody else's.
+ */
+static long syscall_mount(struct thread_ctx *regs)
+{
+	if (!current->proc->c->privilege)
+		return -EACCES;
+
+	return do_syscall_mount((const char *)regs->r[ARG_REG + 1],
+			(const char *)regs->r[ARG_REG + 2],
+			(const char *)regs->r[ARG_REG + 3]);
+}
+
+static long syscall_umount(struct thread_ctx *regs)
+{
+	if (!current->proc->c->privilege)
+		return -EACCES;
+
+	return do_syscall_umount((const char *)regs->r[ARG_REG + 1]);
+}
+
 static long syscall_stat(struct thread_ctx *regs)
 {
 	return do_syscall_stat((const char *)regs->r[ARG_REG + 1],
@@ -1536,6 +1559,9 @@ static const syscall_fn syscall_routines[] = {
 	syscall_get_property,		/* SYSCALL_GET_PROPERTY */
 	syscall_get_funcname,		/* SYSCALL_GET_FUNCNAME */
 	syscall_get_proc_info,		/* SYSCALL_GET_PROC_INFO */
+
+	syscall_mount,				/* SYSCALL_MOUNT */
+	syscall_umount,				/* SYSCALL_UMOUNT */
 };
 
 /*

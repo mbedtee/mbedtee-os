@@ -23,10 +23,10 @@ int fat_umount(struct file_system *fs);
 int fat_format(struct fs_volume *vol, const char *name);
 
 /*
- * Push every cached sector to the volume and drop the windows. The framework
- * calls it before it flushes the volume itself.
+ * Push every cached sector to the volume, and the volume to its medium, under
+ * the lock every operation of this mount takes.
  */
-void fat_flush(struct file_system *fs);
+int fat_flush(struct file_system *fs);
 
 #ifdef __cplusplus
 }

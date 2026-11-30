@@ -6,7 +6,7 @@ user-syscall-cflags-y +=
 user-syscall-uobjs-$(CONFIG_SYSCALL) += \
 	stubs.o dirent.o lock.o sched.o pipe.o eventfd.o sem.o \
 	sleep.o ioctl.o dup.o mmap.o time.o \
-	mqueue.o shm.o
+	mqueue.o shm.o mount.o
 
 user-syscall-uobjs-$(CONFIG_POLL) += poll.o
 

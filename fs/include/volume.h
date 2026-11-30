@@ -16,13 +16,12 @@ extern "C" {
 #include <stdbool.h>
 
 /*
- * A volume is byte addressable storage: a RAM image, a block device, an
- * encrypted wrapper around either. A file system works on one through these
- * calls and knows nothing else about it.
+ * A volume is byte-addressable storage: RAM, a block device, an encrypted
+ * wrapper, an MTD device. A file system works on one through these calls.
  *
- * Nothing here is locked: a volume belongs to the one mount that owns it,
- * and that mount serializes its calls. That is what lets a backend keep
- * state between them, one cached block or one staged record.
+ * Nothing here is locked or range-checked: the one mount that owns the volume
+ * serializes its calls, and fs_volume_read() and friends have already checked
+ * @capacity.
  */
 struct fs_volume;
 
@@ -30,6 +29,10 @@ struct fs_volume_ops {
 	int (*read)(struct fs_volume *vol, uint64_t off, void *buf, size_t len);
 	int (*write)(struct fs_volume *vol, uint64_t off, const void *buf,
 			size_t len);
+	/* erase a run of erase blocks, for a flash file system */
+	int (*erase)(struct fs_volume *vol, uint64_t off, size_t len);
+	/* hardware block protection, read only; NULL when there is none */
+	int (*is_locked)(struct fs_volume *vol, uint64_t off, size_t len);
 	int (*sync)(struct fs_volume *vol);
 	/* release what the constructor below allocated, may be NULL */
 	void (*destroy)(struct fs_volume *vol);
@@ -39,7 +42,9 @@ struct fs_volume {
 	const struct fs_volume_ops *ops;
 	void *ctx;		/* private to the backend */
 	uint64_t capacity;	/* bytes */
-	uint64_t off;		/* where the volume starts in the backend */
+	uint32_t erasesize;	/* smallest erase block, 0 when not flash */
+	uint32_t blksize;	/* the unit the storage moves, for display */
+	bool writable;		/* a write here is not refused as read-only */
 	int err;		/* first write-back error, reported once */
 };
 
@@ -73,20 +78,26 @@ static inline int fs_volume_take_err(struct fs_volume *vol, int fallback)
 }
 
 /*
- * Both constructors fill in a volume the caller owns. The RAM one needs only
- * the image; the block one also needs a live device and the heap for its
- * cached block. Return 0 or a negative errno, and fs_volume_destroy() undoes
- * either. There is no get to pair with: a volume is not reference counted.
+ * The constructors fill in a volume the caller owns; fs_volume_destroy()
+ * undoes any of them. @write asks for the writer/reader slot on a disk, or
+ * for a writable flash; a volume nobody asked to write refuses writes.
  */
-int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size);
-int fs_volume_bdev(struct fs_volume *vol, const char *name, uint64_t off);
+int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size, bool write);
+int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write);
+int fs_volume_mtd(struct fs_volume *vol, const char *name, bool write);
 void fs_volume_destroy(struct fs_volume *vol);
 
-/*
- * Flush the backend and report what went wrong, including an error a file
- * system recorded earlier. Taking it is what keeps one failure from being
- * logged twice.
- */
+int fs_volume_read(struct fs_volume *vol, uint64_t off, void *buf, size_t len);
+int fs_volume_write(struct fs_volume *vol, uint64_t off, const void *buf,
+		size_t len);
+
+/* erase a run of erase blocks from a flash backed volume */
+int fs_volume_erase(struct fs_volume *vol, uint64_t off, size_t len);
+
+/* 1 when the medium refuses the whole range, 0 when some can be written */
+int fs_volume_is_locked(struct fs_volume *vol, uint64_t off, size_t len);
+
+/* flush the backend and report a latched error once */
 int fs_volume_sync(struct fs_volume *vol);
 
 struct file_system;
@@ -94,7 +105,8 @@ struct file_system;
 /*
  * Build the volume a mount declared: the source in its flags picks the
  * constructor and the parameters come from the mount itself, so neither the
- * framework nor a file system has to know which storages exist.
+ * framework nor a file system has to know which storages exist. A medium that
+ * cannot take a write makes the mount read-only, whoever asked for it.
  */
 int fs_volume_setup(struct file_system *fs);
 

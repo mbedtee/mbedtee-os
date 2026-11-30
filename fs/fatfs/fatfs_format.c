@@ -184,7 +184,7 @@ static int fmt_zero(struct fs_volume *vol, uint64_t off, uint32_t nsec)
 	memset(zero, 0, sizeof(zero));
 
 	for (i = 0; i < nsec; i++) {
-		ret = vol->ops->write(vol, off + (uint64_t)i * FMT_SSIZE,
+		ret = fs_volume_write(vol, off + (uint64_t)i * FMT_SSIZE,
 				zero, sizeof(zero));
 		if (ret != 0)
 			return ret;
@@ -290,7 +290,7 @@ int fat_format(struct fs_volume *vol, const char *name)
 	uint32_t i = 0, volid = 0;
 	int ret = 0;
 
-	if (!vol || !name || !vol->ops || !vol->ops->write || !vol->ops->read)
+	if (!vol || !name)
 		return -EINVAL;
 
 	ret = fmt_choose(&layout, vol->capacity);
@@ -301,7 +301,7 @@ int fat_format(struct fs_volume *vol, const char *name)
 	}
 
 	/* nothing of somebody else's may be in the way */
-	ret = vol->ops->read(vol, 0, sec, sizeof(sec));
+	ret = fs_volume_read(vol, 0, sec, sizeof(sec));
 	if (ret != 0)
 		return ret;
 
@@ -318,7 +318,7 @@ int fat_format(struct fs_volume *vol, const char *name)
 	for (i = 0; i < FMT_NFATS; i++) {
 		off = (uint64_t)(layout.resvd + i * layout.fsize) * FMT_SSIZE;
 
-		ret = vol->ops->write(vol, off, sec, sizeof(sec));
+		ret = fs_volume_write(vol, off, sec, sizeof(sec));
 		if (ret != 0)
 			return ret;
 
@@ -343,7 +343,7 @@ int fat_format(struct fs_volume *vol, const char *name)
 		for (i = 0; i < 2; i++) {
 			off = (uint64_t)(i ? FMT_BKBOOT_SEC + 1 : FSI_SECBASE) *
 					FMT_SSIZE;
-			ret = vol->ops->write(vol, off, sec, sizeof(sec));
+			ret = fs_volume_write(vol, off, sec, sizeof(sec));
 			if (ret != 0)
 				return ret;
 		}
@@ -356,21 +356,19 @@ int fat_format(struct fs_volume *vol, const char *name)
 	fmt_boot(&layout, sec, volid);
 
 	if (layout.fmt == FAT32) {
-		ret = vol->ops->write(vol, (uint64_t)FMT_BKBOOT_SEC * FMT_SSIZE,
+		ret = fs_volume_write(vol, (uint64_t)FMT_BKBOOT_SEC * FMT_SSIZE,
 				sec, sizeof(sec));
 		if (ret != 0)
 			return ret;
 	}
 
-	ret = vol->ops->write(vol, 0, sec, sizeof(sec));
+	ret = fs_volume_write(vol, 0, sec, sizeof(sec));
 	if (ret != 0)
 		return ret;
 
-	if (vol->ops->sync) {
-		ret = vol->ops->sync(vol);
-		if (ret != 0)
-			return ret;
-	}
+	ret = fs_volume_sync(vol);
+	if (ret != 0)
+		return ret;
 
 	/* the geometry, the same way bcr_format() names the blocks it made */
 	IMSG("%s: formatted, %u clusters of %u bytes\n", name,

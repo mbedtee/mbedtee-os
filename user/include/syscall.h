@@ -123,6 +123,9 @@
 #define SYSCALL_GET_FUNCNAME            93
 #define SYSCALL_GET_PROC_INFO           94
 
+#define SYSCALL_MOUNT                   95
+#define SYSCALL_UMOUNT                  96
+
 #if !defined(__ASSEMBLY__)
 
 #ifdef __cplusplus

@@ -255,6 +255,9 @@ int sys_mkdir(const char *path, mode_t mode);
 
 int sys_rmdir(const char *path);
 
+int sys_mount(const char *fstype, const char *dev, const char *path);
+int sys_umount(const char *path);
+
 ssize_t sys_readdir(int fd, struct dirent *d, size_t cnt);
 
 int sys_dup(int oldfd);

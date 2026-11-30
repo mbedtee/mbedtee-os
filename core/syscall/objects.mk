@@ -5,7 +5,7 @@ core-syscall-cflags-y += -Wstack-usage=2048
 
 core-syscall-$(CONFIG_SYSCALL) += \
 	syscall.o sbrk.o mmap.o \
-	fops.o utimer.o ulock.o
+	fops.o mount.o utimer.o ulock.o
 
 core-syscall-$(CONFIG_POLL) += poll.o
 

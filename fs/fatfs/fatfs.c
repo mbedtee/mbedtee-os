@@ -2874,10 +2874,7 @@ out:
 	return ret;
 }
 
-/*
- * Put what the windows hold on the media: the data, the FAT, the directory.
- * The device cache is the framework's job.
- */
+/* put the windows on the media: data, FAT, directory; the volume follows */
 static void fat_writeback(struct fatfs *fs)
 {
 	/* the hint sector goes first: it shares the directory window */
@@ -2893,6 +2890,14 @@ static void fat_writeback(struct fatfs *fs)
 	dir_win_release(fs);
 }
 
+/* windows then volume, under fs->lock so no write slips between them */
+static int fat_writeout(struct fatfs *fs)
+{
+	fat_writeback(fs);
+
+	return fs_volume_sync(fs->vol);
+}
+
 static int fat_sync(struct file *f)
 {
 	struct f_info *fi = f->priv;
@@ -2903,10 +2908,8 @@ static int fat_sync(struct file *f)
 
 	inode_stage(fs, fi->inode);
 
-	fat_writeback(fs);
-
 	/* fsync covers the device cache too, not only the file system */
-	ret = fs_volume_sync(fs->vol);
+	ret = fat_writeout(fs);
 
 	unlock_fatfs(fs);
 
@@ -2948,19 +2951,22 @@ static int fat_statfs(struct file_system *pfs, struct statfs *st)
 	return 0;
 }
 
-/* Push every sector out and drop the windows; the error stays on the volume. */
-void fat_flush(struct file_system *pfs)
+/* the whole mount out, volume and device cache included */
+int fat_flush(struct file_system *pfs)
 {
 	struct fatfs *fs = pfs->priv;
+	int ret = 0;
 
 	if (!fs)
-		return;
+		return 0;
 
 	lock_fatfs(fs);
 
-	fat_writeback(fs);
+	ret = fat_writeout(fs);
 
 	unlock_fatfs(fs);
+
+	return ret;
 }
 
 int fat_umount(struct file_system *pfs)
@@ -2982,7 +2988,7 @@ int fat_umount(struct file_system *pfs)
 
 	mutex_destroy(&fs->lock);
 
-	/* fs_umount() releases the volume once this returns */
+	/* the framework releases the volume once this returns */
 	kfree(fs->fat_win[0].buf);
 	kfree(fs->fat_win[1].buf);
 	kfree(fs->dir_win.buf);
@@ -3013,7 +3019,7 @@ int fat_mount(struct file_system *pfs)
 	struct fs_volume *vol = &pfs->mnt.vol;
 
 	/* the BPB lives at the start of the first sector */
-	ret = vol->ops->read(vol, 0, boot, FAT_BPB_SIZE);
+	ret = fs_volume_read(vol, 0, boot, FAT_BPB_SIZE);
 	if (ret != 0)
 		return ret;
 
@@ -3021,7 +3027,7 @@ int fat_mount(struct file_system *pfs)
 		return -EINVAL;
 
 	/* the signature sits at the tail of the sector, read it on its own */
-	ret = vol->ops->read(vol, BS_BOOTSIG, sig, sizeof(sig));
+	ret = fs_volume_read(vol, BS_BOOTSIG, sig, sizeof(sig));
 	if (ret != 0)
 		return ret;
 

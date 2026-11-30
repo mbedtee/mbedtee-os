@@ -68,6 +68,9 @@ static const struct file_system fatfs_disk_fs = {
  */
 static void __init fatfs_data_init(void)
 {
+	/* a caller may bring this type up by name, at a point of its choosing */
+	fs_type_register(&fatfs_disk_fs);
+
 	fs_volume_mount_all(&fatfs_disk_fs);
 }
 
