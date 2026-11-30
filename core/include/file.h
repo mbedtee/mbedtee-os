@@ -212,6 +212,13 @@ static inline void file_get(struct file *f)
 
 int file_put(struct file *f);
 
+/*
+ * Open a file for a caller inside the kernel, without a descriptor: the
+ * handle is the file itself and belongs to whoever asked for it, and
+ * file_put() is what closes it. @flags and @mode are spelled like open()'s
+ */
+int filp_open(struct file **out, const char *path, int flags, mode_t mode);
+
 bool file_can_poll(struct file *f);
 
 ssize_t sys_read(int fd, void *buf, size_t n);

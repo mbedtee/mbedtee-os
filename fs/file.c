@@ -300,6 +300,10 @@ static int file_alloc(struct file **ppf,
 	struct file_system *fs = NULL;
 	size_t path_len = strlen(path) + 1;
 
+	/* O_ACCMODE names two bits: 3 is not one of the access modes */
+	if ((fflags & O_ACCMODE) == (O_WRONLY | O_RDWR))
+		return -EINVAL;
+
 	fs = fs_get(path);
 	if (!fs)
 		return -ENOENT;
@@ -904,6 +908,53 @@ static int open_chk_writable(struct file_system *fs, int flags)
 	return fs_chk_writable(fs);
 }
 
+/* the shared open rules first, then the file system's own op */
+static int file_open(struct file *f, mode_t mode, void *arg)
+{
+	int ret = 0;
+
+	ret = open_chk_writable(f->fs, f->flags);
+	if (ret != 0)
+		return ret;
+
+	if (!f->fops->open)
+		return -ENXIO;
+
+	ret = f->fops->open(f, mode, arg);
+	if (ret > 0)
+		ret = -ret;
+
+	return ret;
+}
+
+/*
+ * Open a file for a caller inside the kernel: the file itself, no descriptor.
+ * file_put() is the way back.
+ */
+int filp_open(struct file **out, const char *path, int flags, mode_t mode)
+{
+	struct file *f = NULL;
+	int ret = 0;
+
+	if (!out || !path)
+		return -EINVAL;
+
+	/* a file held by the kernel is closed by it, not at an exec */
+	ret = file_alloc(&f, path, flags & ~O_CLOEXEC);
+	if (ret != 0)
+		return ret;
+
+	ret = file_open(f, mode, NULL);
+	if (ret != 0) {
+		file_free(f);
+		return ret;
+	}
+
+	*out = f;
+
+	return 0;
+}
+
 int fdesc_open_to(struct process *proc, const char *path,
 	int flags, mode_t mode, int fd)
 {
@@ -913,10 +964,6 @@ int fdesc_open_to(struct process *proc, const char *path,
 	int oflags = flags;
 
 	if (!proc || !path)
-		return -EINVAL;
-
-	/* O_ACCMODE names two bits: 3 is not one of the access modes */
-	if ((flags & O_ACCMODE) == (O_WRONLY | O_RDWR))
 		return -EINVAL;
 
 	if ((size_t)fd >= PROCESS_FD_MAX)
@@ -931,22 +978,10 @@ int fdesc_open_to(struct process *proc, const char *path,
 	if (ret != 0)
 		return ret;
 
-	ret = open_chk_writable(f->fs, oflags);
+	ret = file_open(f, mode, NULL);
 	if (ret != 0) {
 		file_free(f);
 		return ret;
-	}
-
-	if (!f->fops->open) {
-		file_free(f);
-		return -ENXIO;
-	}
-
-	ret = f->fops->open(f, mode, NULL);
-	if (ret != 0) {
-		file_free(f);
-		LMSG("failed open %s %d\n", path, ret);
-		return ret > 0 ? -ret : ret;
 	}
 
 	ret = fdesc_dup_to(proc, f, fd);
@@ -1056,35 +1091,25 @@ int sys_open(const char *path, int fflags, ...)
 	va_list ap;
 	int ret = -1;
 	struct file_desc *d = NULL;
-
-	/* O_ACCMODE names two bits: 3 is not one of the access modes */
-	if ((fflags & O_ACCMODE) == (O_WRONLY | O_RDWR))
-		return -EINVAL;
+	mode_t mode = 0;
+	void *arg = NULL;
 
 	ret = fdesc_alloc(&d, path, fflags);
 	if (ret != 0)
 		return ret;
 
-	ret = open_chk_writable(d->file->fs, fflags);
-	if (ret != 0)
-		goto out;
-
-	if (!d->file->fops->open) {
-		ret = -ENXIO;
-		goto out;
-	}
-
+	/*
+	 * The optional arguments are read here only: a call that fails above
+	 * never looks at them.
+	 */
 	va_start(ap, fflags);
-	ret = d->file->fops->open(d->file,
-		va_arg(ap, mode_t), va_arg(ap, void *));
+	mode = va_arg(ap, mode_t);
+	arg = va_arg(ap, void *);
 	va_end(ap);
 
-	if (ret != 0) {
-		if (ret > 0)
-			ret = -ret;
-		LMSG("failed open %s %d\n", path, ret);
+	ret = file_open(d->file, mode, arg);
+	if (ret != 0)
 		goto out;
-	}
 
 	ret = d->fd;
 	fdesc_publish(d);
