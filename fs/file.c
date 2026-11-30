@@ -1160,6 +1160,19 @@ out:
 	return ret;
 }
 
+static ssize_t file_write_sync(struct file *f, ssize_t ret)
+{
+	int err = 0;
+
+	if ((ret <= 0) || !(f->flags & (O_SYNC | O_DSYNC)) ||
+			!f->fops->fsync)
+		return ret;
+
+	err = f->fops->fsync(f);
+
+	return err != 0 ? err : ret;
+}
+
 ssize_t sys_write(int fd, const void *buf, size_t cnt)
 {
 	ssize_t ret = -EBADF;
@@ -1190,6 +1203,7 @@ ssize_t sys_write(int fd, const void *buf, size_t cnt)
 	ret = d->file->fops->write(d->file, buf, cnt);
 
 out:
+	ret = file_write_sync(d->file, ret);
 	fdesc_put(d);
 	return ret;
 }
@@ -1370,6 +1384,8 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 	f->fops->lseek(f, saved_pos, SEEK_SET);
 
 out:
+	/* a positional write honours O_SYNC like the plain one does */
+	ret = file_write_sync(f, ret);
 	fdesc_put(d);
 	return ret;
 }
