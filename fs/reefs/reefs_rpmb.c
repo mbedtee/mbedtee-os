@@ -19,7 +19,7 @@
 
 /*
  * Build RPMB mirror path from REEFS path
- * REEFS file: /ree/TA/file
+ * REEFS file: /ts/TA/file
  * RPMB mirror: /rpmb/TA/file.reefs.hdr (stores reefs_hdr)
  *
  * RPMB FS uses flat namespace with '/' in filename,

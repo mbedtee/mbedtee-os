@@ -208,11 +208,53 @@ config LITTLEFS_BLOCK_CYCLES
 		active blocks more heavily.
 
 config REEFS
-	bool "Support the REE file system"
-	depends on RPC && KERNEL_MBEDCRYPTO
+	bool "Support REEFS, the encrypted TA trusted storage"
+	depends on KERNEL_MBEDCRYPTO && (RPC || LITTLEFS)
 	help
 		Say Y here to enable support for REEFS
 		for the TA Trusted Storage.
+
+		REEFS is mounted at /ts, the TEE's trusted storage: the
+		persistent objects of the TAs live there, encrypted and
+		integrity protected. The name is the service, not where the
+		bytes are: the backend below decides that.
+
+		A plain littlefs partition (such as /data) is the other
+		choice: unencrypted local storage, for data that only has to
+		survive a power cut. Encrypting flash the TEE alone can read
+		brings nothing unless the threat is a flash that leaves the
+		board, or a copy of it replayed later.
+
+choice
+	prompt "Where the REE files live"
+	depends on REEFS
+	default REEFS_BACKEND_RPC if RPC
+	default REEFS_BACKEND_LFS
+	help
+		REEFS encrypts and lays out the files, the backend moves the
+		encrypted bytes.
+
+config REEFS_BACKEND_RPC
+	bool "In the REE file system, over RPC"
+	depends on RPC
+	help
+		The files live in a directory of the REE file system: every
+		operation becomes an RPC, and REEFS mounts once the REE
+		daemon answers. The TEE needs a REE to reach its files.
+
+config REEFS_BACKEND_LFS
+	bool "In a local volume, through the VFS"
+	depends on LITTLEFS
+	help
+		The files live in the littlefs volume the device tree labels
+		"tstore": the encrypted bytes stay in the TEE's own flash,
+		and no REE takes part in reaching them.
+
+		The volume is mounted at /tstore like every other labelled
+		partition, and the files of REEFS at /ts are the files below
+		it.
+
+endchoice
 
 config REEFS_ANTIROLLBACK_RPMB
 	bool "REEFS anti-rollback protection via RPMB"
@@ -221,6 +263,10 @@ config REEFS_ANTIROLLBACK_RPMB
 		Say Y here to enable anti-rollback protection for REEFS.
 		This mirrors file headers to RPMB to detect and prevent
 		rollback attacks on REE-stored files.
+
+		With REEFS_BACKEND_LFS the flash is in the TEE's own hands,
+		but a whole volume can still be replaced: this mirror is the
+		one anchor outside it.
 
 config RPMBFS
 	bool "Support the RPMB file system"

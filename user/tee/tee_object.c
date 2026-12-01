@@ -21,7 +21,7 @@
 #include "tee_api_priv.h"
 
 #define INVALID_STORAGEID(n)  ((n) != TEE_STORAGE_PRIVATE)
-#define PERSISTENT_OBJ_PATH "/ree/"
+#define PERSISTENT_OBJ_PATH "/ts/"
 
 static TEE_Result __TEE_CheckObjectID(const void *objectID, size_t len)
 {

@@ -2,6 +2,13 @@
 /*
  * Copyright (c) 2019 Xing Loong <xing.xl.loong@gmail.com>
  * REEFS (TEE to access REE file system)
+ *
+ * The files at /ts: REEFS encrypts and lays them out, a backend moves the
+ * bytes - over RPC to the REE daemon, or through the VFS into littlefs.
+ *
+ *   sys_* -> file.c -> reefs.c -> reefs_backend ops
+ *                                  |- rpc: the REE daemon
+ *                                  \- lfs: filp_open -> littlefs
  */
 
 #include <fs.h>
@@ -19,7 +26,7 @@
 #include <mbedtee_memcmp.h>
 #include <mbedcrypto.h>
 
-#include <reefs_rpc.h>
+#include <reefs_backend.h>
 #include <otp_huk.h>
 
 #include "reefs_rpmb.h"
@@ -56,23 +63,22 @@ struct reefs_inode {
 	struct list_head node;
 	struct mutex lock;
 	char *path;
-	int reefd;
+	/* the file the backend holds for this inode, NULL until it is opened */
+	struct reefs_file *reefd;
 	int refcnt;
-	int dirty;
-	int rpmb_dirty;
-	int unlinked;
+	bool dirty;
+	bool rpmb_dirty;
+	bool unlinked;
 	struct reefs_hdr hdr;
 	struct mbedcrypto_aes_gcm_ctx gcm_ctx;
 };
 
 struct reefs_fdesc {
 	struct reefs_inode *inode;
-	/* file descriptor in REEFS */
-	int reefd;
+	/* the backend handle a directory descriptor reads through */
+	struct reefs_file *reefd;
 	/* file type, REG or DIR ? */
 	int type;
-	/* file header struct */
-	struct reefs_hdr hdr;
 };
 
 struct reefs {
@@ -156,8 +162,8 @@ static inline struct reefs *file2reefs(struct file *f)
 }
 
 /*
- * Update file timestamps.
- * Similar to Linux VFS touch_atime/update_time.
+ * Update file timestamps: a create sets all three, a write bumps mtime and
+ * ctime.
  */
 static void reefs_update_time(uint64_t *atime,
 	uint64_t *mtime, uint64_t *ctime)
@@ -246,17 +252,22 @@ out:
 
 /*
  * Create the REE file, which must not exist yet, and write the header that
- * carries its key. The payload starts empty. Returns the reef fd.
+ * carries its key. The payload starts empty. The handle comes back in @rfp.
  */
-static int reefs_create_hdr(struct file *f, struct reefs_hdr *hdr)
+static int reefs_create_hdr(struct file *f, struct reefs_hdr *hdr,
+		struct reefs_file **rfp)
 {
-	int ret = -1, fd = -1;
+	int ret = -1;
 	int flags = (f->flags & ~O_ACCMODE) | O_RDWR | O_CREAT | O_TRUNC | O_EXCL;
 	struct reefs_hdr ehdr = {0};
+	struct reefs_file *rf = NULL;
 
-	fd = reefs_rpc_open(f->path, flags);
-	if (fd < 0)
-		return fd;
+	ret = reefs_backend_open(&rf, f->path, flags);
+	if (ret != 0)
+		return ret;
+
+	/* the path was free: a mirror for it belongs to a file that is gone */
+	reefs_rpmb_unlink(f->path);
 
 	reefs_fill_hdr(hdr, 0, 0);
 
@@ -266,11 +277,17 @@ static int reefs_create_hdr(struct file *f, struct reefs_hdr *hdr)
 	if (ret != 0)
 		goto out;
 
-	ret = reefs_rpc_pwrite(fd, &ehdr, sizeof(struct reefs_hdr), 0);
+	ret = reefs_backend_pwrite(rf, &ehdr, sizeof(struct reefs_hdr), 0);
 	if (ret != sizeof(struct reefs_hdr)) {
 		EMSG("pwrite ret=%d expect=%d\n", ret,
 			(int)sizeof(struct reefs_hdr));
 		ret = (ret < 0) ? ret : -EIO;
+		goto out;
+	}
+
+	ret = reefs_backend_fsync(rf);
+	if (ret != 0) {
+		EMSG("create: fsync failed %d\n", ret);
 		goto out;
 	}
 	ret = 0;
@@ -278,19 +295,24 @@ static int reefs_create_hdr(struct file *f, struct reefs_hdr *hdr)
 out:
 	memset(&ehdr, 0, sizeof(ehdr));
 	if (ret < 0) {
-		reefs_rpc_close(fd);
-		reefs_rpc_unlink(f->path);
+		reefs_backend_close(rf);
+		reefs_backend_unlink(f->path);
 		return ret;
 	}
-	return fd;
+
+	*rfp = rf;
+
+	return 0;
 }
 
 /*
- * Persist @hdr with its version bumped. A persist changes exactly two fields
- * of it, the version and the tag over it, so the caller's copy takes both:
- * that copy is what the RPMB mirror stores.
+ * Persist @hdr with its version bumped, and do not come back until the media
+ * holds it: the header is the file's commit record, so anything built on top
+ * of it - a mirror, a shrink, a name - can follow without ordering itself.
+ * A persist changes exactly two fields of it, the version and the tag over
+ * it, so the caller's copy takes both: that copy is what the mirror stores.
  */
-static int reefs_update_hdr(int fd, struct reefs_hdr *hdr)
+static int reefs_update_hdr(struct reefs_file *rf, struct reefs_hdr *hdr)
 {
 	int ret = -1;
 	struct reefs_hdr nhdr = {0};
@@ -303,11 +325,17 @@ static int reefs_update_hdr(int fd, struct reefs_hdr *hdr)
 	if (ret != 0)
 		return ret;
 
-	ret = reefs_rpc_pwrite(fd, &nhdr, sizeof(struct reefs_hdr), 0);
+	ret = reefs_backend_pwrite(rf, &nhdr, sizeof(struct reefs_hdr), 0);
 	if (ret != sizeof(struct reefs_hdr)) {
 		EMSG("pwrite ret=%d expect=%d\n", ret,
 			(int)sizeof(struct reefs_hdr));
 		return (ret < 0) ? ret : -EIO;
+	}
+
+	ret = reefs_backend_fsync(rf);
+	if (ret != 0) {
+		EMSG("update_hdr: fsync failed %d\n", ret);
+		return ret;
 	}
 
 	hdr->version = nhdr.version;
@@ -317,16 +345,25 @@ static int reefs_update_hdr(int fd, struct reefs_hdr *hdr)
 }
 
 /* read the header of an existing REE file and decrypt it */
-static int reefs_read_hdr(int fd, struct reefs_hdr *hdr)
+static int reefs_read_hdr(struct reefs_file *rf, struct reefs_hdr *hdr)
 {
 	ssize_t rdbytes = -1;
 	int ret = -1;
 
-	rdbytes = reefs_rpc_pread(fd, hdr, sizeof(*hdr), 0);
+	rdbytes = reefs_backend_pread(rf, hdr, sizeof(*hdr), 0);
 	if (rdbytes != sizeof(*hdr)) {
 		EMSG("pread ret=%d expect=%d\n", (int)rdbytes,
 			(int)sizeof(struct reefs_hdr));
-		return (rdbytes < 0) ? rdbytes : -EIO;
+
+		if (rdbytes < 0)
+			return rdbytes;
+
+		/*
+		 * Nothing at all is a create that never landed its header, and
+		 * a caller that asked to create may rebuild it; a short header
+		 * is a damaged one and stays an I/O error.
+		 */
+		return (rdbytes == 0) ? -ENODATA : -EIO;
 	}
 
 	ret = reefs_crypt_hdr(hdr, MBEDCRYPTO_AES_DECRYPT);
@@ -338,69 +375,83 @@ static int reefs_read_hdr(int fd, struct reefs_hdr *hdr)
 	return 0;
 }
 
-/* drop the payload, leaving the REE file with its header only */
-static int reefs_truncate_hdr(int fd, struct reefs_hdr *hdr)
-{
-	int ret = -1;
-
-	hdr->length = 0;
-	reefs_update_time(NULL, &hdr->mtime, &hdr->ctime);
-
-	ret = reefs_update_hdr(fd, hdr);
-	if (ret != 0)
-		return ret;
-
-	return reefs_rpc_ftruncate(fd, sizeof(struct reefs_hdr));
-}
-
 /*
- * Flush inode header to REE file only (no RPMB sync).
- * Used during write for crash consistency without the
- * overhead of RPMB anti-rollback update on every write.
+ * Put @length and the times it changes into @hdr and persist them. The
+ * callers may share @hdr with another open descriptor, so a header that did
+ * not reach the media must not leave its new size here.
  */
-static int reefs_flush_hdr(struct reefs_inode *inode)
+static int reefs_commit_length(struct reefs_file *rf,
+		struct reefs_hdr *hdr, uint64_t length)
 {
 	int ret = 0;
+	struct reefs_hdr old;
 
-	if (inode->dirty) {
-		ret = reefs_update_hdr(inode->reefd, &inode->hdr);
-		if (ret == 0) {
-			inode->dirty = 0;
-			inode->rpmb_dirty = 1;
-		} else {
-			EMSG("flush_hdr: update_hdr failed %d\n", ret);
-		}
-	}
+	memcpy(&old, hdr, sizeof(old));
+	hdr->length = length;
+	reefs_update_time(NULL, &hdr->mtime, &hdr->ctime);
+
+	ret = reefs_update_hdr(rf, hdr);
+	if (ret != 0)
+		memcpy(hdr, &old, sizeof(old));
+
 	return ret;
 }
 
 /*
- * Full flush: the REE header, then its RPMB copy. The two stores are not
- * one, so a copy that fails stays owed (@rpmb_dirty) and the next flush
- * retries it instead of counting it as done.
+ * Drop the payload, leaving the REE file with its header only. The smaller
+ * length reaches the media before the bytes it gives up do: the other order
+ * leaves a header naming data the file no longer holds.
+ */
+static int reefs_truncate_hdr(struct reefs_file *rf, struct reefs_hdr *hdr)
+{
+	int ret = reefs_commit_length(rf, hdr, 0);
+
+	if (ret != 0)
+		return ret;
+
+	return reefs_backend_ftruncate(rf, sizeof(struct reefs_hdr));
+}
+
+/*
+ * Everything the handle holds, on the media: a changed header goes first (the
+ * write itself lands it, payload included), and a clean one still has bytes to
+ * land - an open that only truncated, for one.
+ */
+static int reefs_commit_file(struct reefs_inode *inode)
+{
+	int ret = 0;
+
+	if (!inode->dirty)
+		return reefs_backend_fsync(inode->reefd);
+
+	ret = reefs_update_hdr(inode->reefd, &inode->hdr);
+	if (ret != 0) {
+		EMSG("commit_file: update_hdr failed %d\n", ret);
+		return ret;
+	}
+
+	/* the file took the header, the mirror has to follow it */
+	inode->dirty = 0;
+	inode->rpmb_dirty = 1;
+
+	return 0;
+}
+
+/*
+ * Full flush: the file, then its RPMB copy. The two stores are not one, so a
+ * copy that fails stays owed (@rpmb_dirty) and the next flush retries it
+ * instead of counting it as done. The copy goes last: a mirror may only carry
+ * a header the file already holds.
  */
 static int reefs_flush_inode(struct reefs_inode *inode)
 {
-	bool owed = false;
 	int ret = 0;
 
-	if (inode->dirty) {
-		ret = reefs_update_hdr(inode->reefd, &inode->hdr);
-		if (ret != 0) {
-			EMSG("flush_inode: update_hdr failed %d\n", ret);
-			return ret;
-		}
+	ret = reefs_commit_file(inode);
+	if (ret != 0)
+		return ret;
 
-		/* the REE side took the header, the mirror has to follow it */
-		inode->dirty = 0;
-		owed = true;
-	}
-
-	/* a mirror an earlier flush already owed stays owed until it lands */
-	if (inode->rpmb_dirty)
-		owed = true;
-
-	if (!owed || inode->unlinked)
+	if (!inode->rpmb_dirty || inode->unlinked)
 		return 0;
 
 	ret = reefs_rpmb_store_hdr(inode->path, &inode->hdr);
@@ -418,8 +469,12 @@ static int reefs_fsync(struct file *f)
 	int ret = 0;
 	struct reefs_fdesc *fdesc = f->priv;
 
-	if (!fdesc || !fdesc->inode)
+	if (!fdesc)
 		return -EBADF;
+
+	/* a directory holds no header of its own, so there is nothing to push */
+	if (!fdesc->inode)
+		return 0;
 
 	if (reefs_inode_lock(fdesc->inode) != 0)
 		return -EINTR;
@@ -447,7 +502,7 @@ static struct reefs_inode *reefs_get_inode(
 
 static struct reefs_inode *reefs_alloc_inode(
 	struct reefs *fs, const char *path,
-	int reefd, struct reefs_hdr *hdr)
+	struct reefs_file *rf, struct reefs_hdr *hdr)
 {
 	int ret = 0;
 	struct reefs_inode *inode = kzalloc(sizeof(*inode));
@@ -462,7 +517,7 @@ static struct reefs_inode *reefs_alloc_inode(
 	}
 	strcpy(inode->path, path);
 
-	inode->reefd = reefd;
+	inode->reefd = rf;
 	memcpy(&inode->hdr, hdr, sizeof(*hdr));
 	inode->refcnt = 1;
 
@@ -482,19 +537,79 @@ static struct reefs_inode *reefs_alloc_inode(
 	return inode;
 }
 
-static void reefs_put_inode(struct reefs *fs,
+/* release everything @inode holds; an unlinked one is already off the list */
+static int reefs_free_inode(struct reefs_inode *inode)
+{
+	int ret = 0;
+
+	ret = reefs_backend_close(inode->reefd);
+	if (!inode->unlinked)
+		list_del(&inode->node);
+	mbedcrypto_aes_gcm_cleanup(&inode->gcm_ctx);
+	mutex_destroy(&inode->lock);
+	kfree(inode->path);
+	kfree(inode);
+
+	return ret;
+}
+
+static int reefs_put_inode(struct reefs *fs,
 	struct reefs_inode *inode)
 {
-	if (--inode->refcnt == 0) {
-		reefs_flush_inode(inode);
-		reefs_rpc_close(inode->reefd);
-		if (!inode->unlinked)
-			list_del(&inode->node);
-		mbedcrypto_aes_gcm_cleanup(&inode->gcm_ctx);
-		mutex_destroy(&inode->lock);
-		kfree(inode->path);
-		kfree(inode);
+	int ret = 0, close_ret = 0;
+
+	if (--inode->refcnt != 0)
+		return 0;
+
+	ret = reefs_flush_inode(inode);
+
+	/* only the header is missing, so the next flush can still save it;
+	 * a full medium cannot create files, so this set is one per path */
+	if (ret != 0 && !inode->unlinked)
+		return ret;
+
+	close_ret = reefs_free_inode(inode);
+	if (ret == 0)
+		ret = close_ret;
+
+	return ret;
+}
+
+/*
+ * fs_suspend() pushes every mount out; /ts has no volume to sync, so what
+ * has to reach the medium is each open header together with whatever the
+ * backend still holds.
+ */
+static int reefs_flush(struct file_system *pfs)
+{
+	struct reefs *fs = pfs->priv;
+	struct reefs_inode *inode = NULL, *next = NULL;
+	int ret = 0, err = 0;
+
+	reefs_lock_wait(fs);
+
+	list_for_each_entry_safe(inode, next, &fs->inodes, node) {
+		mutex_lock(&inode->lock);
+		err = reefs_flush_inode(inode);
+		mutex_unlock(&inode->lock);
+
+		if (err != 0) {
+			if (ret == 0)
+				ret = err;
+			continue;
+		}
+
+		/* the failed close that left it here is settled now */
+		if (inode->refcnt == 0) {
+			err = reefs_free_inode(inode);
+			if (err != 0 && ret == 0)
+				ret = err;
+		}
 	}
+
+	reefs_unlock(fs);
+
+	return ret;
 }
 
 static int reefs_crypt_block(off_t pos,
@@ -547,14 +662,14 @@ static ssize_t reefs_read_block(struct reefs_fdesc *fdesc,
 {
 	ssize_t ret = -1;
 	ssize_t rdbytes = 0;
-	int fd = -1;
+	struct reefs_file *rf = NULL;
 
 	if (!fdesc->inode)
 		return -EINVAL;
 
-	fd = fdesc->inode->reefd;
+	rf = fdesc->inode->reefd;
 
-	rdbytes = reefs_rpc_pread(fd, block, sizeof(struct reefs_block), pos);
+	rdbytes = reefs_backend_pread(rf, block, sizeof(struct reefs_block), pos);
 	if (rdbytes != sizeof(struct reefs_block)) {
 		EMSG("pread ret=%d expect=%d\n", (int)rdbytes,
 			(int)sizeof(struct reefs_block));
@@ -576,18 +691,18 @@ static int reefs_write_block(struct reefs_fdesc *fdesc,
 	off_t pos, struct reefs_block *block)
 {
 	int ret = -1;
-	int fd = -1;
+	struct reefs_file *rf = NULL;
 
 	if (!fdesc->inode)
 		return -EINVAL;
 
-	fd = fdesc->inode->reefd;
+	rf = fdesc->inode->reefd;
 
 	ret = reefs_crypt_block(pos, fdesc->inode, block, MBEDCRYPTO_AES_ENCRYPT);
 	if (ret != 0)
 		return ret;
 
-	ret = reefs_rpc_pwrite(fd, block, sizeof(struct reefs_block), pos);
+	ret = reefs_backend_pwrite(rf, block, sizeof(struct reefs_block), pos);
 	if (ret != sizeof(struct reefs_block)) {
 		EMSG("pwrite ret=%d expect=%d\n", ret,
 			(int)sizeof(struct reefs_block));
@@ -599,7 +714,7 @@ static int reefs_write_block(struct reefs_fdesc *fdesc,
 
 static int reefs_openfile(struct reefs *fs, struct file *f)
 {
-	int ret = -1, fd = -1;
+	int ret = -1;
 	int flags = f->flags;
 	/*
 	 * The REE file is always opened O_RDWR: reefs reads the encrypted
@@ -609,6 +724,7 @@ static int reefs_openfile(struct reefs *fs, struct file *f)
 	struct reefs_fdesc *fdesc = NULL;
 	struct reefs_hdr hdr = {0};
 	struct reefs_inode *inode = NULL;
+	struct reefs_file *rf = NULL;
 
 	inode = reefs_get_inode(fs, f->path);
 	if (inode) {
@@ -617,19 +733,30 @@ static int reefs_openfile(struct reefs *fs, struct file *f)
 			return -EEXIST;
 		}
 		if (flags & O_TRUNC) {
+			/* every open descriptor shares this inode and its header */
+			ret = reefs_inode_lock(inode);
+			if (ret != 0) {
+				reefs_put_inode(fs, inode);
+				return ret;
+			}
+
 			ret = reefs_truncate_hdr(inode->reefd, &inode->hdr);
+			if (ret == 0) {
+				/* the REE header is written, its RPMB mirror is not */
+				inode->dirty = 0;
+				inode->rpmb_dirty = 1;
+			}
+			reefs_inode_unlock(inode);
+
 			if (ret < 0) {
 				reefs_put_inode(fs, inode);
 				return ret;
 			}
-			/* the REE header is written, its RPMB mirror is not */
-			inode->dirty = 0;
-			inode->rpmb_dirty = 1;
 		}
 	} else {
 		int retry = 0;
 retry_open:
-		ret = reefs_rpc_open(f->path, O_RDWR);
+		ret = reefs_backend_open(&rf, f->path, O_RDWR);
 		if (ret < 0) {
 			if (ret == -EISDIR)
 				return ret;
@@ -637,23 +764,19 @@ retry_open:
 			if ((flags & O_CREAT) == 0)
 				return ret;
 
-			ret = reefs_create_hdr(f, &hdr);
+			ret = reefs_create_hdr(f, &hdr, &rf);
 			if (ret < 0) {
 				if (ret == -EEXIST && (flags & O_EXCL) == 0 && retry++ < 3)
 					goto retry_open;
 				return ret;
 			}
-
-			fd = ret;
 		} else {
-			fd = ret;
-
 			if (flags & O_EXCL) {
 				ret = -EEXIST;
 				goto close_fd;
 			}
 
-			ret = reefs_read_hdr(fd, &hdr);
+			ret = reefs_read_hdr(rf, &hdr);
 			if (ret < 0) {
 				/*
 				 * If it's a directory, return EISDIR to let caller
@@ -661,6 +784,23 @@ retry_open:
 				 */
 				if (ret == -EISDIR)
 					goto close_fd;
+
+				/*
+				 * A file of no bytes is a create that never landed
+				 * its header - it holds nothing to keep, so a caller
+				 * that asked to create gets a working file instead of
+				 * a name it can never open again.
+				 */
+				if ((ret == -ENODATA) && (flags & O_CREAT)) {
+					reefs_backend_close(rf);
+					ret = reefs_backend_unlink(f->path);
+					if (ret < 0)
+						return ret;
+					ret = reefs_create_hdr(f, &hdr, &rf);
+					if (ret < 0)
+						return ret;
+					goto rebuilt;
+				}
 
 				/*
 				 * REE header read/decrypt failed.
@@ -675,7 +815,7 @@ retry_open:
 				 * Recovered header - write it back to REE file.
 				 * Re-encrypt with incremented version.
 				 */
-				ret = reefs_update_hdr(fd, &hdr);
+				ret = reefs_update_hdr(rf, &hdr);
 				if (ret < 0)
 					goto close_fd;
 			} else {
@@ -689,13 +829,14 @@ retry_open:
 			}
 
 			if (flags & O_TRUNC) {
-				ret = reefs_truncate_hdr(fd, &hdr);
+				ret = reefs_truncate_hdr(rf, &hdr);
 				if (ret < 0)
 					goto close_fd;
 			}
 		}
 
-		inode = reefs_alloc_inode(fs, f->path, fd, &hdr);
+rebuilt:
+		inode = reefs_alloc_inode(fs, f->path, rf, &hdr);
 		if (!inode) {
 			ret = -ENOMEM;
 			goto close_fd;
@@ -714,22 +855,20 @@ retry_open:
 	return 0;
 
 close_fd:
-	reefs_rpc_close(fd);
+	reefs_backend_close(rf);
 	return ret;
 }
 
 static int reefs_opendir(struct reefs *fs, struct file *f)
 {
-	int ret = -1, fd = -1;
+	int ret = -1;
 	int flags = f->flags;
 	struct reefs_fdesc *fdesc = NULL;
-	struct reefs_stat rsp = {0};
+	struct reefs_file *rf = NULL;
 
-	fd = reefs_rpc_opendir(f->path);
-	if (fd < 0) {
-		ret = fd;
+	ret = reefs_backend_opendir(&rf, f->path);
+	if (ret != 0)
 		goto out;
-	}
 
 	/* a directory is never written, created, truncated or appended to */
 	if (flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) {
@@ -743,24 +882,15 @@ static int reefs_opendir(struct reefs *fs, struct file *f)
 		goto out;
 	}
 
-	if (reefs_rpc_fstat(fd, &rsp, REEFS_O_DIRECTORY) == 0) {
-		fdesc->hdr.atime = rsp.rst_atime;
-		fdesc->hdr.mtime = rsp.rst_mtime;
-		fdesc->hdr.ctime = rsp.rst_ctime;
-		fdesc->hdr.length = rsp.rst_size;
-	} else {
-		reefs_update_time(NULL, &fdesc->hdr.mtime, NULL);
-	}
-
-	fdesc->reefd = fd;
+	fdesc->reefd = rf;
 	fdesc->type = DT_DIR;
 	f->flags |= O_DIRECTORY;
 	f->priv = fdesc;
 	ret = 0;
 
 out:
-	if (ret < 0 && fd >= 0)
-		reefs_rpc_closedir(fd);
+	if (ret < 0 && rf)
+		reefs_backend_closedir(rf);
 	return ret;
 }
 
@@ -798,27 +928,31 @@ static int reefs_close(struct file *f)
 {
 	struct reefs *fs = file2reefs(f);
 	struct reefs_fdesc *fdesc = f->priv;
+	int ret = 0;
 
 	if (!fdesc)
 		return -EBADF;
 
 	/*
 	 * The VFS drops the file whatever this returns, so the close cannot be
-	 * given up: it would leak @fdesc and leave the REE handle open.
+	 * given up: it would leak @fdesc and leave the REE handle open. What
+	 * the last reference's flush and the backend's own close report still
+	 * goes back to the caller - on the LFS backend that is where the
+	 * littlefs commit happens.
 	 */
 	reefs_lock_wait(fs);
 
 	f->priv = NULL;
 	if (fdesc->type == DT_DIR)
-		reefs_rpc_closedir(fdesc->reefd);
+		ret = reefs_backend_closedir(fdesc->reefd);
 	else if (fdesc->inode)
-		reefs_put_inode(fs, fdesc->inode);
+		ret = reefs_put_inode(fs, fdesc->inode);
 
 	reefs_unlock(fs);
 
 	kfree(fdesc);
 
-	return 0;
+	return ret;
 }
 
 static ssize_t reefs_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
@@ -893,7 +1027,8 @@ out:
 	 * 1. Reduces flash wear (no header write on every read)
 	 * 2. Avoids issues when TEE/REE time is not synchronized
 	 * 3. atime has little practical value for secure storage
-	 * 4. Similar to Linux 'noatime' mount option commonly used on flash
+	 * 4. The same trade a flash mount makes when it is set up without
+	 *    access-time updates
 	 *
 	 * mtime/ctime are still updated on write operations.
 	 */
@@ -1039,22 +1174,19 @@ static ssize_t reefs_write_at(struct file *f, const void *buf, size_t cnt,
 		offset += wrbytes;
 	}
 
-	if ((uint64_t)*pos + offset > hdr->length)
-		hdr->length = *pos + offset;
-
-	reefs_update_time(NULL, &hdr->mtime, &hdr->ctime);
-
-	fdesc->inode->dirty = 1;
-	if (f->flags & O_SYNC) {
-		ret = reefs_flush_hdr(fdesc->inode);
-		if (ret < 0)
-			goto out;
-	}
-
-	*pos += offset;
-	ret = offset;
-
 out:
+	/* what reached the media is what the call reports */
+	if (offset != 0) {
+		if ((uint64_t)*pos + offset > hdr->length)
+			hdr->length = *pos + offset;
+
+		reefs_update_time(NULL, &hdr->mtime, &hdr->ctime);
+
+		fdesc->inode->dirty = 1;
+
+		*pos += offset;
+		ret = offset;
+	}
 	reefs_inode_unlock(fdesc->inode);
 	/* Clear sensitive data before freeing */
 	memset(block, 0, sizeof(struct reefs_block));
@@ -1095,7 +1227,7 @@ static off_t reefs_lseek(struct file *f, off_t offset, int whence)
 		if (target < 0)
 			return -EINVAL;
 
-		ret = reefs_rpc_seekdir(fdesc->reefd, target);
+		ret = reefs_backend_seekdir(fdesc->reefd, target);
 		if (ret == 0) {
 			f->pos = target;
 			return target;
@@ -1150,11 +1282,11 @@ out:
 
 static int reefs_ftruncate(struct file *f, off_t length)
 {
-	off_t ret = -1, len = 0;
+	off_t ret = -1;
 	struct reefs_fdesc *fdesc = f->priv;
 	struct reefs_hdr *hdr = NULL;
 	struct reefs_block *block = NULL;
-	int fd = -1;
+	struct reefs_file *rf = NULL;
 
 	if (length < 0)
 		return -EFBIG;
@@ -1175,7 +1307,7 @@ static int reefs_ftruncate(struct file *f, off_t length)
 		return -EINTR;
 
 	hdr = &fdesc->inode->hdr;
-	fd = fdesc->inode->reefd;
+	rf = fdesc->inode->reefd;
 
 	if (hdr->length == (uint64_t)length) {
 		reefs_inode_unlock(fdesc->inode);
@@ -1183,22 +1315,35 @@ static int reefs_ftruncate(struct file *f, off_t length)
 	}
 
 	if (hdr->length > (uint64_t)length) {
+		/*
+		 * Shrink: the smaller size reaches the media before the bytes
+		 * it drops do. A crash in between leaves blocks nobody names,
+		 * never a length the REE file cannot back.
+		 */
+		ret = reefs_commit_length(rf, hdr, length);
+		if (ret != 0)
+			goto out;
+
+		/* the file took the header, its RPMB mirror has not */
+		fdesc->inode->dirty = 0;
+		fdesc->inode->rpmb_dirty = 1;
+
 		/* convert TEE len to REE file len */
-		len = reefs_len(length);
-		ret = reefs_rpc_ftruncate(fd, len);
-	} else {
-		block = kmalloc(sizeof(struct reefs_block));
-		if (block)
-			ret = reefs_fill_seekhole(fdesc, block, hdr->length, length);
-		else
-			ret = -ENOMEM;
+		ret = reefs_backend_ftruncate(rf, reefs_len(length));
+		goto out;
 	}
+
+	block = kmalloc(sizeof(struct reefs_block));
+	if (block)
+		ret = reefs_fill_seekhole(fdesc, block, hdr->length, length);
+	else
+		ret = -ENOMEM;
 	if (ret < 0)
 		goto out;
 
+	/* grow: the zero blocks first, the length that names them later */
 	hdr->length = length;
 	reefs_update_time(NULL, &hdr->mtime, &hdr->ctime);
-
 	fdesc->inode->dirty = 1;
 	ret = 0;
 
@@ -1221,19 +1366,11 @@ static int reefs_fstat(struct file *f, struct stat *st)
 		return -EINVAL;
 
 	if (fdesc->type == DT_DIR) {
-		struct reefs_stat rsp = {0};
-
 		st->st_mode = S_IFDIR;
 		st->st_blocks = 1;
 		st->st_blksize = sizeof(((struct reefs_block *)0)->payload);
 
-		ret = reefs_rpc_fstat(fdesc->reefd, &rsp, REEFS_O_DIRECTORY);
-		if (ret == 0) {
-			st->st_size = rsp.rst_size;
-			st->st_atime = rsp.rst_atime;
-			st->st_mtime = rsp.rst_mtime;
-			st->st_ctime = rsp.rst_ctime;
-		}
+		ret = reefs_backend_fstat(fdesc->reefd, st);
 	} else {
 		if (!fdesc->inode)
 			return -EBADF;
@@ -1310,7 +1447,7 @@ static int reefs_rename(struct file_system *pfs,
 		 * Source file not in cache.
 		 * Perform RPC rename and invalidate destination inode if cached.
 		 */
-		ret = reefs_rpc_rename(oldpath, newpath);
+		ret = reefs_backend_rename(oldpath, newpath);
 		if (ret == 0) {
 			reefs_rpmb_rename(oldpath, newpath);
 
@@ -1371,7 +1508,7 @@ static int reefs_rename(struct file_system *pfs,
 	}
 
 	/* Perform RPC rename */
-	ret = reefs_rpc_rename(oldpath, newpath);
+	ret = reefs_backend_rename(oldpath, newpath);
 	if (ret != 0)
 		goto out_free_nodes;
 
@@ -1383,12 +1520,17 @@ static int reefs_rename(struct file_system *pfs,
 	 * Must do this BEFORE updating source inode paths, otherwise
 	 * reefs_get_inode(newpath) would find the renamed source inode
 	 * instead of the overwritten destination inode.
+	 *
+	 * rename(x, x) keeps the name it was given: there the lookup would
+	 * find the source itself and de-list a file that still exists.
 	 */
-	inode = reefs_get_inode(fs, newpath);
-	if (inode) {
-		inode->unlinked = 1;
-		list_del(&inode->node);
-		reefs_put_inode(fs, inode); /* drop the get reference */
+	if (oldlen != newlen || memcmp(oldpath, newpath, oldlen) != 0) {
+		inode = reefs_get_inode(fs, newpath);
+		if (inode) {
+			inode->unlinked = 1;
+			list_del(&inode->node);
+			reefs_put_inode(fs, inode); /* drop the get reference */
+		}
 	}
 
 	/* Apply updates: transfer ownership of path buffers to inodes */
@@ -1421,7 +1563,7 @@ static int reefs_unlink(struct file_system *pfs, const char *path)
 	if (reefs_lock(fs) != 0)
 		return -EINTR;
 
-	ret = reefs_rpc_unlink(path);
+	ret = reefs_backend_unlink(path);
 	if (ret == 0 || ret == -ENOENT) {
 		/* Unlink RPMB mirror */
 		reefs_rpmb_unlink(path);
@@ -1443,12 +1585,7 @@ static int reefs_unlink(struct file_system *pfs, const char *path)
 static ssize_t reefs_readdir(struct file *f,
 	struct dirent *d, size_t cnt)
 {
-	unsigned char *rbuf = NULL;
-	ssize_t ret = 0, str_len = 0;
-	ssize_t rdbytes = 0, lastdoff = f->pos;
 	struct reefs_fdesc *fdesc = f->priv;
-	struct reefs_dirent *r = NULL;
-	size_t buf_size = 1024;
 
 	if (!fdesc)
 		return -EBADF;
@@ -1459,56 +1596,7 @@ static ssize_t reefs_readdir(struct file *f,
 	if (!d && cnt != 0)
 		return -EINVAL;
 
-	rbuf = kmalloc(buf_size);
-	if (!rbuf)
-		return -ENOMEM;
-
-	while (cnt != 0) {
-		size_t want = min(buf_size, cnt);
-
-		r = (struct reefs_dirent *)rbuf;
-		rdbytes = reefs_rpc_readdir(fdesc->reefd, r, want);
-		if (rdbytes <= 0) {
-			if (ret == 0 && rdbytes < 0)
-				ret = rdbytes;
-			goto out;
-		}
-
-		/* a batch less than half full ends the directory */
-		if ((size_t)rdbytes < (want >> 1))
-			cnt = 0;
-		else
-			cnt -= rdbytes;
-
-		while (rdbytes) {
-			d->d_reclen = r->d_reclen;
-			str_len = strnlen(r->d_name, rdbytes) + 1;
-
-			if (d->d_reclen == 0 ||
-				(size_t)str_len > d->d_reclen ||
-				d->d_reclen > rdbytes) {
-				if (ret == 0)
-					ret = -E2BIG;
-				goto out;
-			}
-
-			f->pos = lastdoff;
-			lastdoff = r->d_off;
-			d->d_off = r->d_off;
-			d->d_type = r->d_type;
-
-			memcpy(d->d_name, r->d_name, str_len);
-
-			ret += d->d_reclen;
-			rdbytes -= d->d_reclen;
-			r = (void *)r + d->d_reclen;
-			d = (void *)d + d->d_reclen;
-		}
-	}
-
-out:
-	kfree(rbuf);
-	return ret;
+	return reefs_backend_readdir(fdesc->reefd, d, cnt, &f->pos);
 }
 
 static int reefs_mkdir(struct file_system *pfs,
@@ -1517,7 +1605,7 @@ static int reefs_mkdir(struct file_system *pfs,
 	if (!path)
 		return -EINVAL;
 
-	return reefs_rpc_mkdir(path, mode);
+	return reefs_backend_mkdir(path, mode);
 }
 
 static int reefs_rmdir(struct file_system *pfs, const char *path)
@@ -1525,7 +1613,7 @@ static int reefs_rmdir(struct file_system *pfs, const char *path)
 	if (!path)
 		return -EINVAL;
 
-	return reefs_rpc_rmdir(path);
+	return reefs_backend_rmdir(path);
 }
 
 static const struct file_operations reefs_fops = {
@@ -1564,6 +1652,8 @@ int reefs_mount(struct file_system *pfs)
 	pfs->fops = &reefs_fops;
 	pfs->priv = fs;
 
+	IMSG("reefs: files in the %s store\n", reefs_backend.name);
+
 	/* Initialize RPMB anti-rollback protection */
 	reefs_rpmb_init();
 
@@ -1581,7 +1671,7 @@ int reefs_umount(struct file_system *pfs)
 	list_for_each_entry_safe(inode, next, &fs->inodes, node) {
 		EMSG("reefs_umount: inode %s still active (ref=%d)\n",
 			inode->path, inode->refcnt);
-		reefs_rpc_close(inode->reefd);
+		reefs_backend_close(inode->reefd);
 		list_del(&inode->node);
 		mbedcrypto_aes_gcm_cleanup(&inode->gcm_ctx);
 		mutex_destroy(&inode->lock);
@@ -1598,16 +1688,17 @@ int reefs_umount(struct file_system *pfs)
 static struct file_system reefs_fs = {
 	.name = "reefs",
 	.flags = FS_PROC_PREFIX,
-	.mnt = {.path = "/ree"},
+	.mnt = {.path = "/ts"},
 	.mount = reefs_mount,
 	.umount = reefs_umount,
+	.flush = reefs_flush,
 };
 
 static void __reefs_init(struct work *w)
 {
 	struct delayed_work *dw = container_of(w, struct delayed_work, w);
 
-	if (rpc_test_callee()) {
+	if (reefs_backend_ready()) {
 		if (reefs_generate_keys() == 0)
 			fs_mount(&reefs_fs);
 		kfree(dw);

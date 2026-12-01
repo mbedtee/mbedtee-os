@@ -22,7 +22,7 @@
  * so no driver and no file system can reach the root by including one.
  *
  * The default refuses rather than inventing a secret: a build that forgot
- * the port loses /ree, /rpmb and the FAT volumes.
+ * the port loses /ts, /rpmb and the FAT volumes.
  */
 __weak_symbol int otp_huk_root(uint8_t *key, size_t size)
 {

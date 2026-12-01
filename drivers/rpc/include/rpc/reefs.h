@@ -33,6 +33,7 @@ extern "C" {
 #define REEFS_FSTAT     15
 #define REEFS_PREAD     16
 #define REEFS_PWRITE    17
+#define REEFS_FSYNC     18
 
 /*
  * REEFS open flags (Fixed values for RPC)

@@ -53,45 +53,33 @@ static int ramfs_ta_mount(void)
 }
 
 /*
- * Pull the TA ramfs image out of the REE and mount it. Both the RPC callee
- * and the image show up only once the REE side runs, so this retries.
+ * Pull the TA ramfs image out of the REE store and mount it; -EAGAIN (REE
+ * not up yet) is retried, any other failure is reported once.
  */
 static void ramfs_ta_transfer(struct work *)
 {
 	char *buff = ramfs_ta.mnt.addr;
 	off_t tsize = ramfs_ta.mnt.size;
-	off_t offset = 0, rdbytes = 0, bsize = 0;
-	int fd = -1;
+	ssize_t rdbytes = 0;
 
-	if (!rpc_test_callee()) {
-		DMSG("REE callee not ready\n");
+	rdbytes = reefs_rpc_read_file(REEFS_TA_IMAGE, buff, tsize);
+	if (rdbytes == -EAGAIN) {
+		DMSG("%s not ready, ret %d\n", REEFS_TA_IMAGE, (int)rdbytes);
 		schedule_delayed_work(&ramfs_ta_dw, RAMFS_TA_RETRY_US);
 		return;
 	}
-
-	fd = reefs_rpc_open(REEFS_TA_IMAGE, O_RDONLY);
-	if (fd < 0) {
-		DMSG("%s not ready, ret %d\n", REEFS_TA_IMAGE, fd);
-		schedule_delayed_work(&ramfs_ta_dw, RAMFS_TA_RETRY_US);
+	if (rdbytes < 0) {
+		EMSG("%s: open failed, ret %d\n", REEFS_TA_IMAGE, (int)rdbytes);
 		return;
 	}
 
-	while (offset < tsize) {
-		bsize = min((off_t)(PAGE_SIZE * 7), tsize - offset);
-		rdbytes = reefs_rpc_read(fd, buff + offset, bsize);
-		if (rdbytes <= 0) {
-			EMSG("rdbytes 0x%lx @ 0x%lx\n", rdbytes, bsize);
-			break;
-		}
-		offset += rdbytes;
+	if (rdbytes != tsize) {
+		EMSG("%s: need %lld, got %lld\n", REEFS_TA_IMAGE,
+			(long long)tsize, (long long)rdbytes);
+		return;
 	}
 
-	reefs_rpc_close(fd);
-
-	if (offset == tsize)
-		ramfs_ta_mount();
-	else
-		EMSG("need 0x%lx, but only recv 0x%lx\n", tsize, offset);
+	ramfs_ta_mount();
 }
 
 static unsigned long ramfs_ta_start(void)
