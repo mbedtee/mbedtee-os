@@ -135,6 +135,78 @@ config FILE_DEBUG
 		Track all open files in a global list with owner names.
 		When enabled, creates /debug/files to show all open files.
 
+config LITTLEFS
+	bool "littlefs on MTD flash"
+	depends on MTD
+	help
+		Say Y here to enable littlefs. It is a power-loss resilient
+		file system for NOR flash: it erases and programs MTD blocks
+		directly and does not need a block translation layer.
+
+		Only the storages that name it are mounted: a partition whose
+		node carries
+
+			fstype = "littlefs";
+
+		is mounted at its label, so a partition labeled data becomes
+		/data, the same way a block device becomes /blk0. A flash
+		with no partitions names the file system on its own node and
+		is mounted whole at its device name. A storage that names no
+		file system is left alone.
+
+		A partition the node marks read-only is mounted read-only: its
+		files can be read and listed, and every change is refused. A
+		blank one is never formatted.
+
+config LITTLEFS_FORMAT
+	bool "Create littlefs when the partition is blank"
+	depends on LITTLEFS
+	default y
+	help
+		Format a partition that reads back as erased flash, then
+		mount it. A partition with any other content, and a partition
+		mounted read-only, is never formatted automatically.
+
+config LITTLEFS_CACHE_SIZE
+	int "littlefs cache size (bytes)"
+	depends on LITTLEFS
+	default 256
+	range 32 4096
+	help
+		Size of each littlefs block cache. littlefs keeps a read cache,
+		a program cache, and one additional cache per open file, so
+		this is the main RAM/performance trade-off. It must be a
+		multiple of the read/program size and divide the block.
+
+		The program cache also decides how much one page program
+		carries: a cache smaller than the flash page splits every
+		page into several programs, and the flash charges its
+		programming time for each of them. Matching the page size
+		(256 bytes for the parts in the table) programs a whole page
+		at a time.
+
+config LITTLEFS_LOOKAHEAD_SIZE
+	int "littlefs lookahead size (bytes)"
+	depends on LITTLEFS
+	default 32
+	range 8 4096
+	help
+		Size of the bitmap littlefs uses to find free blocks. Each
+		byte tracks eight blocks; a larger bitmap scans more space
+		per allocation pass at the cost of RAM. It must be a
+		multiple of eight.
+
+config LITTLEFS_BLOCK_CYCLES
+	int "littlefs metadata block cycles"
+	depends on LITTLEFS
+	default 200
+	range 1 100000
+	help
+		Number of metadata updates before littlefs relocates a
+		metadata pair for wear leveling. Larger values reduce
+		metadata movement and improve throughput, but wear the
+		active blocks more heavily.
+
 config REEFS
 	bool "Support the REE file system"
 	depends on RPC && KERNEL_MBEDCRYPTO
