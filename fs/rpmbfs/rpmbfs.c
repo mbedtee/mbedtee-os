@@ -2277,8 +2277,10 @@ static int rpmb_open(struct file *f, mode_t mode, void *arg)
  * Drop the last reference to @rf: a delete that was waiting for it is finished
  * here, then the handle goes. Caller holds fs->mlock.
  */
-static void rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
+static int rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
 {
+	int ret = 0;
+
 	list_del(&rf->node);
 
 	if (rf->type == DT_REG)
@@ -2293,7 +2295,8 @@ static void rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
 
 		empty.flags = RPMB_ENT_EMPTY;
 
-		if (rpmb_fs_write_fat_entry(fs, rf->fat_idx, &empty) == 0) {
+		ret = rpmb_fs_write_fat_entry(fs, rf->fat_idx, &empty);
+		if (ret == 0) {
 			if (rf->type == DT_REG)
 				rpmb_fs_free_blocks(fs, start_addr, num_blocks);
 			rpmb_fs_integrity_check(fs,
@@ -2304,28 +2307,32 @@ static void rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
 	/* Securely clear key material */
 	memset(rf, 0, sizeof(*rf));
 	kfree(rf);
+
+	return ret;
 }
 
 static int rpmb_close(struct file *f)
 {
 	struct rpmb_fs *fs = file2rpmb(f);
 	struct rpmb_file *rf = f->priv;
+	int ret = 0;
 
 	if (rf) {
 		/*
 		 * The VFS drops the file whatever this returns, so the lock
 		 * cannot be given up here: a close that walked away would leave
-		 * its @rf on the open list for good.
+		 * its @rf on the open list for good. A delete this close had to
+		 * finish still reports what it could not write.
 		 */
 		mutex_lock(&fs->mlock);
 
 		if (--rf->refc == 0)
-			rpmb_put_handle(fs, rf);
+			ret = rpmb_put_handle(fs, rf);
 
 		mutex_unlock(&fs->mlock);
 	}
 
-	return 0;
+	return ret;
 }
 
 static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
