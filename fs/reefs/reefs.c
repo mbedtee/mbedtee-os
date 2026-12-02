@@ -1058,12 +1058,29 @@ static int reefs_fill_seekhole(
 {
 	int ret = -1;
 	off_t len = 0, pos = 0;
+	size_t block_len = sizeof(block->payload);
+	size_t residue = start % block_len;
 
 	if (!fdesc->inode)
 		return -EINVAL;
 
-	pos = reefs_len(start);
+	pos = reefs_pos(start);
 	len = reefs_len(end);
+
+	/*
+	 * The block that holds the first hole byte still carries the bytes
+	 * before it: read it and zero only the part the hole covers.
+	 */
+	if (residue != 0) {
+		ret = reefs_read_block(fdesc, pos, block);
+		if (ret < 0)
+			return ret;
+		memset(&block->payload[residue], 0, block_len - residue);
+		ret = reefs_write_block(fdesc, pos, block);
+		if (ret < 0)
+			return ret;
+		pos += sizeof(struct reefs_block);
+	}
 
 	while (pos < len) {
 		memset(&block->payload, 0, sizeof(block->payload));
