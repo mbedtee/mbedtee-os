@@ -28,6 +28,7 @@
 #include <rpc.h>
 
 #define RPC_SYNC_WAIT_SLICE_US	(20 * 1000)
+#define RPC_SYNC_WAIT_SLICE_MAX_US	(1000 * 1000)
 
 static SPIN_LOCK(rpc_lock);
 static SPIN_LOCK(rpcshm_lock);
@@ -222,6 +223,7 @@ int rpc_call_sync(unsigned int id, void *data, size_t size)
 	char *shm = NULL;
 	int ret = -EPERM;
 	unsigned int timeout_retry = 0;
+	unsigned int slice_us = RPC_SYNC_WAIT_SLICE_US;
 	unsigned int wr;
 	struct thread *t = current;
 	unsigned long flags = 0;
@@ -282,7 +284,7 @@ out:
 	spin_unlock_irqrestore(&rpc_lock, flags);
 
 	while (wait_event_timeout(&t->wait_q,
-			!t->rpc_caller, RPC_SYNC_WAIT_SLICE_US) == 0) {
+			!t->rpc_caller, slice_us) == 0) {
 		/*
 		 * Lost-edge safety net: if REE missed the doorbell while this
 		 * thread is waiting for completion, periodically re-send notify
@@ -291,7 +293,14 @@ out:
 		if (t->rpc_caller)
 			rpc_notify_callee();
 
-		if ((++timeout_retry % 500) == 0)
+		/*
+		 * Back off: a slow callee must not turn into a doorbell storm,
+		 * but a missed edge has to be recovered quickly at first.
+		 */
+		if (slice_us < RPC_SYNC_WAIT_SLICE_MAX_US)
+			slice_us += slice_us;
+
+		if ((++timeout_retry % 100) == 0)
 			EMSG("rpc wait timeout/re-notify - tid %d\n", t->id);
 	}
 
