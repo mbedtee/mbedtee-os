@@ -238,80 +238,53 @@ static inline void shell_build_asserts(void)
 }
 
 /*
- * Detect terminal width using ANSI escape sequences.
+ * Ask the terminal how wide it is: the cursor report ESC [ <row> ; <col> R
+ * may arrive in pieces, so read until the closing R or 400 ms.
  */
 static int shell_detect_terminal_width(struct shell *sh)
 {
-	char buf[32];
-	char *cursor_report = NULL, *end_pos = NULL, *semicolon = NULL;
-	const char *ta_src = NULL;
-	int ta_len = 0, extra = 0;
-	int width = SHELL_DEFAULT_WIDTH, out_fd = sh->tty_fd;
-	int ret = 0, len = 0, detected_width = 0;
+	char buf[40];
+	char *report = NULL, *end_pos = NULL, *semicolon = NULL;
+	int width = SHELL_DEFAULT_WIDTH;
+	int len = 0, n = 0, spent = 0, detected = 0;
 	struct pollfd fds = {sh->tty_fd, POLLIN, 0};
 
-	/* method 1 */
-	/* ANSI sequence: save cursor, move far right, query position, restore cursor */
-	/* shell_write(out_fd, "\x1b[s\x1b[2047C\x1b[6n\x1b[u", 17); */
+	/* drop the reply to an earlier probe before asking again */
+	if (poll(&fds, 1, 0) > 0)
+		shell_read(sh->tty_fd, buf, sizeof(buf));
 
-	/* method 2 */
-	/* ANSI sequence: move far right, query position, set cursor to 3 (#  ) */
-	shell_write(out_fd, "\x1b[2047C\x1b[6n\x1b[3G", 15);
+	shell_write(sh->tty_fd, "\x1b[2047C\x1b[6n\r",
+		    sizeof("\x1b[2047C\x1b[6n\r") - 1);
 
-	/* Wait for response - 400ms */
-	ret = poll(&fds, 1, 400);
-	if (ret > 0) {
-		len = shell_read(sh->tty_fd, buf, sizeof(buf) - 1);
-		if (len <= 0)
-			return width;
+	for (spent = 0; spent < 400; spent += 20) {
+		if (poll(&fds, 1, 20) <= 0)
+			continue;
 
+		n = shell_read(sh->tty_fd, buf + len, sizeof(buf) - 1 - len);
+		if (n <= 0)
+			break;
+
+		len += n;
 		buf[len] = '\0';
 
-		/* Parse response */
-		cursor_report = strstr(buf, "\x1b[");
-		if (cursor_report) {
-			end_pos = strchr(cursor_report + 2, 'R');
-			if (end_pos) {
-				extra = ((buf + len) - (end_pos + 1));
-				*end_pos = '\0';
-				semicolon = strchr(cursor_report + 2, ';');
-				if (semicolon) {
-					detected_width = atoi(semicolon + 1);
-					if (detected_width >= 20 && detected_width <= 2047)
-						width = detected_width;
-				}
+		report = strstr(buf, "\x1b[");
+		end_pos = report ? strchr(report + 2, 'R') : NULL;
+		if (end_pos)
+			break;
+	}
 
-				/* If this read also captured user input, push it back. */
-				if (extra > 0) {
-					ta_src = end_pos + 1;
-					ta_len = extra;
-				}
-			} else {
-				/* Partial/unknown response: treat as typeahead. */
-				ta_src = buf;
-				ta_len = len;
-			}
-		} else {
-			/* Not a terminal response: treat as typeahead input. */
-			ta_src = buf;
-			ta_len = len;
-		}
+	if (!end_pos)
+		return width;
 
-		if (ta_len > 0) {
-			int copy = ta_len;
-
-			if (copy > (int)(sizeof(sh->input_buf) - sh->input_len))
-				copy = sizeof(sh->input_buf) - sh->input_len;
-			if (copy > 0) {
-				memcpy(&sh->input_buf[sh->input_len], ta_src, copy);
-				sh->input_len += copy;
-			}
-		}
+	semicolon = strchr(report + 2, ';');
+	if (semicolon) {
+		detected = atoi(semicolon + 1);
+		if (detected >= 20 && detected <= 2047)
+			width = detected;
 	}
 
 	return width;
 }
-
 
 /*
  * Output control sequence without updating term_col.
@@ -872,7 +845,6 @@ static void ls_fstat(struct shell *sh,
 	if (fd < 0) {
 		/* Try opening as directory if file open fails */
 		fd = shell_open(path, O_RDONLY | O_DIRECTORY);
-
 		if (fd < 0) {
 			shmsg_err(sh, "ls: %s: error %d\n", path, fd);
 			return;
@@ -1607,7 +1579,6 @@ static void cmd_cat(struct shell *sh)
 	int fd, i, in_fd = -1;
 	const char *path;
 	ssize_t rdbytes = 0, bufsz = 4096;
-	struct stat st;
 	char filepath[SHELL_PATH_MAX];
 	char backupbuf[1024], *buf = NULL;
 
@@ -1654,9 +1625,9 @@ static void cmd_cat(struct shell *sh)
 			continue;
 		}
 
-		/* Check if it's a regular file */
-		if (shell_fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
-			shmsg_err(sh, "cat: %s: Not a regular file\n", sh->argv[i]);
+		/* a terminal would take the input the shell itself reads */
+		if (isatty(fd)) {
+			shmsg_err(sh, "cat: %s: is a terminal\n", sh->argv[i]);
 			shell_close(fd);
 			continue;
 		}
@@ -2641,7 +2612,6 @@ static void cmd_hexdump(struct shell *sh)
 	unsigned long offset = 0;
 	int fd = -1, i = 0, pos = 0, chunk_len = 0, lp = 0;
 	unsigned char c = 0;
-	struct stat hd_st;
 	/* 8(offset)+2+48(hex)+1(mid)+2(" |")+16(ascii)+2("|\n")+1(NUL) = ~80 */
 	char line[96];
 
@@ -2657,8 +2627,9 @@ static void cmd_hexdump(struct shell *sh)
 		return;
 	}
 
-	if (shell_fstat(fd, &hd_st) == 0 && !S_ISREG(hd_st.st_mode)) {
-		shmsg_err(sh, "hexdump: %s: Not a regular file\n", sh->argv[1]);
+	/* a terminal would take the input the shell itself reads */
+	if (isatty(fd)) {
+		shmsg_err(sh, "hexdump: %s: is a terminal\n", sh->argv[1]);
 		shell_close(fd);
 		return;
 	}
@@ -2847,11 +2818,12 @@ static void cmd_stty(struct shell *sh)
 		/* Show current setting */
 		shmsg(sh, "columns %d\n", sh->term_width);
 	} else if (sh->argc == 2 && strcmp(sh->argv[1], "detect") == 0) {
-		/* Auto-detect terminal width */
+		/* auto-detect the width again, after a resize */
 		old_width = sh->term_width;
 		sh->term_width = shell_detect_terminal_width(sh);
 		shmsg(sh, "terminal width %s: %d\n",
-		      (sh->term_width != old_width) ? "changed to" : "is", sh->term_width);
+		      (sh->term_width != old_width) ? "changed to" : "is",
+		      sh->term_width);
 	} else if (sh->argc == 3 && strcmp(sh->argv[1], "cols") == 0) {
 		width = atoi(sh->argv[2]);
 		if (width >= 20 && width <= 500) {
@@ -2931,7 +2903,8 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"grep", "Search pattern in files [-rinl] [--include=PATTERN]\n", cmd_grep,
 		CMD_READS_STDIN},
 	{"find", "Find files by name\n", cmd_find},
-	{"stty", "Set terminal width: stty [cols N] | stty detect\n", cmd_stty},
+	{"stty", "Set terminal width: stty [cols N] | stty detect\n",
+		cmd_stty, CMD_OWNS_TTY},
 	{"history", "List command history\n", cmd_history},
 	{"tee", "Write text to file and stdout\n", cmd_tee, CMD_READS_STDIN},
 	{"hexdump", "Display file in hex format\n", cmd_hexdump},
@@ -4194,7 +4167,13 @@ static int shell_exec_single_cmdline(struct shell *sh)
 		const struct shell_cmd *ent = cmd_entry_of(sh->argv[0]);
 
 		func = ent ? ent->func : NULL;
-		if (func) {
+		if (func && (ent->flags & CMD_OWNS_TTY)) {
+			/*
+			 * The handler writes a query to the terminal and reads the
+			 * answer, so it has to be the only reader while it runs.
+			 */
+			func(sh);
+		} else if (func) {
 			/*
 			 * Foreground builtins must remain interruptible (Ctrl+C/typeahead).
 			 * Run builtin in a worker thread so the UI thread can keep polling tty.
