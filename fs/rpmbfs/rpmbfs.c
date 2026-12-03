@@ -2349,6 +2349,9 @@ static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 	size_t total_blocks = 0, max_batch = 0, cur_batch = 0;
 	int ret = 0;
 
+	if (cnt == 0)
+		return 0;
+
 	ret = mutex_lock_interruptible(&fs->mlock);
 	if (ret != 0)
 		return ret;
@@ -2433,15 +2436,19 @@ static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 		start_blk += cur_batch;
 	}
 
-	(*pos) += read_sz;
-	DMSG("READ: returned %zu bytes, new pos=%d\n", read_sz, (int)(*pos));
-	ret = read_sz;
-
 out:
 	kfree(frames);
 	memset(plaintext, 0, sizeof(plaintext));
+
+	/* what the call reports is what the cursor moved, error or not */
+	if (read_sz > 0) {
+		*pos += read_sz;
+		ret = read_sz;
+	}
+
+	DMSG("READ: returned %d bytes, new pos=%d\n", (int)ret, (int)(*pos));
 	mutex_unlock(&fs->mlock);
-	return (ret < 0 && read_sz > 0) ? (ssize_t)read_sz : ret;
+	return ret;
 }
 
 static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
@@ -3228,6 +3235,8 @@ static int rpmb_readdir_cb(struct rpmb_fs *fs, int idx,
 	}
 
 	ctx->counter += err;
+	/* where a call that stops before the end has to resume */
+	ctx->stop_idx = idx + 1;
 
 	return 0;
 }
@@ -3258,14 +3267,15 @@ static ssize_t rpmb_readdir(struct file *f, struct dirent *d, size_t cnt)
 	ctx.len = strlen(dir_name);
 	ctx.d = &d;
 	ctx.cnt = &cnt;
+	ctx.stop_idx = f->pos;
 
 	err = rpmb_for_each_fat_entry(fs, f->pos, rpmb_readdir_cb, &ctx);
 
-	/* a full buffer is where this call stops, not a failure */
-	if (err == -ENOSPC)
-		f->pos = ctx.stop_idx;
-	else if (err == 0)
+	/* a call that stopped early leaves the next entry to start from */
+	if (err == 0)
 		f->pos = RPMB_FAT_ENTRIES;
+	else
+		f->pos = ctx.stop_idx;
 
 	mutex_unlock(&fs->mlock);
 
