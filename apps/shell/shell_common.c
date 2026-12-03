@@ -5,6 +5,7 @@
  */
 
 #include <shell.h>
+#include <storage.h>
 
 #define MAX_PIPE_STAGES 8
 #define MAX_SEMICOLON_COMMANDS 16
@@ -1125,9 +1126,36 @@ static void cmd_date(struct shell *sh)
 		t.tm_hour, t.tm_min, t.tm_sec, ts.tv_nsec);
 }
 
+/*
+ * No argument: the mount table. Three: mount <fstype> </dev/storage> <point>.
+ */
 static void cmd_mount(struct shell *sh)
 {
-	read_debugfs_path(sh, "/debug/mount", NULL);
+	char abspath[SHELL_PATH_MAX];
+	const char *path = NULL;
+	int ret = 0;
+
+	if (sh->argc < 2) {
+		read_debugfs_path(sh, "/debug/mount", NULL);
+		return;
+	}
+
+	if (sh->argc != 4) {
+		shmsg_err(sh, "Usage: mount [<fstype> <dev> <point>]\n"
+			"       mount littlefs /dev/tstore /tstore\n");
+		return;
+	}
+
+	path = shell_abspath(sh, sh->argv[3], abspath, sizeof(abspath));
+
+	ret = shell_mount(sh->argv[1], sh->argv[2], path);
+	if (ret != 0)
+		shmsg_err(sh, "mount: %s: error %d\n", path, ret);
+}
+
+static void cmd_mtd(struct shell *sh)
+{
+	read_debugfs_path(sh, "/debug/mtd", NULL);
 }
 
 static void kill_common(struct shell *sh, const char *str, int digits,
@@ -2291,6 +2319,317 @@ static void cmd_tee(struct shell *sh)
 	shell_close(fd);
 }
 
+/* the value of an "opt=value" argument, NULL when it is another option */
+static const char *dd_opt(const char *arg, const char *opt)
+{
+	size_t n = strlen(opt);
+
+	if ((strncmp(arg, opt, n) != 0) || (arg[n] != '='))
+		return NULL;
+
+	return arg + n + 1;
+}
+
+/* a byte count: a plain number, hex with a 0x in front, k or M */
+static bool arg_bytes(const char *s, unsigned long *out)
+{
+	unsigned long long bytes = 0, scale = 1;
+	const char *digits = NULL;
+	unsigned int base = 10;
+	unsigned char c = 0;
+	unsigned int d = 0;
+
+	if (!s || !s[0])
+		return false;
+
+	if ((s[0] == '0') && ((s[1] == 'x') || (s[1] == 'X'))) {
+		base = 16;
+		s += 2;
+	}
+
+	for (digits = s; *s; s++) {
+		c = (unsigned char)*s;
+		if ((c >= '0') && (c <= '9'))
+			d = c - '0';
+		else if ((base == 16) && (c >= 'a') && (c <= 'f'))
+			d = c - 'a' + 10;
+		else if ((base == 16) && (c >= 'A') && (c <= 'F'))
+			d = c - 'A' + 10;
+		else
+			break;
+
+		/* a number that a count cannot hold is not a count */
+		if (bytes > (~0ull - d) / base)
+			return false;
+
+		bytes = bytes * base + d;
+	}
+
+	/* "0x" on its own is not a number */
+	if (s == digits)
+		return false;
+
+	if (*s == 'k' || *s == 'K')
+		scale = 1024;
+	else if (*s == 'm' || *s == 'M')
+		scale = 1024 * 1024;
+	else if (*s != '\0')
+		return false;
+
+	/* a count that does not fit in an offset is not a count */
+	if (bytes > (unsigned long long)~0ul / scale)
+		return false;
+
+	*out = bytes * scale;
+
+	return true;
+}
+
+/* @count records of @bs bytes as an offset, false when it is not one */
+static bool dd_offset(unsigned long count, unsigned long bs, off_t *out)
+{
+	uint64_t bytes = (uint64_t)count * bs;
+	off_t off = (off_t)bytes;
+
+	/* an offset that the cast had to cut is past the end of anything */
+	if ((uint64_t)off != bytes)
+		return false;
+
+	*out = off;
+
+	return true;
+}
+
+/*
+ * dd: bs bytes per read and write, count of them, skip on the input and seek
+ * on the output; defaults bs=512, no count.
+ */
+static void cmd_dd(struct shell *sh)
+{
+	char inpath[SHELL_PATH_MAX], outpath[SHELL_PATH_MAX];
+	const char *in = NULL, *out = NULL, *v = NULL;
+	char *buf = NULL;
+	unsigned long bs = 512, count = ~0ul, skip = 0, seek = 0;
+	unsigned long records = 0;
+	ssize_t rd = 0, wr = 0, off = 0;
+	off_t at = 0;
+	int infd = -1, outfd = -1, i = 0;
+
+	for (i = 1; i < sh->argc; i++) {
+		if ((v = dd_opt(sh->argv[i], "if")) != NULL) {
+			in = v;
+			continue;
+		}
+
+		if ((v = dd_opt(sh->argv[i], "of")) != NULL) {
+			out = v;
+			continue;
+		}
+
+		/* the four numbers, read and refused the same way */
+		if ((v = dd_opt(sh->argv[i], "bs")) != NULL) {
+			if (!arg_bytes(v, &bs) || (bs == 0))
+				goto bad;
+		} else if ((v = dd_opt(sh->argv[i], "count")) != NULL) {
+			if (!arg_bytes(v, &count))
+				goto bad;
+		} else if ((v = dd_opt(sh->argv[i], "skip")) != NULL) {
+			if (!arg_bytes(v, &skip))
+				goto bad;
+		} else if ((v = dd_opt(sh->argv[i], "seek")) != NULL) {
+			if (!arg_bytes(v, &seek))
+				goto bad;
+		} else {
+			shmsg_err(sh, "dd: unknown operand '%s'\n",
+				sh->argv[i]);
+			return;
+		}
+
+		continue;
+
+bad:
+		shmsg_err(sh, "dd: bad '%s'\n", sh->argv[i]);
+		return;
+	}
+
+	/* the input is a file or the standard one, likewise the output */
+	if (in) {
+		in = shell_abspath(sh, in, inpath, sizeof(inpath));
+		infd = shell_open(in, O_RDONLY);
+		if (infd < 0) {
+			shmsg_err(sh, "dd: cannot open '%s': %d\n", in, infd);
+			return;
+		}
+	} else {
+		infd = sh->io.stdin_fd;
+	}
+
+	if (out) {
+		out = shell_abspath(sh, out, outpath, sizeof(outpath));
+		outfd = shell_creat(out, 0666);
+		if (outfd < 0) {
+			shmsg_err(sh, "dd: cannot create '%s': %d\n",
+				out, outfd);
+			goto out;
+		}
+	} else {
+		outfd = sh->io.stdout_fd;
+	}
+
+	/* skip leaves records at the front of the input, seek at the output's */
+	if (skip && (!dd_offset(skip, bs, &at) ||
+			(shell_lseek(infd, at, SEEK_SET) < 0))) {
+		shmsg_err(sh, "dd: cannot skip %lu records\n", skip);
+		goto out;
+	}
+
+	if (seek && (!dd_offset(seek, bs, &at) ||
+			(shell_lseek(outfd, at, SEEK_SET) < 0))) {
+		shmsg_err(sh, "dd: cannot seek %lu records\n", seek);
+		goto out;
+	}
+
+	buf = shell_malloc(bs);
+	if (!buf) {
+		shmsg_err(sh, "dd: no memory for %lu bytes\n", bs);
+		goto out;
+	}
+
+	while (!sh->stop_request && (records < count)) {
+		rd = shell_read(infd, buf, bs);
+		if (rd <= 0)
+			break;
+
+		records++;
+
+		for (off = 0; off < rd; ) {
+			wr = shell_write(outfd, buf + off, rd - off);
+			if (wr <= 0) {
+				shmsg_err(sh, "dd: write error: %d\n", (int)wr);
+				goto out;
+			}
+
+			off += wr;
+		}
+	}
+
+	shmsg(sh, "%lu+0 records in\n%lu+0 records out\n",
+		records, records);
+
+out:
+	shell_free(buf);
+
+	if (in)
+		shell_close(infd);
+	if (out)
+		shell_close(outfd);
+}
+
+/*
+ * flash_erase <dev> [offset [length]], length 0 to the end. A NOR bit cannot
+ * go back to 1, so this is what makes a region rewritable; a range off the
+ * erase blocks is refused with the geometry, not the device's -EINVAL.
+ */
+static void cmd_flash_erase(struct shell *sh)
+{
+	char filepath[SHELL_PATH_MAX];
+	struct storage_info info;
+	struct storage_range e;
+	const char *path = NULL;
+	uint64_t span = 0;
+	unsigned long offset = 0, length = 0;
+	int fd = -1, ret = 0;
+
+	if ((sh->argc < 2) || (sh->argc > 4)) {
+		shmsg_err(sh, "usage: flash_erase <dev> [offset [length]]\n");
+		return;
+	}
+
+	if ((sh->argc > 2) && !arg_bytes(sh->argv[2], &offset)) {
+		shmsg_err(sh, "flash_erase: bad offset '%s'\n", sh->argv[2]);
+		return;
+	}
+
+	if ((sh->argc > 3) && !arg_bytes(sh->argv[3], &length)) {
+		shmsg_err(sh, "flash_erase: bad length '%s'\n", sh->argv[3]);
+		return;
+	}
+
+	path = shell_abspath(sh, sh->argv[1], filepath, sizeof(filepath));
+
+	/* an erase writes, so the node is asked for writing from the start */
+	fd = shell_open(path, O_RDWR);
+	if (fd < 0) {
+		if (fd == -EACCES)
+			shmsg_err(sh, "flash_erase: %s is read only\n", path);
+		else
+			shmsg_err(sh, "flash_erase: cannot open '%s': %d\n",
+				path, fd);
+		return;
+	}
+
+	memset(&info, 0, sizeof(info));
+	ret = shell_ioctl(fd, STORAGE_CMD_INFO, (unsigned long)&info);
+	if (ret != 0) {
+		shmsg_err(sh, "flash_erase: %s: %d\n", path, ret);
+		goto out;
+	}
+
+	if (info.erasesize == 0) {
+		shmsg_err(sh, "flash_erase: %s is not flash\n", path);
+		goto out;
+	}
+
+	if (offset >= info.size) {
+		shmsg_err(sh, "flash_erase: %s: offset %lu is past the "
+			"%llu bytes it holds\n", path, offset,
+			(unsigned long long)info.size);
+		goto out;
+	}
+
+	/* an omitted length runs to the end of the storage */
+	span = info.size - offset;
+	if (length != 0)
+		span = length;
+
+	if (span > info.size - offset) {
+		shmsg_err(sh, "flash_erase: %s: %llu bytes at %lu run past "
+			"the %llu bytes it holds\n", path,
+			(unsigned long long)span, offset,
+			(unsigned long long)info.size);
+		goto out;
+	}
+
+	if (offset % info.erasesize) {
+		shmsg_err(sh, "flash_erase: %s: offset %lu is not on a "
+			"%llu byte erase block\n", path, offset,
+			(unsigned long long)info.erasesize);
+		goto out;
+	}
+
+	if (span % info.erasesize) {
+		shmsg_err(sh, "flash_erase: %s: %llu bytes is not on "
+			"%llu byte erase blocks\n", path,
+			(unsigned long long)span,
+			(unsigned long long)info.erasesize);
+		goto out;
+	}
+
+	e.offset = offset;
+	e.length = length;
+
+	ret = shell_ioctl(fd, STORAGE_CMD_ERASE, (unsigned long)&e);
+	if (ret != 0)
+		shmsg_err(sh, "flash_erase: %s: %d\n", path, ret);
+	else
+		shmsg(sh, "erased %s: %lu+%llu in %llu byte blocks\n", path,
+			offset, (unsigned long long)span,
+			(unsigned long long)info.erasesize);
+
+out:
+	shell_close(fd);
+}
+
 /* Hexdump: display file in hex format */
 static void cmd_hexdump(struct shell *sh)
 {
@@ -2548,6 +2887,25 @@ static void cmd_history(struct shell *sh)
 	}
 }
 
+/* only the mount a path names itself goes; a held mount stays on -EBUSY */
+static void cmd_umount(struct shell *sh)
+{
+	char abspath[SHELL_PATH_MAX];
+	const char *path = NULL;
+	int ret = 0;
+
+	if (sh->argc < 2) {
+		shmsg_err(sh, "Usage: umount <mount point>\n");
+		return;
+	}
+
+	path = shell_abspath(sh, sh->argv[1], abspath, sizeof(abspath));
+
+	ret = shell_umount(path);
+	if (ret != 0)
+		shmsg_err(sh, "umount: %s: error %d\n", path, ret);
+}
+
 static void cmd_help(struct shell *sh);
 
 static const struct shell_cmd cmd_handlers[] = {
@@ -2559,12 +2917,16 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"date", "Elapsed time since startup\n", cmd_date},
 	{"mkdir", "make a dir\n", cmd_mkdir},
 	{"touch", "Create a file if it is not there\n", cmd_touch},
-	{"mount", "Show the FS nodes\n", cmd_mount},
+	{"mount", "Show the mounts: mount [<fstype> </dev/storage> <point>]\n",
+		cmd_mount},
+	{"mtd", "Show the MTD storages and partitions\n", cmd_mtd},
 	{"cat", "Display file contents\n", cmd_cat, CMD_READS_STDIN},
 	{"cp", "Copy file\n", cmd_cp},
 	{"mv", "Move/rename file\n", cmd_mv},
 	{"rm", "Remove files in file system\n", cmd_rm},
 	{"rmdir", "Remove an empty directory\n", cmd_rmdir},
+	{"umount", "Take down the mount at a path: umount <mount point>\n",
+		cmd_umount},
 	{"echo", "Echo text to output\n", cmd_echo},
 	{"grep", "Search pattern in files [-rinl] [--include=PATTERN]\n", cmd_grep,
 		CMD_READS_STDIN},
@@ -2573,6 +2935,10 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"history", "List command history\n", cmd_history},
 	{"tee", "Write text to file and stdout\n", cmd_tee, CMD_READS_STDIN},
 	{"hexdump", "Display file in hex format\n", cmd_hexdump},
+	{"dd", "Copy blocks: dd [if=f] [of=f] [bs=n] [count=n] [skip=n] [seek=n]\n",
+		cmd_dd},
+	{"flash_erase", "Erase a flash node: flash_erase <dev> [off [len]]\n",
+		cmd_flash_erase},
 	{"kill", "Send signal to a process\n", cmd_kill},
 	{"tkill", "Send signal to a thread\n", cmd_tkill},
 	{"pwd", "Print current working directory\n", cmd_pwd},

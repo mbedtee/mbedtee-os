@@ -11,7 +11,8 @@
 #include <pthread.h>
 #include <poll.h>
 #include <malloc.h>
-
+#include <ioctl.h>
+#include <sys/mount.h>
 #include <shell.h>
 
 /* Implementation of shell abstraction layer for user space */
@@ -107,12 +108,18 @@ int shell_close(int fd)
 
 ssize_t shell_read(int fd, void *buf, size_t count)
 {
-	return read(fd, buf, count);
+	ssize_t ret = read(fd, buf, count);
+
+	/* both shell backends report a read failure as -errno */
+	return ret < 0 ? -errno : ret;
 }
 
 ssize_t shell_write(int fd, const void *buf, size_t count)
 {
-	return write(fd, buf, count);
+	ssize_t ret = write(fd, buf, count);
+
+	/* both shell backends report a write failure as -errno */
+	return ret < 0 ? -errno : ret;
 }
 
 off_t shell_lseek(int fd, off_t offset, int whence)
@@ -123,6 +130,14 @@ off_t shell_lseek(int fd, off_t offset, int whence)
 int shell_fstat(int fd, struct stat *statbuf)
 {
 	return fstat(fd, statbuf);
+}
+
+int shell_ioctl(int fd, int request, unsigned long arg)
+{
+	int ret = ioctl(fd, request, arg);
+
+	/* both shell backends report an ioctl failure as -errno */
+	return ret < 0 ? -errno : ret;
 }
 
 int shell_mkdir(const char *path, mode_t mode)
@@ -142,6 +157,20 @@ int shell_unlink(const char *path)
 int shell_rmdir(const char *path)
 {
 	int ret = rmdir(path);
+
+	return ret < 0 ? -errno : ret;
+}
+
+int shell_mount(const char *fstype, const char *dev, const char *path)
+{
+	int ret = mount(fstype, dev, path);
+
+	return ret < 0 ? -errno : ret;
+}
+
+int shell_umount(const char *path)
+{
+	int ret = umount(path);
 
 	return ret < 0 ? -errno : ret;
 }

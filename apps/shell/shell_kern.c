@@ -15,6 +15,7 @@
 #include <kmalloc.h>
 #include <kthread.h>
 #include <dirent.h>
+#include <tty.h>
 
 #include <sys/waitpid.h>
 #include <sys/spawn.h>
@@ -135,6 +136,16 @@ int shell_fstat(int fd, struct stat *statbuf)
 	return sys_fstat(fd, statbuf);
 }
 
+int shell_ioctl(int fd, int request, unsigned long arg)
+{
+	return sys_ioctl(fd, request, arg);
+}
+
+__weak_symbol int isatty(int fd)
+{
+	return sys_ioctl(fd, TTY_CMD_ISATTY, 0) == 0;
+}
+
 int shell_mkdir(const char *path, mode_t mode)
 {
 	return sys_mkdir(path, mode);
@@ -148,6 +159,16 @@ int shell_unlink(const char *path)
 int shell_rmdir(const char *path)
 {
 	return sys_rmdir(path);
+}
+
+int shell_mount(const char *fstype, const char *dev, const char *path)
+{
+	return sys_mount(fstype, dev, path);
+}
+
+int shell_umount(const char *path)
+{
+	return sys_umount(path);
 }
 
 int shell_rename(const char *oldpath, const char *newpath)

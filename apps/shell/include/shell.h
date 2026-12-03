@@ -161,6 +161,12 @@ typedef void (*cmd_handler)(struct shell *);
 /* Builtin may read from stdin, so it needs the tty handed over while running */
 #define CMD_READS_STDIN		0x1
 
+/*
+ * Builtin talks to the terminal itself: run it on the shell's own thread, or
+ * the UI thread would take the answer first.
+ */
+#define CMD_OWNS_TTY		0x2
+
 struct shell_cmd {
 	const char *cmd;
 	const char *help;
@@ -195,9 +201,13 @@ ssize_t shell_write(int fd, const void *buf, size_t count);
 off_t shell_lseek(int fd, off_t offset, int whence);
 
 int shell_fstat(int fd, struct stat *statbuf);
+int shell_ioctl(int fd, int request, unsigned long arg);
 int shell_mkdir(const char *path, mode_t mode);
 int shell_unlink(const char *path);
 int shell_rmdir(const char *path);
+/* the mount table, for a privileged shell */
+int shell_mount(const char *fstype, const char *dev, const char *path);
+int shell_umount(const char *path);
 int shell_rename(const char *oldpath, const char *newpath);
 int shell_creat(const char *path, mode_t mode);
 
