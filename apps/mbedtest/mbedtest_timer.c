@@ -557,12 +557,12 @@ static bool tmr_wait_pending(void)
 
 /*
  * timer_stale_signal_test: a notification generated but not yet delivered
- * must be dropped by timer_delete()/disarm, like Linux does; otherwise it
- * is delivered later, to whatever handler is installed at that point.
+ * must be dropped by timer_delete()/disarm, as the common platforms do;
+ * otherwise it is delivered later, to whatever handler is installed then.
  *
  * Must run before any test that creates threads: a live sibling thread
  * with SIGUSR1 unblocked steals the process-directed notification even
- * while this thread has it blocked (POSIX-legal; same happens on Linux).
+ * while this thread has it blocked (POSIX-legal, and not ours alone).
  */
 static volatile sig_atomic_t stale_cnt;
 static volatile int stale_tid;	/* tid the handler ran on (diagnostic) */

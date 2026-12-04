@@ -925,10 +925,10 @@ out:
  * - invalid/closed mqd or any non-msgq fd -> EBADF;
  * - a second registration                 -> EBUSY;
  * - cancel with nothing registered        -> 0 (POSIX allows EINVAL,
- *   Linux returns 0);
+ *   0 is the answer given here);
  * - sigev_notify outside {NONE, SIGNAL, THREAD} -> EINVAL;
  * - SIGEV_SIGNAL with signo < 1 or >= NSIG      -> EINVAL;
- * - SIGEV_NONE registers without ever delivering (POSIX/Linux).
+ * - SIGEV_NONE registers without ever delivering.
  */
 void mq_notify_error_test(void)
 {
@@ -1000,7 +1000,7 @@ void mq_notify_error_test(void)
 
 	/*
 	 * signo 0 is not a valid signal number for the documented
-	 * contract (Linux's kernel accepts it, but its man page and
+	 * contract (some kernels accept it, but the documentation and
 	 * POSIX specify EINVAL); 1000 is beyond NSIG everywhere.
 	 */
 	memset(&evp, 0, sizeof(evp));
@@ -1055,7 +1055,7 @@ out:
  * - a missing queue without O_CREAT -> ENOENT, with a bare O_EXCL too;
  * - over-long names -> ENAMETOOLONG for create, lookup and unlink;
  * - O_CREAT|O_EXCL on an existing name -> EEXIST, while a bare O_EXCL
- *   is ignored just like Linux does (POSIX leaves that case undefined);
+ *   is ignored (POSIX leaves that case undefined);
  * - the initial attribute is only used when the queue is created: it is
  *   ignored for an existing queue and rejected (EINVAL) for a new one.
  */
@@ -1118,9 +1118,9 @@ void mq_name_rule_test(void)
 	test_close_mq_fd(&mq2);
 
 	/*
-	 * Like Linux, the initial attribute is only used when the queue
-	 * is created: an O_CREAT open of an existing queue ignores it,
-	 * while creating with an invalid one fails with EINVAL.
+	 * The initial attribute is only used when the queue is created:
+	 * an O_CREAT open of an existing queue ignores it, while creating
+	 * with an invalid one fails with EINVAL.
 	 */
 	mq2 = mq_open(name, O_CREAT | O_RDWR, 0666, &badattr);
 	CHECK(mq2 != (mqd_t)-1, errno, "existing O_CREAT ignores attr ret=%d",

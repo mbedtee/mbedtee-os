@@ -512,7 +512,7 @@ out:
  *   must be positive, core/syscall/epoll.c validates it);
  * - epoll_create1(0) is the standard "no flags" call and must succeed;
  * - EPOLL_CLOEXEC is applied to the new fd via F_SETFD/FD_CLOEXEC;
- * - any other flag bit is rejected with EINVAL, like Linux.
+ * - any other flag bit is rejected with EINVAL.
  */
 void epoll_create1_test(void)
 {

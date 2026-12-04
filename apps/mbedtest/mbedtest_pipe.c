@@ -69,7 +69,7 @@ void pipe_basic_test(void)
 	ret = read(p[0], buf, 1);
 	CHECK(ret == 0, errno);
 
-	/* EPIPE when writing to a pipe with no readers (Linux/POSIX style). */
+	/* EPIPE when writing to a pipe with no readers. */
 	ret = pipe(p2);
 	CHECK(ret >= 0, errno);
 	test_close_fd(&p2[0]);
