@@ -16,7 +16,7 @@ char mbedtest_altstack_buf[SIGSTKSZ];
 /*
  * test_retry_cleanup -- shared retry helper for unlink/rmdir.
  *
- * Retries fn(path) for up to 60 seconds (20 ms apart) unless
+ * Retries fn(path) for up to 600 seconds (100 ms apart) unless
  * the error is one of ok_err1/ok_err2 (pass -1 if unused).
  * Logs on final failure but does not abort the test.
  */
@@ -37,12 +37,12 @@ static void test_retry_cleanup(int (*fn)(const char *),
 			break;
 
 		/* EINVAL/ENAMETOOLONG never succeed on retry */
-		if (err == EINVAL || err == ENAMETOOLONG || ++retry > 3000) {
+		if (err == EINVAL || err == ENAMETOOLONG || ++retry > 6000) {
 			TERR("%s %s failed %d\n", opname, path, err);
 			break;
 		}
 
-		usleep(20000);
+		usleep(100000);
 	}
 }
 

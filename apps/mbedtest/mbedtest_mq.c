@@ -841,8 +841,8 @@ void mq_timed_edges_test(void)
 	unsigned prio = 0;
 
 	TEST_START("mq_timed_edges_test");
-	snprintf(name, sizeof(name), "/%04d.timed.%d", gettid(),
-		test_rand());
+	snprintf(name, sizeof(name), "/%04d.timed.%x%d", gettid(),
+		test_rand(), test_rand());
 	test_mq_unlink(name);
 
 	attr.mq_flags = 0;

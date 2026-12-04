@@ -237,7 +237,8 @@ void sem_named_test(void)
 	TEST_START("sem_named_test");
 
 	/* Use a per-process name to avoid cross-test interference */
-	snprintf(name, sizeof(name), "/mbedtest_sem_%04d", getpid());
+	snprintf(name, sizeof(name), "/mbedtest_sem_%04d_%x%d", getpid(),
+		test_rand(), test_rand());
 
 	/* best-effort cleanup */
 	test_sem_unlink(name);
@@ -304,7 +305,8 @@ void sem_named_2proc_send(void)
 
 	TEST_START("sem_named_2proc_send");
 
-	snprintf(tag, sizeof(tag), "%04d_%x", gettid(), test_rand());
+	snprintf(tag, sizeof(tag), "%04d_%x%d", gettid(), test_rand(),
+		test_rand());
 
 	/* Feature probe: avoid spawning peer if named semaphores are unsupported */
 	snprintf(probe_name, sizeof(probe_name), "/mbedtest_sem_probe_%s", tag);

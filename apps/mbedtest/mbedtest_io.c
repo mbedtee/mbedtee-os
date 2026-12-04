@@ -740,13 +740,13 @@ out:
  *   (fs/file.c: sys_ioctl).  That check runs before the O_DIRECTORY one,
  *   so an O_DIRECTORY fd on such a filesystem also reports ENXIO; EISDIR
  *   is only reachable for a filesystem that does implement .ioctl.
- *
- * Note: no in-tree driver implements a request that can be driven from
- * this test, so only the error contract is covered here.
+ * - isatty() asks the driver behind the descriptor (TTY_CMD_ISATTY, see
+ *   include/tty.h): the terminal answers yes, a ramfs file and /dev/null
+ *   answer no, and an invalid descriptor is EBADF.
  */
 void ioctl_test(void)
 {
-	int fd = -1, dirfd = -1;
+	int fd = -1, dirfd = -1, nullfd = -1, ttyfd = -1;
 	int ret = -1;
 	int arg = 1;
 	char name[128] = {0};
@@ -781,9 +781,27 @@ void ioctl_test(void)
 	ret = ioctl(dirfd, 0, NULL);
 	CHECK(ret < 0 && errno == ENXIO, errno, "ioctl(dir) ret=%d", ret);
 
+	/*
+	 * A device node is not a terminal merely by being a character
+	 * device. Opened by name, so a redirection of stdout does not
+	 * change the answer.
+	 */
+	ttyfd = open("/dev/uart0", O_RDONLY);
+	CHECK(ttyfd >= 0, errno, "open /dev/uart0");
+	CHECK(isatty(ttyfd) == 1, errno, "isatty(/dev/uart0)");
+
+	CHECK(isatty(fd) == 0 && errno == ENOTTY, errno, "isatty(ramfs)");
+	CHECK(isatty(-1) == 0 && errno == EBADF, errno, "isatty(-1)");
+
+	nullfd = open("/dev/null", O_RDONLY);
+	CHECK(nullfd >= 0, errno, "open /dev/null");
+	CHECK(isatty(nullfd) == 0 && errno == ENOTTY, errno, "isatty(/dev/null)");
+
 out:
 	test_close_fd(&fd);
 	test_close_fd(&dirfd);
+	test_close_fd(&nullfd);
+	test_close_fd(&ttyfd);
 	test_unlink(name);
 	TEST_END();
 }
@@ -1047,9 +1065,9 @@ void epoll_et_test(void)
 	CHECK(rev[0].events & EPOLLIN, EPROTO, "no EPOLLIN");
 
 	/*
-	 * Read only 2 bytes -- data still pending. Strict Linux ET would
-	 * NOT re-fire here, but this OS may legitimately re-fire as a
-	 * level-style optimization; just exercise the path.
+	 * Read only 2 bytes -- data still pending. A strict edge-triggered
+	 * set would NOT re-fire here, but this OS may legitimately re-fire
+	 * as a level-style optimisation; just exercise the path.
 	 */
 	ret = read(p[0], rbuf, 2);
 	CHECK(ret == 2, errno, "read 2");

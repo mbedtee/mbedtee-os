@@ -363,7 +363,14 @@ out:
 }
 
 /* Wait on the wall clock, never on a fixed sleep (no bound under load) */
-#define ALARM_DEADLINE_MS	10000
+#define ALARM_DEADLINE_MS	120000
+
+/*
+ * alarm() expires ALARM_SECS after the arm and its tevent fires within 1 us of
+ * that, so a delivery earlier than this bound cannot belong to this alarm.
+ */
+#define ALARM_SECS		1
+#define ALARM_MIN_ELAPSED_MS	(ALARM_SECS * 1000 - 100)
 
 static volatile sig_atomic_t alarm_child_hits;
 
@@ -486,13 +493,17 @@ static void alarm_child_wait(int want)
 /*
  * mbedtest_alarm_child: alarm() must fire again after being re-armed.  Exit
  * codes: 0 = both delivered, otherwise the raw errno (EBADMSG = alarm() could
- * not arm although timers work, ETIMEDOUT = no delivery, so the test skips).
+ * not arm although timers work, ETIMEDOUT = no delivery, so the test skips,
+ * EINVAL = the previous alarm was still armed, EPROTO = a SIGALRM arrived
+ * before its alarm could expire, so it was not this alarm's).
  */
 int mbedtest_alarm_child(void)
 {
 	struct sigaction sa = {0};
-	struct timespec ts = {0};
+	struct timespec ts = {0}, t_arm = {0};
 	sigset_t set, oldset;
+	long elapsed_ms = 0;
+	unsigned int rem = 0;
 	int i = 0, armed = 0;
 
 	sa.sa_handler = alarm_child_handler;
@@ -503,9 +514,8 @@ int mbedtest_alarm_child(void)
 
 	/*
 	 * alarm() cannot report failure: cancel what it armed, 0 = nothing was.
-	 * A probe that still manages to expire leaves a queued SIGTIMER
-	 * notification behind (it survives the cancel), which would be counted
-	 * as an expiry later; block SIGALRM across the probe and drain it.
+	 * Block SIGALRM across the probe and drain it, so an expiry that lands
+	 * between the arm and the cancel cannot be counted as a real one.
 	 */
 	sigemptyset(&set);
 	sigaddset(&set, SIGALRM);
@@ -527,10 +537,33 @@ int mbedtest_alarm_child(void)
 
 	/* re-arm after each expiry: the second arm used to be a silent no-op */
 	for (i = 1; i <= 2; i++) {
-		if (alarm(1) != 0)
+		clock_gettime(CLOCK_MONOTONIC, &t_arm);
+
+		rem = alarm(ALARM_SECS);
+		if (rem != 0) {
+			TLOG("alarm-child: arm #%d left %u s of the previous "
+				"alarm, hits=%d\n", i, rem,
+				(int)alarm_child_hits);
 			exit(EINVAL);
+		}
 
 		alarm_child_wait(i);
+
+		elapsed_ms = test_ms_since(&t_arm);
+		if (elapsed_ms < ALARM_MIN_ELAPSED_MS) {
+			TLOG("alarm-child: alarm #%d delivered after %ld ms, "
+				"not before %d ms is possible\n", i,
+				elapsed_ms, ALARM_MIN_ELAPSED_MS);
+			exit(EPROTO);
+		}
+	}
+
+	/* exactly one delivery per expiry: one more is somebody else's alarm */
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	if (sigtimedwait(&set, NULL, &ts) == SIGALRM) {
+		TLOG("alarm-child: extra SIGALRM after %d deliveries\n",
+			(int)alarm_child_hits);
+		exit(EPROTO);
 	}
 
 	exit(0);
