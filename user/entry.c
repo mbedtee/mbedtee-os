@@ -267,7 +267,7 @@ static void __pthread_cleanup_mutex(struct __pthread_aux *aux)
 		m->owner = 0;
 		list_del(&m->node);
 		__atomic_store_n(&m->lock, 0, __ATOMIC_RELAXED);
-		__pthread_wakeup_lock(&m->lock, 1);
+		__pthread_wakeup_lock(&m->lock, 1, -1);
 	}
 }
 

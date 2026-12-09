@@ -94,13 +94,10 @@ static inline long __pthread_timedwait_wrlock(void *ptr, pid_t owner, long usecs
 	return syscall_errno(syscall3(SYSCALL_WAIT_WRLOCK, ptr, owner, usecs));
 }
 
-/*
- * Resource owner notifies the waiters to wakeup.
- */
-static inline void __pthread_wakeup_lock(void *ptr, uint32_t waiters)
+/* floor < 0 keeps the current one; no waiter means no wakeup */
+static inline void __pthread_wakeup_lock(void *ptr, uint32_t waiters, int floor)
 {
-	if (waiters != 0)
-		syscall1(SYSCALL_WAKE_LOCK, ptr);
+	syscall2(SYSCALL_WAKE_LOCK, waiters ? ptr : NULL, floor);
 }
 
 #ifdef __cplusplus

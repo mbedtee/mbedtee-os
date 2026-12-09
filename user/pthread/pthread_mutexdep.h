@@ -18,6 +18,8 @@ extern "C" {
 #include <pthread.h>
 #include <list.h>
 
+struct __pthread;
+
 #define MUTEX_INVALID_PSHARE(pshare) \
 	((pshare) != PTHREAD_PROCESS_PRIVATE)
 
@@ -53,14 +55,14 @@ extern "C" {
 
 #define DEFAULT_PTHREAD_MUTEX(x) { \
 	MUTEX_STATE_NORMAL, \
-	0, 0, 0, \
+	0, 0, 0, 0, \
 	DEFAULT_PTHREAD_MUTEX_ATTR, \
 	LIST_HEAD_INIT((x).node), \
 }
 
 #define RECURSIVE_PTHREAD_MUTEX(x) { \
 	MUTEX_STATE_NORMAL, \
-	0, 0, 0, \
+	0, 0, 0, 0, \
 	RECURSIVE_PTHREAD_MUTEX_ATTR, \
 	LIST_HEAD_INIT((x).node), \
 }
@@ -87,6 +89,9 @@ struct __lock {
 	uint32_t rc;
 	/* current owner thread */
 	pthread_t owner;
+	/* the lowest priority this lock lets its owner run at: the highest
+	 * waiter for PTHREAD_PRIO_INHERIT, the ceiling for PRIO_PROTECT */
+	int8_t floor;
 
 	/* attributes */
 	pthread_mutexattr_t attr;
@@ -105,6 +110,8 @@ int	__pthread_mutex_trylock(struct __pthread_mutex *m);
 int	__pthread_mutex_unlock(struct __pthread_mutex *m);
 int	__pthread_mutex_timedlock(struct __pthread_mutex *m,
 	const struct timespec *abstime);
+
+void __pthread_mutex_set_floor(struct __pthread *self);
 
 #ifdef __cplusplus
 }

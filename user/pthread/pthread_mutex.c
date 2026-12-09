@@ -202,6 +202,13 @@ int	pthread_mutex_setprioceiling(pthread_mutex_t *mutex,
 		return ret;
 	*old_ceiling = m->attr.prio_ceiling;
 	m->attr.prio_ceiling = prioceiling;
+
+	/* a new ceiling applies while this thread still holds the lock */
+	if (m->attr.protocol == PTHREAD_PRIO_PROTECT) {
+		m->floor = prioceiling;
+		__pthread_mutex_set_floor(__pthread_self);
+	}
+
 	pthread_mutex_unlock(mutex);
 
 	return 0;

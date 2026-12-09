@@ -13,6 +13,8 @@
 #include <uaccess.h>
 #include <thread.h>
 #include <thread_info.h>
+#include <sched.h>
+#include <mutex.h>
 #include <__pthread.h>
 
 #include "ulock.h"
@@ -35,17 +37,21 @@ static int __writer_locked(struct thread *curr,
 		 * this critical moment, so make sure of it.
 		 */
 		while (val != 0) {
+			if (!(val & PTHREAD_LOCK_WAITER)) {
+				wrval = val | PTHREAD_LOCK_WAITER;
+				if (!atomic_compare_set(l, &val, wrval))
+					continue;
+			}
+
+			/* raise even when another waiter set the bit first,
+			 * or a later higher one waits behind a low owner */
 			if (*owner) {
+				sched_set_wait_owner(curr->sched, *owner);
 				sched_inherit_prio(curr->sched, *owner);
 				*owner = 0;
 			}
 
-			if (val & PTHREAD_LOCK_WAITER)
-				return false;
-
-			wrval = val | PTHREAD_LOCK_WAITER;
-			if (atomic_compare_set(l, &val, wrval))
-				return false;
+			return false;
 		}
 	} while (val == 0);
 
@@ -101,6 +107,8 @@ static int __wait_writer_lock(struct thread *t,
 				__writer_locked(t, l, owner), usecs, l);
 		ret = (remain > 0) ? 0 : (remain == 0) ? -ETIMEDOUT : remain;
 	}
+
+	sched_set_wait_owner(t->sched, 0);
 
 	__pthread_enter_critical(t->tuser);
 
@@ -174,12 +182,22 @@ long do_syscall_wait_wrlock(struct thread_ctx *regs)
 
 long do_syscall_wake_lock(struct thread_ctx *regs)
 {
-	struct waitqueue *waitq = &current->proc->wq;
 	void *ulock = (void *)regs->r[ARG_REG + 1];
+	long floor = regs->r[ARG_REG + 2];
 
-	if (!access_ok(ulock, sizeof(uint32_t)))
-		return -EFAULT;
+	/* a negative floor keeps the one the kernel already knows */
+	if ((floor > SCHED_PRIO_MAX) ||
+		((floor > SCHED_PRIO_USER_MAX) && !current->proc->c->privilege))
+		return -EINVAL;
 
-	__wakeup(waitq, ulock);
+	if (ulock) {
+		if (!access_ok(ulock, sizeof(uint32_t)))
+			return -EFAULT;
+		__wakeup(&current->proc->wq, ulock);
+	}
+
+	if (floor >= 0)
+		mutex_apply_floor(current, floor);
+
 	return 0;
 }

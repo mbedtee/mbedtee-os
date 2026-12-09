@@ -320,7 +320,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t *rwlock)
 		}
 		l->owner = 0;
 		val = __atomic_exchange_n(&l->lock, 0, __ATOMIC_RELEASE);
-		__pthread_wakeup_lock(&l->lock, val & PTHREAD_LOCK_WAITER);
+		__pthread_wakeup_lock(&l->lock, val & PTHREAD_LOCK_WAITER, -1);
 	} else {
 		do {
 			if ((val & PTHREAD_LOCK_RDLOCK) != PTHREAD_LOCK_RDLOCK) {
@@ -344,7 +344,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t *rwlock)
 		} while (val != 0);
 
 		if (rdval == 0)
-			__pthread_wakeup_lock(&l->lock,	val & PTHREAD_LOCK_WAITER);
+			__pthread_wakeup_lock(&l->lock, val & PTHREAD_LOCK_WAITER, -1);
 	}
 
 out:

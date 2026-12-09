@@ -160,6 +160,7 @@ static void pthread_init_tuser(struct thread *t)
 	 */
 	self->pthread = t->proc->id << (BITS_PER_INT / 2);
 	self->pthread |= t->id;
+	self->prio_eff = self->priority;
 }
 
 /*

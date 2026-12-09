@@ -49,6 +49,7 @@ int	__pthread_mutex_init(struct __pthread_mutex *m,
 	m->owner = 0;
 	m->state = MUTEX_STATE_NORMAL;
 	m->lock = 0;
+	m->floor = 0;
 
 	return 0;
 }
@@ -58,10 +59,42 @@ int	__pthread_mutex_destroy(struct __pthread_mutex *m)
 	return 0;
 }
 
-/*
- * Common post-lock actions: set ownership, update state, apply
- * priority-ceiling protocol if needed.
- */
+static int __pthread_held_floor(struct __pthread *self)
+{
+	struct __pthread_mutex *n = NULL;
+	int floor = 0;
+
+	list_for_each_entry(n, &pthread_aux(self)->mutexes, node)
+		if (n->floor > floor)
+			floor = n->floor;
+
+	return floor;
+}
+
+void __pthread_mutex_set_floor(struct __pthread *self)
+{
+	int floor = __pthread_held_floor(self);
+
+	if (floor <= self->priority)
+		return;
+
+	__pthread_wakeup_lock(NULL, 0, floor);
+}
+
+/* a plain store could lose the higher of two waiters */
+static void __pthread_mutex_record_floor(struct __pthread_mutex *m,
+	struct __pthread *self)
+{
+	int me = max(self->prio_eff, self->priority);
+	int old = __atomic_load_n(&m->floor, __ATOMIC_RELAXED);
+
+	while (me > old) {
+		if (__atomic_compare_exchange_n(&m->floor, &old, me, 1,
+				__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			break;
+	}
+}
+
 static inline int __pthread_mutex_post_lock(struct __pthread_mutex *m,
 	struct __pthread *self, int protocol, int prio_ceiling)
 {
@@ -69,12 +102,14 @@ static inline int __pthread_mutex_post_lock(struct __pthread_mutex *m,
 	m->owner = self->pthread;
 	m->state = MUTEX_STATE_NORMAL;
 	list_add_tail(&m->node, &pthread_aux(self)->mutexes);
-	if ((protocol == PTHREAD_PRIO_PROTECT) &&
-		(self->priority != prio_ceiling)) {
-		if (self->priority_bak == 0)
-			self->priority_bak = self->priority;
-		pthread_setschedprio(self->pthread, prio_ceiling);
-	}
+
+	if (protocol == PTHREAD_PRIO_PROTECT)
+		m->floor = prio_ceiling;
+
+	/* the winner of a wakeup may not be the highest waiter */
+	if (m->floor != 0)
+		__pthread_mutex_set_floor(self);
+
 	return 0;
 }
 
@@ -95,7 +130,7 @@ int	__pthread_mutex_trylock(struct __pthread_mutex *m)
 	prio_ceiling = m->attr.prio_ceiling;
 
 	if ((protocol == PTHREAD_PRIO_PROTECT) &&
-		(DEFAULT_PRIORITY(self) > prio_ceiling))
+		(self->prio_eff > prio_ceiling))
 		return EINVAL;
 
 	__pthread_enter_critical(self);
@@ -149,7 +184,7 @@ int __pthread_mutex_lock(struct __pthread_mutex *m)
 	prio_ceiling = m->attr.prio_ceiling;
 
 	if ((protocol == PTHREAD_PRIO_PROTECT) &&
-		(DEFAULT_PRIORITY(self) > prio_ceiling))
+		(self->prio_eff > prio_ceiling))
 		return EINVAL;
 
 	__pthread_enter_critical(self);
@@ -164,7 +199,7 @@ int __pthread_mutex_lock(struct __pthread_mutex *m)
 		 * val isn't 0, increase the nr of waiter, goto wait.
 		 * runs here, means the lock is possibly held by other
 		 * writer or readers, but condition maybe change at this
-		 * critical moment, just make sure of this
+		 * critical moment, just make sure of it
 		 */
 		val = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
 		if (val != 0) {
@@ -188,6 +223,9 @@ int __pthread_mutex_lock(struct __pthread_mutex *m)
 			 * PTHREAD_PRIO_INHERIT try to give a more higher
 			 * priority to let the original owner run ASAP
 			 */
+			if (protocol == PTHREAD_PRIO_INHERIT)
+				__pthread_mutex_record_floor(m, self);
+
 			ret = __pthread_wait_wrlock(&m->lock,
 					(protocol == PTHREAD_PRIO_INHERIT) ?
 						tid_of(m->owner) : 0);
@@ -229,7 +267,7 @@ int	__pthread_mutex_timedlock(struct __pthread_mutex *m,
 	prio_ceiling = m->attr.prio_ceiling;
 
 	if ((protocol == PTHREAD_PRIO_PROTECT) &&
-		(DEFAULT_PRIORITY(self) > prio_ceiling))
+		(self->prio_eff > prio_ceiling))
 		return EINVAL;
 
 	__pthread_enter_critical(self);
@@ -272,6 +310,9 @@ int	__pthread_mutex_timedlock(struct __pthread_mutex *m,
 			 * PTHREAD_PRIO_INHERIT try to give a more higher
 			 * priority to let the original owner run ASAP
 			 */
+			if (protocol == PTHREAD_PRIO_INHERIT)
+				__pthread_mutex_record_floor(m, self);
+
 			ret = __pthread_timedwait_wrlock(&m->lock,
 						(protocol == PTHREAD_PRIO_INHERIT) ?
 							tid_of(m->owner) : 0, usecs);
@@ -297,6 +338,9 @@ out:
 int	__pthread_mutex_unlock(struct __pthread_mutex *m)
 {
 	uint32_t val = 0;
+	uint32_t waiters = 0;
+	int handoff = 0;
+	int floor = 0;
 	struct __pthread *self = __pthread_self;
 
 	if (!m || (m->rc == 0))
@@ -313,13 +357,18 @@ int	__pthread_mutex_unlock(struct __pthread_mutex *m)
 		m->owner = 0;
 		list_del(&m->node);
 		val = __atomic_exchange_n(&m->lock, 0, __ATOMIC_RELEASE);
-		__pthread_wakeup_lock(&m->lock, val & PTHREAD_LOCK_WAITER);
+		waiters = val & PTHREAD_LOCK_WAITER;
 
-		if (self->priority_bak != 0) {
-			if (!self->exiting)
-				pthread_setschedprio(self->pthread, self->priority_bak);
-			self->priority_bak = 0;
-		}
+		/* keep it for the thread that wins the wakeup */
+		handoff = m->floor;
+		if (waiters == 0)
+			m->floor = 0;
+
+		floor = __pthread_held_floor(self);
+
+		/* the wakeup is needed anyway; send the floor only if boosted */
+		if ((waiters != 0) || (handoff != 0) || (floor != 0))
+			__pthread_wakeup_lock(&m->lock, waiters, floor);
 
 		__pthread_leave_critical(self);
 	}

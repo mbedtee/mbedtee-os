@@ -75,10 +75,8 @@ struct __pthread {
 	uint8_t policy;
 	/* current priority */
 	uint8_t priority;
-	/* backup value of the 'priority' */
-	uint8_t priority_bak;
-#define DEFAULT_PRIORITY(p) ((p)->priority_bak != 0 ? \
-	(p)->priority_bak : (p)->priority)
+	/* effective priority max(prio, priority), written by the kernel */
+	uint8_t prio_eff;
 
 	/*
 	 * indicate the thread is exiting or not
