@@ -12,12 +12,12 @@
 #include <trace.h>
 #include <prng.h>
 #include <rbtree.h>
-#include <ksemaphore.h>
+#include <mutex.h>
 
 #include <rpc_callee.h>
 
 static struct rb_node *rpc_gpshms;
-static DECLARE_SEMA(shms_sema, 1);
+static DECLARE_MUTEX(shms_sema);
 
 struct rpc_gpshm {
 	uint64_t id;
@@ -32,12 +32,12 @@ struct rpc_gpshm {
 
 static inline int rpc_gpshm_lock(void)
 {
-	return down_interruptible(&shms_sema);
+	return mutex_lock_interruptible(&shms_sema);
 }
 
 static inline void rpc_gpshm_unlock(void)
 {
-	up(&shms_sema);
+	mutex_unlock(&shms_sema);
 }
 
 static intptr_t rpc_gpshm_cmp(const void *key, const struct rb_node *n)

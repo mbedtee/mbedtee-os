@@ -19,14 +19,12 @@ struct semaphore {
 	struct spinlock slock;
 	/* number of max. parallel accessors */
 	unsigned int limit;
-	/* current owner's tid for priority ceiling */
-	pid_t owner_id;
 	struct waitqueue wq;
 };
 
 #define DEFAULT_SEMA(x, l) { \
 	LOCKVAL_INIT(l), SPIN_LOCK_INIT(0), \
-	(l), 0, DEFAULT_WAITQ((x).wq), \
+	(l), DEFAULT_WAITQ((x).wq), \
 }
 
 #define DECLARE_SEMA(name, limit) \

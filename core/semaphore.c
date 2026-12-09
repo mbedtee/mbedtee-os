@@ -5,25 +5,11 @@
  */
 
 #include <defs.h>
-#include <sched.h>
 #include <errno.h>
 #include <trace.h>
-#include <thread.h>
 #include <lockdep.h>
 #include <interrupt.h>
 #include <ksemaphore.h>
-
-static inline void __set_owner(struct thread *t,
-	struct semaphore *s)
-{
-	/* Publish owner_id after prior semaphore state updates. */
-	smp_store_mb(&s->owner_id, t->id);
-}
-
-static inline void __clear_owner(struct semaphore *s)
-{
-	s->owner_id = 0;
-}
 
 void sema_init(struct semaphore *s, unsigned int limit)
 {
@@ -32,7 +18,6 @@ void sema_init(struct semaphore *s, unsigned int limit)
 
 	s->limit = limit;
 	s->lock = LOCKVAL_INIT(limit);
-	s->owner_id = 0;
 	spin_lock_init(&s->slock);
 	waitqueue_init(&s->wq);
 }
@@ -40,7 +25,6 @@ void sema_init(struct semaphore *s, unsigned int limit)
 void down(struct semaphore *s)
 {
 	unsigned long flags = 0;
-	struct thread *t = current;
 
 	if (!s)
 		return;
@@ -50,13 +34,10 @@ void down(struct semaphore *s)
 	do {
 		if (smp_load_acquire(&s->lock.val) == 0) {
 			spin_unlock(&s->slock);
-			sched_inherit_prio(t->sched, s->owner_id);
 			wait_event(&s->wq, smp_load_acquire(&s->lock.val) > 0);
 			spin_lock(&s->slock);
 		}
 	} while (arch_semaphore_acquire(&s->lock));
-
-	__set_owner(t, s);
 
 	spin_unlock_irqrestore(&s->slock, flags);
 }
@@ -65,7 +46,6 @@ int down_interruptible(struct semaphore *s)
 {
 	unsigned long flags = 0;
 	long wret = 0;
-	struct thread *t = current;
 
 	if (!s)
 		return -EINVAL;
@@ -75,7 +55,6 @@ int down_interruptible(struct semaphore *s)
 	do {
 		if (smp_load_acquire(&s->lock.val) == 0) {
 			spin_unlock(&s->slock);
-			sched_inherit_prio(t->sched, s->owner_id);
 			wret = wait_event_interruptible(&s->wq,
 				smp_load_acquire(&s->lock.val) > 0);
 			spin_lock(&s->slock);
@@ -87,8 +66,6 @@ int down_interruptible(struct semaphore *s)
 		}
 	} while (arch_semaphore_acquire(&s->lock));
 
-	__set_owner(t, s);
-
 	spin_unlock_irqrestore(&s->slock, flags);
 	return 0;
 }
@@ -96,16 +73,11 @@ int down_interruptible(struct semaphore *s)
 void up(struct semaphore *s)
 {
 	unsigned long flags = 0;
-	pid_t owner = 0;
 
 	if (!s)
 		return;
 
 	spin_lock_irqsave(&s->slock, flags);
-
-	owner = s->owner_id;
-
-	__clear_owner(s);
 
 	while (arch_semaphore_release(&s->lock, &s->limit))
 		;
@@ -113,8 +85,6 @@ void up(struct semaphore *s)
 	wakeup(&s->wq);
 
 	spin_unlock_irqrestore(&s->slock, flags);
-
-	sched_resume_prio(owner);
 }
 
 /*
@@ -128,7 +98,6 @@ int down_trylock(struct semaphore *s)
 {
 	unsigned long flags = 0;
 	int ret = 1;
-	struct thread *t = current;
 
 	if (!s)
 		return -EINVAL;
@@ -136,10 +105,8 @@ int down_trylock(struct semaphore *s)
 	spin_lock_irqsave(&s->slock, flags);
 
 	if (smp_load_acquire(&s->lock.val) != 0 &&
-		likely(arch_semaphore_acquire(&s->lock) == 0)) {
-		__set_owner(t, s);
+		likely(arch_semaphore_acquire(&s->lock) == 0))
 		ret = 0;
-	}
 
 	spin_unlock_irqrestore(&s->slock, flags);
 
