@@ -245,13 +245,11 @@ uint64_t sched_timeout_mutex_locked
 	uint64_t usecs, int interruptible
 );
 
-/*
- * target 'id' inherits the run-time prio of the sched entity #s.
- *
- * ceiling priority policy for the mutex and semaphores
- */
+int sched_prio(void *s);
+int sched_boost_prio(pid_t id, int prio);
+void sched_set_wait_owner(void *s, pid_t id);
+int sched_apply_floor(pid_t id, int user_floor, int kernel_floor);
 int sched_inherit_prio(void *s, pid_t id);
-int sched_resume_prio(pid_t id);
 
 /*
  * Usually For CPU Hot-Plug

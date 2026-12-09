@@ -28,7 +28,11 @@ static inline void sched_record_curr(struct sched *old)
 		diff = sub_cycles(stamp, old->stamp);
 		old->overall = add_cycles(old->overall, diff);
 		old->runtime = add_cycles(old->runtime, diff);
-		old->prio_consumed = add_cycles(old->prio_consumed, diff);
+
+		/* an inherited priority does not consume the fair share */
+		if (old->prio <= old->priority)
+			old->prio_consumed = add_cycles(old->prio_consumed, diff);
+
 		old->stamp = stamp;
 	}
 }

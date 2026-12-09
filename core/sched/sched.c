@@ -1106,6 +1106,7 @@ int sched_setscheduler(pid_t id, int policy,
 	struct sched *s = NULL;
 	struct sched_priv *sp = NULL;
 	unsigned long flags = 0;
+	int prio = 0, boost = 0;
 
 	if (!SCHED_VALID_POLICY(policy))
 		return -EINVAL;
@@ -1125,12 +1126,22 @@ int sched_setscheduler(pid_t id, int policy,
 	sp = s->sp;
 
 	spin_lock(&sp->lock);
+
+	/* remember a boost before the base moves */
+	boost = (s->prio > s->priority) ? s->prio : 0;
+
 	s->policy = policy;
 	s->priority = param->sched_priority;
 
 	sched_update_user_priority(s, s->priority);
 	sched_update_user_policy(s, policy);
-	sched_change_prio(sp, s, s->priority);
+
+	/* a new base never drops a priority inherited from a mutex */
+	prio = s->priority;
+	if (boost > prio)
+		prio = boost;
+
+	sched_change_prio(sp, s, prio);
 
 	spin_unlock(&sp->lock);
 
@@ -1164,6 +1175,7 @@ int sched_setparam(pid_t id,
 	struct sched *s = NULL;
 	struct sched_priv *sp = NULL;
 	unsigned long flags = 0;
+	int prio = 0, boost = 0;
 
 	if (!SCHED_VALID_PARAM(param))
 		return -EINVAL;
@@ -1179,9 +1191,17 @@ int sched_setparam(pid_t id,
 
 	sp = s->sp;
 	spin_lock(&sp->lock);
+
+	boost = (s->prio > s->priority) ? s->prio : 0;
+
 	s->priority = param->sched_priority;
 	sched_update_user_priority(s, s->priority);
-	sched_change_prio(sp, s, s->priority);
+
+	prio = s->priority;
+	if (boost > prio)
+		prio = boost;
+
+	sched_change_prio(sp, s, prio);
 	spin_unlock(&sp->lock);
 
 	sched_put_lock(s, flags);

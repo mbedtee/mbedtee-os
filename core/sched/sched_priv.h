@@ -97,6 +97,10 @@ struct sched {
 	int8_t priority;
 	/* current priority */
 	int8_t prio;
+	/* lowest priority the user-space locks of this thread let it run at */
+	int8_t user_floor;
+	/* the thread this one is waiting for, 0 when it waits for nobody */
+	pid_t wait_owner;
 
 	/* scheduler policy SCHED_FIFO/SCHED_RR/SCHED_OTHER */
 	uint8_t policy;

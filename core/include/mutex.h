@@ -23,6 +23,8 @@ struct mutex {
 	/* recursive count */
 	int rc;
 	pid_t owner_id;
+	/* highest priority a waiter donated: the owner's floor, 0 if none */
+	int8_t waiter_max;
 	struct waitqueue waitq;
 	struct list_head node;
 };
@@ -32,14 +34,14 @@ struct mutex {
 
 #define DEFAULT_MUTEX(x) {                \
 	LOCKVAL_INIT(0), SPIN_LOCK_INIT(0),   \
-	MUTEX_NORMAL, 0, 0,                   \
+	MUTEX_NORMAL, 0, 0, 0,                \
 	DEFAULT_WAITQ((x).waitq),             \
 	LIST_HEAD_INIT((x).node),             \
 }
 
 #define RECURSIVE_MUTEX(x) {              \
 	LOCKVAL_INIT(0), SPIN_LOCK_INIT(0),   \
-	MUTEX_RECURSIVE, 0, 0,                \
+	MUTEX_RECURSIVE, 0, 0, 0,             \
 	DEFAULT_WAITQ((x).waitq),             \
 	LIST_HEAD_INIT((x).node),             \
 }
@@ -58,6 +60,8 @@ void mutex_lock(struct mutex *m);
 int mutex_lock_interruptible(struct mutex *m);
 
 void mutex_unlock(struct mutex *m);
+
+void mutex_apply_floor(struct thread *t, int user_floor);
 
 int mutex_trylock(struct mutex *m);
 

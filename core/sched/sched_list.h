@@ -272,6 +272,10 @@ static inline void sched_update_curr
 		return;
 	}
 
+	/* an inherited priority is not fair share: do not decay it */
+	if (curr->prio > curr->priority)
+		return;
+
 	/*
 	 * SCHED_OTHER
 	 */
