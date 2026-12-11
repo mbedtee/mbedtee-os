@@ -234,12 +234,23 @@ static int littlefs_rename_one(struct littlefs *lfs, const char *from,
 		return ret;
 
 	if (to_absent || (from_type == 0)) {
-		*moved = true;
 		if (from_type > 0) {
-			rm = lfs_remove(&lfs->lfs, from);
-			if ((rm != 0) && (rm != LFS_ERR_NOENT))
-				WMSG("littlefs: duplicate %s: %d\n", from, rm);
+			/*
+			 * The destination copy is complete but the source
+			 * entry stayed: put the destination back as it was
+			 * and let the caller keep the source path.  Removing
+			 * the source instead would report a move that the
+			 * old name contradicts.
+			 */
+			rm = lfs_remove(&lfs->lfs, to);
+			if ((rm != 0) && (rm != LFS_ERR_NOENT)) {
+				WMSG("littlefs: %s -> %s: undo %s: %d\n",
+					from, to, to, rm);
+				return rm;
+			}
+			return ret;
 		}
+		*moved = true;
 		WMSG("littlefs: %s -> %s moved despite %d\n", from, to, ret);
 		return 0;
 	}
@@ -1492,6 +1503,8 @@ static int littlefs_replace_open(struct littlefs *lfs, const char *old,
 		rm = (type > 0) ? lfs_remove(&lfs->lfs, new) : type;
 		if ((rm != 0) && (rm != LFS_ERR_NOENT)) {
 			littlefs_commit_paths(&target);
+			/* the path moved without a reopen: refresh next use */
+			littlefs_touched(lfs);
 			ret = rm;
 			goto out;
 		}
@@ -1508,6 +1521,8 @@ static int littlefs_replace_open(struct littlefs *lfs, const char *old,
 			littlefs_abort_paths(&target);
 		} else if (type > 0) {
 			littlefs_commit_paths(&target);
+			/* the path moved without a reopen: refresh next use */
+			littlefs_touched(lfs);
 			WMSG("littlefs: rollback %s -> %s: %d\n",
 				aside, new, rollback);
 		}
