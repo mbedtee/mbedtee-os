@@ -1580,18 +1580,35 @@ static int reefs_unlink(struct file_system *pfs, const char *path)
 	if (reefs_lock(fs) != 0)
 		return -EINTR;
 
+	/*
+	 * The cached inode is the file's only user when no descriptor is
+	 * open: close its backend handle first, so the backend removes the
+	 * entry instead of parking it.  Parking has to commit that handle,
+	 * and on a full medium the commit is exactly what cannot succeed, so
+	 * the file's blocks would never come back.
+	 */
+	inode = reefs_get_inode(fs, path);
+	if (inode && inode->refcnt == 1) {
+		inode->unlinked = 1;
+		list_del(&inode->node);
+		reefs_free_inode(inode);
+		inode = NULL;
+	}
+
 	ret = reefs_backend_unlink(path);
 	if (ret == 0 || ret == -ENOENT) {
 		/* Unlink RPMB mirror */
 		reefs_rpmb_unlink(path);
 
-		inode = reefs_get_inode(fs, path);
 		if (inode) {
 			inode->unlinked = 1;
 			list_del(&inode->node);
 			/* drop the get reference */
 			reefs_put_inode(fs, inode);
 		}
+	} else if (inode) {
+		/* the name stayed: drop the reference this call took */
+		reefs_put_inode(fs, inode);
 	}
 
 	reefs_unlock(fs);
