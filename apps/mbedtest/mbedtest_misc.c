@@ -18,6 +18,8 @@ char mbedtest_altstack_buf[SIGSTKSZ];
  *
  * Retries fn(path) for up to 600 seconds (100 ms apart) unless
  * the error is one of ok_err1/ok_err2 (pass -1 if unused).
+ * A resource error gets 30 seconds: waiting longer only hides the
+ * ENOSPC the caller should see, and another thread may free space.
  * Logs on final failure but does not abort the test.
  */
 static void test_retry_cleanup(int (*fn)(const char *),
@@ -25,7 +27,7 @@ static void test_retry_cleanup(int (*fn)(const char *),
 			       const char *opname,
 			       int ok_err1, int ok_err2)
 {
-	int ret = -1, err = 0, retry = 0;
+	int ret = -1, err = 0, retry = 0, limit = 6000;
 
 	if (!path || !path[0])
 		return;
@@ -36,8 +38,11 @@ static void test_retry_cleanup(int (*fn)(const char *),
 		if (ret == 0 || err == ok_err1 || err == ok_err2)
 			break;
 
+		limit = (err == ENOSPC || err == ENOMEM || err == EDQUOT ||
+			 err == EBUSY) ? 300 : 6000;
+
 		/* EINVAL/ENAMETOOLONG never succeed on retry */
-		if (err == EINVAL || err == ENAMETOOLONG || ++retry > 6000) {
+		if (err == EINVAL || err == ENAMETOOLONG || ++retry > limit) {
 			TERR("%s %s failed %d\n", opname, path, err);
 			break;
 		}
