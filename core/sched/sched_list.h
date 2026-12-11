@@ -231,12 +231,11 @@ static inline void sched_compensate_prio(
 		return;
 	}
 
-	dst_prio = curr_prio + step;
+	/* never above the base: above it means an inherited priority */
+	dst_prio = min(curr_prio + step, (int)s->priority);
 
 	if (sp->rrprio)
 		dst_prio = min(dst_prio, (int)sp->rrprio);
-	else
-		dst_prio = min(dst_prio, (int)s->priority);
 
 	s->prio = dst_prio;
 
