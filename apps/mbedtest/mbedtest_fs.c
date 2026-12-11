@@ -220,13 +220,13 @@ static int fs_rename_to_existing(const char *rootdir)
 	CHECK(over_fd >= 0, errno, "over_src %s", over_src);
 	ret = test_write_full(over_fd, src, n);
 	CHECK(ret == n, errno, "write %s ret=%d", over_src, ret);
-	test_close_fd(&over_fd);
+	CHECK(test_close_fd(&over_fd) == 0, errno, "close %s", over_src);
 
 	over_fd = open(over_dst, O_RDWR | O_CREAT | O_TRUNC, 0666);
 	CHECK(over_fd >= 0, errno, "over_dst %s", over_dst);
 	ret = test_write_full(over_fd, dst, n);
 	CHECK(ret == n, errno, "write %s ret=%d", over_dst, ret);
-	test_close_fd(&over_fd);
+	CHECK(test_close_fd(&over_fd) == 0, errno, "close %s", over_dst);
 
 	/* Keep destination open across rename (POSIX: old fd remains valid) */
 	over_dst_fd = open(over_dst, O_RDONLY);
@@ -340,7 +340,7 @@ static int fs_rename_to_dir(const char *rootdir)
 	CHECK(mv_fd >= 0, errno, "mv_src %s", mv_src);
 	ret = test_write_full(mv_fd, mv, mv_len);
 	CHECK(ret == mv_len, errno);
-	test_close_fd(&mv_fd);
+	CHECK(test_close_fd(&mv_fd) == 0, errno, "close %s", mv_src);
 
 	ret = mkdir(mv_dir, 0600);
 	CHECK(ret == 0 || errno == EEXIST, errno, "mkdir %s", mv_dir);
@@ -670,7 +670,7 @@ static int fs_rename_case_test(const char *rootdir)
 
 	ret = test_write_full(fd, marker, strlen(marker));
 	CHECK(ret == (ssize_t)strlen(marker), errno, "write ret=%d", ret);
-	test_close_fd(&fd);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", lower);
 
 	ret = rename(lower, upper);
 	CHECK(ret == 0, errno, "rename %s -> %s ret=%d", lower, upper, ret);
@@ -757,7 +757,7 @@ static int fs_rename_self_test(const char *rootdir)
 
 	ret = test_write_full(fd, marker, len);
 	CHECK(ret == len, errno, "write ret=%d", ret);
-	test_close_fd(&fd);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
 
 	fd = open(name, O_RDONLY);
 	CHECK(fd >= 0, errno, "reopen %s", name);
@@ -795,7 +795,7 @@ static int fs_rename_self_test(const char *rootdir)
 
 	ret = test_write_full(fd, buf, len);
 	CHECK(ret == len, errno, "write %s ret=%d", other, ret);
-	test_close_fd(&fd);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", other);
 
 	fd = open(name, O_RDONLY);
 	CHECK(fd >= 0, errno, "file gone %s", name);
@@ -827,8 +827,8 @@ static int fs_rename_self_test(const char *rootdir)
 	ret = test_write_full(fd2, marker, len);
 	CHECK(ret == len, errno, "overwrite ret=%d", ret);
 
-	test_close_fd(&fd);
-	test_close_fd(&fd2);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
+	CHECK(test_close_fd(&fd2) == 0, errno, "close %s", name);
 
 	fd = open(name, O_RDONLY);
 	CHECK(fd >= 0, errno, "reopen %s", name);
@@ -1039,8 +1039,8 @@ static int fs_basic_test(const char *rootdir, size_t blksize)
 	/* Test fd operations */
 	fd3 = open(name, O_WRONLY);
 	CHECK(fd3 >= 0, errno);
-	test_close_fd(&fd);
-	test_close_fd(&fd3);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
+	CHECK(test_close_fd(&fd3) == 0, errno, "close %s", name);
 
 	fd3 = open(name, O_RDWR);
 	CHECK(fd3 >= 0, errno, "open %s", name);
@@ -1528,7 +1528,7 @@ static int fs_trunc_append_seek_test(const char *rootdir)
 
 	ret = test_write_full(fd, base, strlen(base));
 	CHECK(ret >= 0, errno);
-	test_close_fd(&fd);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
 
 	/* O_TRUNC should reset size to 0 regardless of previous content */
 	fd = open(name, O_RDWR | O_TRUNC, 0666);
@@ -1544,7 +1544,7 @@ static int fs_trunc_append_seek_test(const char *rootdir)
 	CHECK(fd >= 0, errno, "open %s", name);
 	ret = test_write_full(fd, "AA", 2);
 	CHECK(ret >= 0, errno);
-	test_close_fd(&fd);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
 
 	fd = open(name, O_RDWR | O_APPEND, 0666);
 	CHECK(fd >= 0, errno, "open %s", name);
@@ -1704,7 +1704,7 @@ static int fs_append_test(const char *rootdir, size_t blksize)
 		CHECK(wret == alen, errno,
 			"O_APPEND write fd1 ret=%d expected=%zu",
 			(int)wret, alen);
-		test_close_fd(&fd_ap1);
+		CHECK(test_close_fd(&fd_ap1) == 0, errno, "close %s", name);
 	}
 
 	if (fd_ap2 >= 0) {
@@ -1712,7 +1712,7 @@ static int fs_append_test(const char *rootdir, size_t blksize)
 		CHECK(wret == blen, errno,
 			 "O_APPEND write fd2 ret=%d expected=%zu",
 			(int)wret, blen);
-		test_close_fd(&fd_ap2);
+		CHECK(test_close_fd(&fd_ap2) == 0, errno, "close %s", name);
 	}
 
 	/* Verify append result: size and region sampling */
@@ -2312,7 +2312,7 @@ static int fs_dual_fd_trunc_test(const char *rootdir, size_t blksize)
 	CHECK(fd1 >= 0, errno, "open %s", name);
 	ret = test_write_full(fd1, wbuf, datasz);
 	CHECK(ret == datasz, errno);
-	test_close_fd(&fd1);
+	CHECK(test_close_fd(&fd1) == 0, errno, "close %s", name);
 
 	/*
 	 * Step 2: fd1 = open for read.  f_info caches sclst = X.
@@ -2338,7 +2338,7 @@ static int fs_dual_fd_trunc_test(const char *rootdir, size_t blksize)
 	CHECK(fd_tmp >= 0, errno, "open %s", tmpname);
 	ret = test_write_full(fd_tmp, tbuf, datasz);
 	CHECK(ret == datasz, errno);
-	test_close_fd(&fd_tmp);
+	CHECK(test_close_fd(&fd_tmp) == 0, errno, "close %s", tmpname);
 
 	/*
 	 * Step 5: write new data through fd2 (gets cluster Y != X).
@@ -2346,7 +2346,7 @@ static int fs_dual_fd_trunc_test(const char *rootdir, size_t blksize)
 	memset(wbuf, 'B', datasz);
 	ret = test_write_full(fd2, wbuf, datasz);
 	CHECK(ret == datasz, errno);
-	test_close_fd(&fd2);
+	CHECK(test_close_fd(&fd2) == 0, errno, "close %s", name);
 
 	/*
 	 * Step 6: read through fd1 whose sclst may be stale (X).
