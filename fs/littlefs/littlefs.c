@@ -367,32 +367,44 @@ static bool littlefs_blank(struct littlefs *lfs)
 	return blank;
 }
 
-/* nothing is open at mount time: a parked file is a crash remain */
-static void littlefs_rnm_sweep(struct littlefs *lfs)
+static bool littlefs_path_is_open(struct littlefs *lfs, const char *path);
+
+/*
+ * Remove every parked entry that no handle points at.  At mount nothing is
+ * open, so that is every entry; while running it reclaims what a close that
+ * could not remove its entry, or a failed park, left behind.  @drop_dir also
+ * retires the directory when it ends up empty.
+ */
+static void littlefs_rnm_clear(struct littlefs *lfs, bool drop_dir)
 {
 	struct lfs_info info;
 	lfs_dir_t dir;
-	char *path = NULL;
-	size_t len = LITTLEFS_ASIDE_LEN + LFS_NAME_MAX;
+	char path[LITTLEFS_ASIDE_LEN + LFS_NAME_MAX];
+	int ret = 0;
 
-	if (lfs_dir_open(&lfs->lfs, &dir, LITTLEFS_RNM_DIR) != 0)
+	ret = lfs_dir_open(&lfs->lfs, &dir, LITTLEFS_RNM_DIR);
+	if (ret != 0) {
+		if (ret == LFS_ERR_NOENT)
+			lfs->rnm_dir = false;
 		return;
+	}
 
 	lfs->rnm_dir = true;
-	path = kmalloc(len);
-	if (path) {
-		while (lfs_dir_read(&lfs->lfs, &dir, &info) > 0) {
-			if (info.type != LFS_TYPE_REG)
-				continue;
-			snprintf(path, len, LITTLEFS_RNM_DIR "/%s",
-				info.name);
-			lfs_remove(&lfs->lfs, path);
-		}
+	while (lfs_dir_read(&lfs->lfs, &dir, &info) > 0) {
+		if (info.type != LFS_TYPE_REG)
+			continue;
+
+		snprintf(path, sizeof(path), LITTLEFS_RNM_DIR "/%s",
+			info.name);
+		if (littlefs_path_is_open(lfs, path))
+			continue;
+
+		lfs_remove(&lfs->lfs, path);
 	}
 
 	lfs_dir_close(&lfs->lfs, &dir);
-	kfree(path);
-	if (lfs_remove(&lfs->lfs, LITTLEFS_RNM_DIR) == 0)
+
+	if (drop_dir && (lfs_remove(&lfs->lfs, LITTLEFS_RNM_DIR) == 0))
 		lfs->rnm_dir = false;
 }
 
@@ -466,7 +478,7 @@ static int littlefs_mount(struct file_system *fs)
 
 	/* a parked file is a crash remain, removed when the volume is ours */
 	if (fs->mnt.vol.writable)
-		littlefs_rnm_sweep(lfs);
+		littlefs_rnm_clear(lfs, true);
 
 	IMSG("littlefs: %s, %lu blocks of %lu bytes\n",
 		fs->mnt.path, (unsigned long)block_count,
@@ -1380,6 +1392,9 @@ static char *littlefs_aside_path(struct littlefs *lfs)
 
 	if (!aside)
 		return NULL;
+
+	if (lfs->rnm_dir)
+		littlefs_rnm_clear(lfs, false);
 
 	if (!lfs->rnm_dir) {
 		ret = lfs_mkdir(&lfs->lfs, LITTLEFS_RNM_DIR);
