@@ -191,7 +191,7 @@ static int gcm_setkey(struct gcm_base *g)
 	/* Precompute GHASH table */
 	gcm_gen_table(g->hl, g->hh, h);
 
-	memset(h, 0, sizeof(h));
+	mbedcrypto_zeroize(h, sizeof(h));
 	return 0;
 }
 

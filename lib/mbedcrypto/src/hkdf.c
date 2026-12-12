@@ -32,7 +32,7 @@ int mbedcrypto_hmac_sha256_init(struct mbedcrypto_hmac_sha256_ctx *ctx,
 		if (ret != 0)
 			return ret;
 		memcpy(kpad, khash, MBEDCRYPTO_SHA256_HASHSIZE);
-		memset(khash, 0, sizeof(khash));
+		mbedcrypto_zeroize(khash, sizeof(khash));
 	} else
 		memcpy(kpad, key, key_len);
 
@@ -60,7 +60,7 @@ int mbedcrypto_hmac_sha256_init(struct mbedcrypto_hmac_sha256_ctx *ctx,
 	ret = mbedcrypto_sha256_update(&ctx->outer, kpad, sizeof(kpad));
 
 out:
-	memset(kpad, 0, sizeof(kpad));
+	mbedcrypto_zeroize(kpad, sizeof(kpad));
 	return ret;
 }
 
@@ -97,7 +97,7 @@ int mbedcrypto_hmac_sha256_final(struct mbedcrypto_hmac_sha256_ctx *ctx,
 	ret = mbedcrypto_sha256_final(&ctx->outer, mac);
 
 out:
-	memset(inner_hash, 0, sizeof(inner_hash));
+	mbedcrypto_zeroize(inner_hash, sizeof(inner_hash));
 	return ret;
 }
 
@@ -214,7 +214,7 @@ int mbedcrypto_hkdf_expand(const uint8_t prk[MBEDCRYPTO_SHA256_HASHSIZE],
 
 out:
 	mbedcrypto_hmac_sha256_cleanup(&ctx);
-	memset(t, 0, sizeof(t));
+	mbedcrypto_zeroize(t, sizeof(t));
 	return ret;
 }
 
@@ -232,7 +232,7 @@ int mbedcrypto_hkdf_derive(const uint8_t *salt, size_t salt_len,
 
 	ret = mbedcrypto_hkdf_expand(prk, info, info_len, okm, okm_len);
 
-	memset(prk, 0, sizeof(prk));
+	mbedcrypto_zeroize(prk, sizeof(prk));
 	return ret;
 }
 
@@ -344,7 +344,7 @@ static int hkdf_expand_hash(int hash_id, const uint8_t *prk,
 
 out:
 	mbedcrypto_hmac_cleanup(&ctx);
-	memset(t, 0, sizeof(t));
+	mbedcrypto_zeroize(t, sizeof(t));
 	return ret;
 }
 
@@ -369,7 +369,7 @@ int mbedcrypto_hkdf_derive_hash(int hash_id,
 	ret = hkdf_expand_hash(hash_id, prk, info, info_len,
 			       okm, okm_len);
 
-	memset(prk, 0, hlen);
+	mbedcrypto_zeroize(prk, hlen);
 	return ret;
 }
 #endif /* !__KERNEL__ */

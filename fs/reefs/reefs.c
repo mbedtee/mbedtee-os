@@ -293,7 +293,7 @@ static int reefs_create_hdr(struct file *f, struct reefs_hdr *hdr,
 	ret = 0;
 
 out:
-	memset(&ehdr, 0, sizeof(ehdr));
+	mbedcrypto_zeroize(&ehdr, sizeof(ehdr));
 	if (ret < 0) {
 		reefs_backend_close(rf);
 		reefs_backend_unlink(f->path);
@@ -1034,7 +1034,7 @@ out:
 	 */
 	reefs_inode_unlock(fdesc->inode);
 	/* Clear sensitive data before freeing */
-	memset(block, 0, sizeof(struct reefs_block));
+	mbedcrypto_zeroize(block, sizeof(struct reefs_block));
 	kfree(block);
 	return ret;
 }
@@ -1206,7 +1206,7 @@ out:
 	}
 	reefs_inode_unlock(fdesc->inode);
 	/* Clear sensitive data before freeing */
-	memset(block, 0, sizeof(struct reefs_block));
+	mbedcrypto_zeroize(block, sizeof(struct reefs_block));
 	kfree(block);
 	return ret;
 }

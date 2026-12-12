@@ -1413,7 +1413,7 @@ static int rpmb_relocate_file_blocks(struct rpmb_file *rf,
 out:
 	kfree(heap_batch);
 	kfree(old_frames);
-	memset(decrypted, 0, sizeof(decrypted));
+	mbedcrypto_zeroize(decrypted, sizeof(decrypted));
 	return ret;
 }
 
@@ -1914,7 +1914,7 @@ static inline int rpmb_check_entry_integrity(
 	}
 
 	kfree(frames);
-	memset(plaintext, 0, sizeof(plaintext));
+	mbedcrypto_zeroize(plaintext, sizeof(plaintext));
 	return error_count;
 #else
 	return 0;
@@ -2305,7 +2305,7 @@ static int rpmb_put_handle(struct rpmb_fs *fs, struct rpmb_file *rf)
 	}
 
 	/* Securely clear key material */
-	memset(rf, 0, sizeof(*rf));
+	mbedcrypto_zeroize(rf, sizeof(*rf));
 	kfree(rf);
 
 	return ret;
@@ -2438,7 +2438,7 @@ static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 
 out:
 	kfree(frames);
-	memset(plaintext, 0, sizeof(plaintext));
+	mbedcrypto_zeroize(plaintext, sizeof(plaintext));
 
 	/* what the call reports is what the cursor moved, error or not */
 	if (read_sz > 0) {
@@ -2641,7 +2641,7 @@ out:
 	if (ret < 0 && !committed)
 		rpmb_write_abort(fs, entry, pos, &checkpoint, &ext);
 
-	memset(decrypted, 0, sizeof(decrypted));
+	mbedcrypto_zeroize(decrypted, sizeof(decrypted));
 
 	rpmb_fs_integrity_check(fs, "rpmb_write");
 	mutex_unlock(&fs->mlock);

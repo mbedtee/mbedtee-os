@@ -220,13 +220,13 @@ int mbedcrypto_hmac_init(struct mbedcrypto_hmac_ctx *ctx,
 	/* Save outer state for final */
 	memcpy(ctx->opad_state, &opad_ctx, sizeof(opad_ctx));
 
-	memset(kbuf, 0, sizeof(kbuf));
+	mbedcrypto_zeroize(kbuf, sizeof(kbuf));
 	return 0;
 
 out_inner:
 	mbedcrypto_hash_cleanup(&ctx->inner);
 out:
-	memset(kbuf, 0, sizeof(kbuf));
+	mbedcrypto_zeroize(kbuf, sizeof(kbuf));
 	return ret;
 }
 
@@ -253,7 +253,7 @@ int mbedcrypto_hmac_final(struct mbedcrypto_hmac_ctx *ctx, uint8_t *mac)
 	mbedcrypto_hash_update(&outer, inner_hash, hlen);
 	ret = mbedcrypto_hash_final(&outer, mac);
 
-	memset(inner_hash, 0, sizeof(inner_hash));
+	mbedcrypto_zeroize(inner_hash, sizeof(inner_hash));
 	mbedcrypto_hash_cleanup(&outer);
 	return ret;
 }

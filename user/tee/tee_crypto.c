@@ -1255,7 +1255,7 @@ static int __TEE_GenEdxKeypair(struct tee_object *obj,
 
 	memcpy(D, priv, key_size);
 	memcpy(X, pub, key_size);
-	memset(priv, 0, priv_buf_size);
+	mbedcrypto_zeroize(priv, priv_buf_size);
 
 	TEE_InitRefAttribute(&obj->attr[0], TEE_ATTR_ECC_PRIVATE_VALUE,
 				D, key_size);
@@ -1954,7 +1954,7 @@ static int __TEE_MbedCipherMacInit(
 	}
 
 out:
-	memset(key_buffer, 0, sizeof(key_buffer));
+	mbedcrypto_zeroize(key_buffer, sizeof(key_buffer));
 	return ret;
 }
 
@@ -2037,7 +2037,7 @@ static int __TEE_MbedCipherInit(
 	}
 
 out:
-	memset(key_buffer, 0, sizeof(key_buffer));
+	mbedcrypto_zeroize(key_buffer, sizeof(key_buffer));
 	if (ret != 0 && ops->ctx) {
 		mbedcrypto_cipher_cleanup(ops->ctx);
 		TEE_Free(ops->ctx);
@@ -3917,7 +3917,7 @@ TEE_Result TEE_AsymmetricSignDigest(TEE_OperationHandle operation,
 				MBEDCRYPTO_ED448_KEY_SIZE);
 		ret = mbedcrypto_ed448_sign(signature, digest,
 				digestLen, ed_priv);
-		memset(ed_priv, 0, sizeof(ed_priv));
+		mbedcrypto_zeroize(ed_priv, sizeof(ed_priv));
 		if (ret != 0)
 			goto out;
 		*signatureLen = MBEDCRYPTO_ED448_SIG_SIZE;

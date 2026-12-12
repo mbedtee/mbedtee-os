@@ -74,7 +74,7 @@ int otp_huk_derive(const void *label, size_t label_len,
 	ret = mbedcrypto_hkdf_derive(salt, salt_len, huk, sizeof(huk),
 			label, label_len, out, out_len);
 
-	memset(huk, 0, sizeof(huk));
+	mbedcrypto_zeroize(huk, sizeof(huk));
 
 	return ret;
 #else

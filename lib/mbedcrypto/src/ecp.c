@@ -2098,7 +2098,7 @@ int mbedcrypto_ecp_keygen(int grp_id,
 		}
 
 		ret = mbedcrypto_bn_from_binary(&key->d, buf, n_bytes);
-		memset(buf, 0, n_bytes);
+		mbedcrypto_zeroize(buf, n_bytes);
 		if (ret != 0)
 			return ret;
 

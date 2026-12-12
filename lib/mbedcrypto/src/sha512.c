@@ -248,6 +248,6 @@ int mbedcrypto_sha512_digest(const uint8_t *data, size_t len,
 	ret = mbedcrypto_sha512_final(&ctx, out);
 
 done:
-	memset(&ctx, 0, sizeof(ctx));
+	mbedcrypto_zeroize(&ctx, sizeof(ctx));
 	return ret;
 }

@@ -126,8 +126,8 @@ cleanup:
 	mbedcrypto_bn_cleanup(&k);
 	mbedcrypto_ecp_point_cleanup(&C1);
 	mbedcrypto_ecp_point_cleanup(&S);
-	memset(x2, 0, sizeof(x2));
-	memset(y2, 0, sizeof(y2));
+	mbedcrypto_zeroize(x2, sizeof(x2));
+	mbedcrypto_zeroize(y2, sizeof(y2));
 	return ret;
 }
 
@@ -221,7 +221,7 @@ int mbedcrypto_sm2pke_decrypt(struct mbedcrypto_sm2pke_ctx *ctx,
 cleanup:
 	mbedcrypto_ecp_point_cleanup(&C1);
 	mbedcrypto_ecp_point_cleanup(&S);
-	memset(x2, 0, sizeof(x2));
-	memset(y2, 0, sizeof(y2));
+	mbedcrypto_zeroize(x2, sizeof(x2));
+	mbedcrypto_zeroize(y2, sizeof(y2));
 	return ret;
 }

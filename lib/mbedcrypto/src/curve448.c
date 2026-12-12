@@ -519,7 +519,7 @@ int mbedcrypto_x448_calc_public(
 	x448_clamp(e);
 	x448_scalar_mult(pub, e, x448_basepoint);
 
-	memset(e, 0, 56);
+	mbedcrypto_zeroize(e, 56);
 	return 0;
 }
 
@@ -537,7 +537,7 @@ int mbedcrypto_x448_calc_secret(
 	x448_clamp(e);
 	x448_scalar_mult(secret, e, their_pub);
 
-	memset(e, 0, 56);
+	mbedcrypto_zeroize(e, 56);
 	return 0;
 }
 
@@ -1114,8 +1114,8 @@ int mbedcrypto_ed448_gen_keypair(
 	memcpy(priv, seed, 57);
 	memcpy(priv + 57, pub, 57);
 
-	memset(seed, 0, 57);
-	memset(hash, 0, 114);
+	mbedcrypto_zeroize(seed, 57);
+	mbedcrypto_zeroize(hash, 114);
 	return 0;
 }
 
@@ -1166,9 +1166,9 @@ int mbedcrypto_ed448_sign(
 	/* S = (r + k * a) mod L */
 	sc448_muladd(sig + 57, hram_sc, hash, nonce_sc);
 
-	memset(hash, 0, sizeof(hash));
-	memset(nonce_hash, 0, sizeof(nonce_hash));
-	memset(nonce_sc, 0, sizeof(nonce_sc));
+	mbedcrypto_zeroize(hash, sizeof(hash));
+	mbedcrypto_zeroize(nonce_hash, sizeof(nonce_hash));
+	mbedcrypto_zeroize(nonce_sc, sizeof(nonce_sc));
 	return 0;
 }
 

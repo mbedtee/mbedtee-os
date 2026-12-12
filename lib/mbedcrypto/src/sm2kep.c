@@ -414,8 +414,8 @@ out:
 	mbedcrypto_bn_cleanup(&x2bar);
 	mbedcrypto_bn_cleanup(&ta);
 	mbedcrypto_bn_cleanup(&one);
-	memset(kdf_input, 0, sizeof(kdf_input));
-	memset(za, 0, sizeof(za));
-	memset(zb, 0, sizeof(zb));
+	mbedcrypto_zeroize(kdf_input, sizeof(kdf_input));
+	mbedcrypto_zeroize(za, sizeof(za));
+	mbedcrypto_zeroize(zb, sizeof(zb));
 	return ret;
 }

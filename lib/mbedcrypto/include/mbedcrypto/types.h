@@ -41,6 +41,12 @@ void mbedcrypto_ct_cond_select(uint8_t *dest,
 	size_t len, uint8_t mask);
 
 /*
+ * Wipe a buffer so that the compiler cannot drop the stores.  Use it
+ * for secret material, in place of memset() before free().
+ */
+void mbedcrypto_zeroize(void *p, size_t len);
+
+/*
  * Endian helpers
  */
 static inline uint32_t mbedcrypto_get_be32(const uint8_t *p)

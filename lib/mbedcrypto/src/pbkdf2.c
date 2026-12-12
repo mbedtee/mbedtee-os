@@ -82,7 +82,7 @@ int mbedcrypto_pbkdf2_derive(int hash_id,
 	ret = 0;
 
 cleanup:
-	memset(u, 0, sizeof(u));
-	memset(t, 0, sizeof(t));
+	mbedcrypto_zeroize(u, sizeof(u));
+	mbedcrypto_zeroize(t, sizeof(t));
 	return ret;
 }

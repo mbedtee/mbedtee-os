@@ -63,7 +63,7 @@ int mbedcrypto_cmac_setkey(struct mbedcrypto_cmac_ctx *ctx,
 	cmac_shift_left(ctx->k1, L);
 	cmac_shift_left(ctx->k2, ctx->k1);
 
-	memset(L, 0, sizeof(L));
+	mbedcrypto_zeroize(L, sizeof(L));
 
 	return 0;
 }

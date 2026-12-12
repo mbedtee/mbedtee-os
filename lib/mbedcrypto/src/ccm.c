@@ -307,7 +307,7 @@ static int ccm_final(struct ccm_base *c,
 
 	memcpy(tag, c->mac, tag_len);
 
-	memset(s0, 0, sizeof(s0));
+	mbedcrypto_zeroize(s0, sizeof(s0));
 	return 0;
 }
 

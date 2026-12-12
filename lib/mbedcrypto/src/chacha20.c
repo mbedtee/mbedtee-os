@@ -448,7 +448,7 @@ int mbedcrypto_chachapoly_start(struct mbedcrypto_chachapoly_ctx *ctx,
 		return ret;
 
 	ret = mbedcrypto_poly1305_setkey(&ctx->poly, poly_key);
-	memset(poly_key, 0, sizeof(poly_key));
+	mbedcrypto_zeroize(poly_key, sizeof(poly_key));
 	if (ret != 0)
 		return ret;
 

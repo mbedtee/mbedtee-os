@@ -508,7 +508,7 @@ static int bcr_load(struct blk_crypto *c, const uint8_t *buf)
 	ret = bcr_key(&s, c->bd.name, buf + BCR_SB_DOMAIN, key, key_len);
 	if (ret == 0)
 		ret = mbedcrypto_aes_gcm_setkey(&c->gcm, key, s.keybits);
-	memset(key, 0, sizeof(key));
+	mbedcrypto_zeroize(key, sizeof(key));
 	if (ret != 0)
 		return ret;
 

@@ -255,7 +255,7 @@ int mbedcrypto_aes_setkey(struct mbedcrypto_aes_ctx *ctx,
 	} else
 		memcpy(ctx->rk, ek, 4 * (ctx->nr + 1) * sizeof(uint32_t));
 
-	memset(ek, 0, sizeof(ek));
+	mbedcrypto_zeroize(ek, sizeof(ek));
 	return 0;
 }
 

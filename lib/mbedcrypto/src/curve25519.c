@@ -446,7 +446,7 @@ int mbedcrypto_x25519_calc_public(
 	x25519_clamp(e);
 	x25519_scalar_mult(pub, e, x25519_basepoint);
 
-	memset(e, 0, 32);
+	mbedcrypto_zeroize(e, 32);
 	return 0;
 }
 
@@ -464,7 +464,7 @@ int mbedcrypto_x25519_calc_secret(
 	x25519_clamp(e);
 	x25519_scalar_mult(secret, e, their_pub);
 
-	memset(e, 0, 32);
+	mbedcrypto_zeroize(e, 32);
 	return 0;
 }
 
@@ -1069,8 +1069,8 @@ int mbedcrypto_ed25519_gen_keypair(
 	memcpy(priv, seed, 32);
 	memcpy(priv + 32, pub, 32);
 
-	memset(seed, 0, 32);
-	memset(hash, 0, 64);
+	mbedcrypto_zeroize(seed, 32);
+	mbedcrypto_zeroize(hash, 64);
 	return 0;
 }
 
@@ -1115,8 +1115,8 @@ int mbedcrypto_ed25519_sign(
 
 	sc_muladd(sig + 32, hram, hash, nonce); /* S = r + H(R||A||msg)*a */
 
-	memset(hash, 0, sizeof(hash));
-	memset(nonce, 0, sizeof(nonce));
+	mbedcrypto_zeroize(hash, sizeof(hash));
+	mbedcrypto_zeroize(nonce, sizeof(nonce));
 	return 0;
 }
 

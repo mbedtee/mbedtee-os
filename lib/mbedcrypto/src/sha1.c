@@ -189,6 +189,6 @@ int mbedcrypto_sha1_digest(const uint8_t *data, size_t len, uint8_t *out)
 	ret = mbedcrypto_sha1_final(&ctx, out);
 
 done:
-	memset(&ctx, 0, sizeof(ctx));
+	mbedcrypto_zeroize(&ctx, sizeof(ctx));
 	return ret;
 }

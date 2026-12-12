@@ -429,7 +429,7 @@ rsa_out:
 			hash, hash_len, signature, sig_len);
 
 ecdsa_out:
-		memset(hash, 0, sizeof(hash));
+		mbedcrypto_zeroize(hash, sizeof(hash));
 		TEE_FreeOperation(digest_ops);
 		TEE_FreeTransientObject(ecdsa_key_obj);
 		TEE_FreeOperation(ecdsa_ops);
@@ -548,7 +548,7 @@ static int aead_decrypt(uint16_t enc_algo, const uint8_t *key,
 			AEAD_TAG_SIZE) != 0)
 		ret = -1;
 out:
-	memset(computed_tag, 0, sizeof(computed_tag));
+	mbedcrypto_zeroize(computed_tag, sizeof(computed_tag));
 	mbedcrypto_aead_cleanup(&aead);
 	return ret;
 }
@@ -873,7 +873,7 @@ static void auth_ta(void)
 		key, sizeof(key));
 
 ecdh_fail:
-	memset(shared_secret, 0, sizeof(shared_secret));
+	mbedcrypto_zeroize(shared_secret, sizeof(shared_secret));
 	mbedcrypto_ecdh_cleanup(&ecdh);
 	mbedcrypto_ecp_keypair_cleanup(&tee_kp);
 	mbedcrypto_ecp_keypair_cleanup(&server_kp);
@@ -1029,7 +1029,7 @@ next_certi:
 		fclose(fp);
 		fp = NULL;
 		if (body)
-			memset(body, 0, h->body_len);
+			mbedcrypto_zeroize(body, h->body_len);
 		free(body);
 		body = NULL;
 		free(buffer);
@@ -1037,7 +1037,7 @@ next_certi:
 	}
 
 out:
-	memset(key, 0, sizeof(key));
+	mbedcrypto_zeroize(key, sizeof(key));
 	free(buffer);
 	closedir(dir);
 }

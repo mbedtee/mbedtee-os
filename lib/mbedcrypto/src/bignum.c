@@ -74,7 +74,8 @@ void mbedcrypto_bn_init(struct mbedcrypto_bignum *X)
 void mbedcrypto_bn_cleanup(struct mbedcrypto_bignum *X)
 {
 	if (X->data && X->capacity > 0) {
-		memset(X->data, 0, X->capacity * sizeof(bn_word_t));
+		mbedcrypto_zeroize(X->data,
+			X->capacity * sizeof(bn_word_t));
 		free(X->data);
 	}
 	X->neg = 0;
@@ -143,7 +144,8 @@ int mbedcrypto_bn_shrink(struct mbedcrypto_bignum *X, size_t min)
 		p = NULL;
 
 	if (X->data && X->capacity > 0) {
-		memset(X->data, 0, X->capacity * sizeof(bn_word_t));
+		mbedcrypto_zeroize(X->data,
+			X->capacity * sizeof(bn_word_t));
 		free(X->data);
 	}
 
@@ -1591,7 +1593,7 @@ cleanup:
 	mbedcrypto_bn_cleanup(&T);
 	mbedcrypto_bn_cleanup(&RRi);
 	if (d) {
-		memset(d, 0, (2 * n + 2) * sizeof(bn_word_t));
+		mbedcrypto_zeroize(d, (2 * n + 2) * sizeof(bn_word_t));
 		free(d);
 	}
 
@@ -1936,7 +1938,7 @@ int mbedcrypto_bn_random(struct mbedcrypto_bignum *X, size_t size,
 	}
 
 	ret = mbedcrypto_bn_from_binary(X, buf, size);
-	memset(buf, 0, size);
+	mbedcrypto_zeroize(buf, size);
 	free(buf);
 
 	return ret;

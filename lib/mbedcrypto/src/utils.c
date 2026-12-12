@@ -59,3 +59,16 @@ void mbedcrypto_ct_cond_select(uint8_t *dest,
 	for (i = 0; i < len; i++)
 		dest[i] = (src0[i] & ~mask) | (src1[i] & mask);
 }
+
+/*
+ * Wipe a buffer.  The stores are volatile because the compiler removes
+ * a plain memset() whose buffer is freed next: at -Os this whole body
+ * disappeared and only free() remained.
+ */
+void mbedcrypto_zeroize(void *p, size_t len)
+{
+	volatile uint8_t *v = (volatile uint8_t *)p;
+
+	while (len--)
+		*v++ = 0;
+}

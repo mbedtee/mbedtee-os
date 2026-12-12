@@ -221,7 +221,7 @@ int mbedcrypto_sm4_setkey(struct mbedcrypto_sm4_ctx *ctx,
 		}
 	}
 
-	memset(k, 0, sizeof(k));
+	mbedcrypto_zeroize(k, sizeof(k));
 	return 0;
 }
 

@@ -224,6 +224,6 @@ int mbedcrypto_sha256_digest(const uint8_t *data, size_t len,
 	ret = mbedcrypto_sha256_final(&ctx, out);
 
 done:
-	memset(&ctx, 0, sizeof(ctx));
+	mbedcrypto_zeroize(&ctx, sizeof(ctx));
 	return ret;
 }

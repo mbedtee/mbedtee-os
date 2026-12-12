@@ -168,7 +168,7 @@ static int mgf1(int hash_id, const uint8_t *seed, size_t slen,
 		counter++;
 	}
 
-	memset(hbuf, 0, sizeof(hbuf));
+	mbedcrypto_zeroize(hbuf, sizeof(hbuf));
 	return 0;
 }
 
@@ -212,7 +212,7 @@ static int mgf1_xor(int hash_id, const uint8_t *seed, size_t slen,
 		counter++;
 	}
 
-	memset(hbuf, 0, sizeof(hbuf));
+	mbedcrypto_zeroize(hbuf, sizeof(hbuf));
 	return 0;
 }
 
@@ -959,7 +959,7 @@ static int rsa_pkcs15_decrypt(struct mbedcrypto_rsa_ctx *ctx,
 	memcpy(output, p, *olen);
 
 cleanup:
-	memset(buf, 0, ilen);
+	mbedcrypto_zeroize(buf, ilen);
 	return ret;
 }
 
@@ -1114,7 +1114,7 @@ static int rsa_oaep_decrypt(struct mbedcrypto_rsa_ctx *ctx,
 		ret = -EBADMSG;
 
 cleanup:
-	memset(buf, 0, klen);
+	mbedcrypto_zeroize(buf, klen);
 	return ret;
 }
 
@@ -1219,7 +1219,7 @@ static int rsa_pkcs15_verify(struct mbedcrypto_rsa_ctx *ctx,
 	ret = 0;
 
 cleanup:
-	memset(buf, 0, olen);
+	mbedcrypto_zeroize(buf, olen);
 	return ret;
 }
 
@@ -1399,7 +1399,7 @@ static int rsa_pss_verify(struct mbedcrypto_rsa_ctx *ctx,
 		ret = 0;
 
 cleanup:
-	memset(buf, 0, olen);
+	mbedcrypto_zeroize(buf, olen);
 	return ret;
 }
 

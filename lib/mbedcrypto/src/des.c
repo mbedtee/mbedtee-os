@@ -832,7 +832,7 @@ int mbedcrypto_des3_setkey(struct mbedcrypto_des3_ctx *ctx,
 		}
 	}
 
-	memset(tmp, 0, sizeof(tmp));
+	mbedcrypto_zeroize(tmp, sizeof(tmp));
 	return 0;
 }
 
