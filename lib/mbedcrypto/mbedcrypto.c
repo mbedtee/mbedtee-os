@@ -1075,53 +1075,135 @@ static int cipher_chacha20_update(struct mbedcrypto_cipher_ctx *ctx,
 	return ret;
 }
 
-static int cipher_pkcs5_final(struct mbedcrypto_cipher_ctx *ctx,
-		uint8_t *out, size_t ulen, size_t *olen)
+static void cipher_pkcs5_crypt_blocks(struct mbedcrypto_cipher_ctx *ctx,
+		const uint8_t *in, size_t p, size_t len, uint8_t *out)
 {
-	size_t bs = ctx->blksize, i = 0;
+	size_t bs = ctx->blksize, off = 0;
+	uint8_t block[16];
+
+	for (off = 0; off < len; off += bs) {
+		if (off + bs <= p) {
+			memcpy(block, ctx->partial_blk + off, bs);
+		} else if (off < p) {
+			size_t n = p - off;
+
+			memcpy(block, ctx->partial_blk + off, n);
+			memcpy(block + n, in, bs - n);
+		} else {
+			memcpy(block, in + off - p, bs);
+		}
+		if (is_ecb(ctx->type))
+			cipher_crypt_block(ctx, block, out + off);
+		else
+			cipher_cbc_crypt(ctx, block, bs, out + off);
+	}
+}
+
+static int cipher_pkcs5_buffered(struct mbedcrypto_cipher_ctx *ctx,
+		const uint8_t *in, size_t ilen,
+		uint8_t *out, size_t *olen, bool is_final)
+{
+	size_t bs = ctx->blksize, p = ctx->partial_len;
+	size_t total = 0, emit = 0, held = 0, off = 0, i = 0;
+	size_t ulen = 0, flen = 0;
+	uint8_t last_ct[16];
+	uint8_t last_pt[16];
+	uint8_t held_buf[32];
+	uint8_t pad = 0, diff = 0;
+	int ret = 0;
+
+	if (ilen > SIZE_MAX - p)
+		return -EINVAL;
+	total = p + ilen;
+
+	if (!is_final) {
+		if (ctx->dir == MBEDCRYPTO_ENCRYPT)
+			return is_ecb(ctx->type) ?
+				cipher_ecb_buffered(ctx, in, ilen, out, olen) :
+				cipher_cbc_buffered(ctx, in, ilen, out, olen);
+
+		if (total <= bs) {
+			if (ilen > 0)
+				memcpy(ctx->partial_blk + p, in, ilen);
+			ctx->partial_len = total;
+			if (olen)
+				*olen = 0;
+			return 0;
+		}
+
+		emit = (total / bs - 1) * bs;
+		held = total - emit;
+		if (p > 0 && ilen > 0 && in == out)
+			return -EAGAIN;
+		cipher_pkcs5_crypt_blocks(ctx, in, p, emit, out);
+		for (off = 0; off < held; off++) {
+			size_t idx = emit + off;
+
+			if (idx < p)
+				held_buf[off] = ctx->partial_blk[idx];
+			else
+				held_buf[off] = in[idx - p];
+		}
+		memcpy(ctx->partial_blk, held_buf, held);
+		ctx->partial_len = held;
+		if (olen)
+			*olen = emit;
+		return 0;
+	}
 
 	if (ctx->dir == MBEDCRYPTO_ENCRYPT) {
-		/* Add PKCS7 padding and encrypt the final block */
-		uint8_t pad = bs - ctx->partial_len;
-		size_t flen = 0;
-		int ret = 0;
-
+		if (in && ilen > 0) {
+			ret = is_ecb(ctx->type) ?
+				cipher_ecb_buffered(ctx, in, ilen, out, &ulen) :
+				cipher_cbc_buffered(ctx, in, ilen, out, &ulen);
+			if (ret != 0)
+				return ret;
+		}
+		pad = bs - ctx->partial_len;
 		memset(ctx->partial_blk + ctx->partial_len, pad, pad);
 		ctx->partial_len = bs;
-
-		if (is_ecb(ctx->type))
-			ret = cipher_ecb_buffered(ctx, NULL, 0,
-					out + ulen, &flen);
-		else
-			ret = cipher_cbc_buffered(ctx, NULL, 0,
-					out + ulen, &flen);
+		ret = is_ecb(ctx->type) ?
+			cipher_ecb_buffered(ctx, NULL, 0, out + ulen, &flen) :
+			cipher_cbc_buffered(ctx, NULL, 0, out + ulen, &flen);
 		if (ret != 0)
 			return ret;
-		ulen += flen;
-	} else {
-		/*
-		 * Decrypt: partial_len must be 0 (last block already
-		 * processed). The last decrypted block is in
-		 * out[ulen-bs..ulen-1]. Validate and strip padding.
-		 */
-		uint8_t pad = 0;
-		uint8_t diff = 0;
-
-		if (ctx->partial_len > 0 || ulen < bs)
-			return -EINVAL;
-
-		pad = out[ulen - 1];
-		if (pad == 0 || pad > bs)
-			return -EINVAL;
-		/* Constant-time padding validation */
-		for (i = 0; i < pad; i++)
-			diff |= out[ulen - 1 - i] ^ pad;
-		if (diff != 0 || i != pad)
-			return -EINVAL;
-		ulen -= pad;
+		if (olen)
+			*olen = ulen + flen;
+		return 0;
 	}
+
+	if (total == 0 || (total % bs) != 0)
+		return -EINVAL;
+	emit = total - bs;
+	if (emit > 0 && ilen > 0 && p > 0 && in == out)
+		return -EAGAIN;
+
+	cipher_pkcs5_crypt_blocks(ctx, in, p, emit, out);
+	for (i = 0; i < bs; i++) {
+		size_t idx = emit + i;
+
+		if (idx < p)
+			last_ct[i] = ctx->partial_blk[idx];
+		else
+			last_ct[i] = in[idx - p];
+	}
+	cipher_pkcs5_crypt_blocks(ctx, last_ct, 0, bs, last_pt);
+
+	pad = last_pt[bs - 1];
+	if (pad == 0 || pad > bs)
+		return -EINVAL;
+	for (i = 0; i < bs; i++) {
+		uint8_t mask = (i < pad) ? 0xff : 0;
+
+		diff |= (last_pt[bs - 1 - i] ^ pad) & mask;
+	}
+	if (diff != 0)
+		return -EINVAL;
+	if (bs > pad)
+		memcpy(out + emit, last_pt, bs - pad);
+	ctx->partial_len = 0;
 	if (olen)
-		*olen = ulen;
+		*olen = emit + bs - pad;
 	return 0;
 }
 
@@ -1131,6 +1213,9 @@ int mbedcrypto_cipher_update(struct mbedcrypto_cipher_ctx *ctx,
 {
 	if (!ctx)
 		return -EINVAL;
+
+	if (is_pkcs5(ctx->type))
+		return cipher_pkcs5_buffered(ctx, in, ilen, out, olen, false);
 
 	if (is_ecb(ctx->type))
 		return cipher_ecb_buffered(ctx, in, ilen, out, olen);
@@ -1167,6 +1252,9 @@ int mbedcrypto_cipher_final(struct mbedcrypto_cipher_ctx *ctx,
 	if (!ctx)
 		return -EINVAL;
 
+	if (is_pkcs5(ctx->type))
+		return cipher_pkcs5_buffered(ctx, in, ilen, out, olen, true);
+
 	/* CTS/XTS: buffered function handles input and finalization */
 	if (is_cts(ctx->type))
 		return cipher_cts_buffered(ctx, in, ilen, out, olen, 1);
@@ -1180,10 +1268,6 @@ int mbedcrypto_cipher_final(struct mbedcrypto_cipher_ctx *ctx,
 		if (ret != 0)
 			return ret;
 	}
-
-	/* PKCS7 padding for PKCS5 cipher types */
-	if (is_pkcs5(ctx->type))
-		return cipher_pkcs5_final(ctx, out, ulen, olen);
 
 	/* no leftover allowed in final stage */
 	if (ctx->partial_len > 0)

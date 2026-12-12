@@ -6744,6 +6744,189 @@ out:
 	TEST_END();
 }
 
+static void test_cipher_pkcs5(void)
+{
+	static const struct {
+		int type;
+		int ecb_type;
+		int keybits;
+		size_t bs;
+		int has_iv;
+		const char *name;
+	} algs[] = {
+		{ MBEDCRYPTO_CIPHER_AES_CBC_PKCS5,
+			MBEDCRYPTO_CIPHER_AES_ECB, 256, 16, 1, "AES-CBC-PKCS5" },
+		{ MBEDCRYPTO_CIPHER_SM4_CBC_PKCS5,
+			MBEDCRYPTO_CIPHER_SM4_ECB, 128, 16, 1, "SM4-CBC-PKCS5" },
+		{ MBEDCRYPTO_CIPHER_SM4_ECB_PKCS5,
+			MBEDCRYPTO_CIPHER_SM4_ECB, 128, 16, 0, "SM4-ECB-PKCS5" },
+		{ MBEDCRYPTO_CIPHER_DES_CBC_PKCS5,
+			MBEDCRYPTO_CIPHER_DES_ECB, 64, 8, 1, "DES-CBC-PKCS5" },
+		{ MBEDCRYPTO_CIPHER_DES3_CBC_PKCS5,
+			MBEDCRYPTO_CIPHER_DES3_ECB, 192, 8, 1,
+			"3DES-CBC-PKCS5" },
+	};
+	static const size_t lens[] = { 0, 1, 7, 8, 15, 16, 17, 20, 31, 32, 33 };
+	uint8_t key[32], iv[16], pt[64], ct[96], ct2[96], out[96];
+	struct mbedcrypto_cipher_ctx ctx;
+	size_t a = 0, l = 0, i = 0, pt_len = 0, ctlen = 0, olen = 0;
+	size_t split = 0, splits[12];
+	int ret = 0;
+	TEST_START("cipher_pkcs5");
+
+	for (a = 0; a < ARRAY_SIZE(algs); a++) {
+		for (i = 0; i < (size_t)algs[a].keybits / 8; i++)
+			key[i] = (uint8_t)(i + 1 + a);
+		memset(iv, 0, sizeof(iv));
+
+		for (l = 0; l < ARRAY_SIZE(lens); l++) {
+			pt_len = lens[l];
+			for (i = 0; i < pt_len; i++)
+				pt[i] = (uint8_t)(i * 5 + 3);
+
+			ret = cipher_multi(algs[a].type, key, algs[a].keybits,
+					MBEDCRYPTO_ENCRYPT, iv,
+					algs[a].has_iv ? (int)algs[a].bs : 0,
+					pt, pt_len, ct, &ctlen, 0);
+			CHECK(ret == 0, ret, "%s encrypt one-shot",
+				algs[a].name);
+			CHECK(ctlen == ((pt_len / algs[a].bs) + 1) *
+				algs[a].bs, ctlen, "%s ciphertext length",
+				algs[a].name);
+
+			ret = cipher_multi(algs[a].type, key, algs[a].keybits,
+					MBEDCRYPTO_ENCRYPT, iv,
+					algs[a].has_iv ? (int)algs[a].bs : 0,
+					pt, pt_len, ct2, &olen, 1);
+			CHECK(ret == 0 && olen == ctlen &&
+				memcmp(ct, ct2, ctlen) == 0, ret,
+				"%s encrypt one-byte stream", algs[a].name);
+
+			ret = cipher_multi(algs[a].type, key, algs[a].keybits,
+					MBEDCRYPTO_DECRYPT, iv,
+					algs[a].has_iv ? (int)algs[a].bs : 0,
+					ct, ctlen, out, &olen, 0);
+			CHECK(ret == 0 && olen == pt_len &&
+				memcmp(out, pt, pt_len) == 0, ret,
+				"%s decrypt one-shot", algs[a].name);
+
+			ret = cipher_multi(algs[a].type, key, algs[a].keybits,
+					MBEDCRYPTO_DECRYPT, iv,
+					algs[a].has_iv ? (int)algs[a].bs : 0,
+					ct, ctlen, out, &olen, 1);
+			CHECK(ret == 0 && olen == pt_len &&
+				memcmp(out, pt, pt_len) == 0, ret,
+				"%s decrypt one-byte stream", algs[a].name);
+
+			splits[0] = 0;
+			splits[1] = 1;
+			splits[2] = algs[a].bs - 1;
+			splits[3] = algs[a].bs;
+			splits[4] = algs[a].bs + 1;
+			splits[5] = 2 * algs[a].bs - 1;
+			splits[6] = 2 * algs[a].bs;
+			splits[7] = 2 * algs[a].bs + 1;
+			splits[8] = ctlen / 2;
+			splits[9] = ctlen - 1;
+			splits[10] = ctlen;
+			splits[11] = ctlen;
+			for (i = 0; i < ARRAY_SIZE(splits); i++) {
+				split = splits[i];
+				if (split > ctlen)
+					continue;
+				ret = cipher_split(algs[a].type, key,
+						algs[a].keybits,
+						MBEDCRYPTO_DECRYPT, iv,
+						algs[a].has_iv ?
+							(int)algs[a].bs : 0,
+						ct, ctlen, out, &olen,
+						split);
+				CHECK(ret == 0 && olen == pt_len &&
+					memcmp(out, pt, pt_len) == 0,
+					ret, "%s decrypt split %u",
+					algs[a].name, (unsigned int)split);
+			}
+
+			if (pt_len == 32) {
+				mbedcrypto_cipher_init(&ctx, algs[a].type,
+						key, algs[a].keybits,
+						MBEDCRYPTO_DECRYPT);
+				if (algs[a].has_iv)
+					mbedcrypto_cipher_set_iv(&ctx, iv,
+							algs[a].bs);
+				ret = mbedcrypto_cipher_update(&ctx, ct,
+						algs[a].bs, out, &olen);
+				CHECK(ret == 0 && olen == 0, ret,
+					"%s hold block", algs[a].name);
+				ret = mbedcrypto_cipher_update(&ctx,
+						ct + algs[a].bs, algs[a].bs,
+						ct + algs[a].bs, &olen);
+				CHECK(ret == -EAGAIN, ret,
+					"%s in-place retained data",
+					algs[a].name);
+				mbedcrypto_cipher_cleanup(&ctx);
+
+				mbedcrypto_cipher_init(&ctx, algs[a].type,
+						key, algs[a].keybits,
+						MBEDCRYPTO_DECRYPT);
+				if (algs[a].has_iv)
+					mbedcrypto_cipher_set_iv(&ctx, iv,
+							algs[a].bs);
+				memcpy(out, ct, ctlen);
+				ret = mbedcrypto_cipher_final(&ctx, out,
+						ctlen, out, &olen);
+				CHECK(ret == 0 && olen == pt_len &&
+					memcmp(out, pt, pt_len) == 0, ret,
+					"%s in-place final",
+					algs[a].name);
+				mbedcrypto_cipher_cleanup(&ctx);
+			}
+
+			if (pt_len == 20) {
+				memset(out, 0, algs[a].bs);
+				mbedcrypto_cipher_init(&ctx,
+						algs[a].ecb_type, key,
+						algs[a].keybits,
+						MBEDCRYPTO_ENCRYPT);
+				ret = mbedcrypto_cipher_final(&ctx, out,
+						algs[a].bs, ct2, &olen);
+				CHECK(ret == 0, ret, "%s make bad pad",
+					algs[a].name);
+				mbedcrypto_cipher_cleanup(&ctx);
+
+				mbedcrypto_cipher_init(&ctx, algs[a].type,
+						key, algs[a].keybits,
+						MBEDCRYPTO_DECRYPT);
+				if (algs[a].has_iv)
+					mbedcrypto_cipher_set_iv(&ctx, iv,
+							algs[a].bs);
+				ret = mbedcrypto_cipher_final(&ctx, ct2,
+						algs[a].bs, out, &olen);
+				CHECK(ret == -EINVAL, ret,
+					"%s invalid padding",
+					algs[a].name);
+				mbedcrypto_cipher_cleanup(&ctx);
+
+				mbedcrypto_cipher_init(&ctx, algs[a].type,
+						key, algs[a].keybits,
+						MBEDCRYPTO_DECRYPT);
+				if (algs[a].has_iv)
+					mbedcrypto_cipher_set_iv(&ctx, iv,
+							algs[a].bs);
+				ret = mbedcrypto_cipher_final(&ctx, ct,
+						ctlen - 1, ct2, &olen);
+				CHECK(ret == -EINVAL, ret,
+					"%s truncated ciphertext",
+					algs[a].name);
+				mbedcrypto_cipher_cleanup(&ctx);
+			}
+		}
+	}
+
+out:
+	TEST_END();
+}
+
 static void test_cipher_dispatch(void)
 {
 	TEST_START("cipher_dispatch");
@@ -8303,6 +8486,7 @@ int mbedcrypto_test(int perf)
 	test_ecp();
 
 	test_cipher_dispatch();
+	test_cipher_pkcs5();
 	test_mac_dispatch();
 
 	test_base64();
