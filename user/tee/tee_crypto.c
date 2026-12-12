@@ -25,7 +25,7 @@ int tee_prng(void *p_rng, unsigned char *output, size_t len)
 	if (getentropy(output, len) == 0)
 		return 0;
 
-	return errno;
+	return errno ? -errno : -EIO;
 }
 
 static inline int __TEE_Algo2Class(uint32_t algorithm)
@@ -526,6 +526,36 @@ static inline int __TEE_IsHMAC(uint32_t algorithm)
 	}
 }
 
+static void __TEE_CleanupOperationCtx(struct tee_operation *ops)
+{
+	if (!ops->ctx)
+		return;
+
+	switch (ops->info.operationClass) {
+	case TEE_OPERATION_DIGEST:
+		mbedcrypto_hash_cleanup(ops->ctx);
+		break;
+	case TEE_OPERATION_CIPHER:
+		mbedcrypto_cipher_cleanup(ops->ctx);
+		break;
+	case TEE_OPERATION_MAC:
+		if (__TEE_IsHMAC(ops->info.algorithm))
+			mbedcrypto_hmac_cleanup(ops->ctx);
+		else if (ops->info.algorithm == TEE_ALG_POLY1305)
+			mbedcrypto_poly1305_cleanup(ops->ctx);
+		else
+			mbedcrypto_mac_cleanup(ops->ctx);
+		break;
+	case TEE_OPERATION_AE:
+		mbedcrypto_aead_cleanup(ops->ctx);
+		break;
+	default:
+		break;
+	}
+	TEE_Free(ops->ctx);
+	ops->ctx = NULL;
+}
+
 void TEE_FreeOperation(TEE_OperationHandle operation)
 {
 	struct tee_operation *ops = NULL;
@@ -542,32 +572,7 @@ void TEE_FreeOperation(TEE_OperationHandle operation)
 
 	TEE_FreeTransientObject(ops->key);
 	TEE_FreeTransientObject(ops->key2);
-
-	/* Free internal resources before freeing the context struct */
-	if (ops->ctx) {
-		switch (ops->info.operationClass) {
-		case TEE_OPERATION_DIGEST:
-			mbedcrypto_hash_cleanup(ops->ctx);
-			break;
-		case TEE_OPERATION_CIPHER:
-			mbedcrypto_cipher_cleanup(ops->ctx);
-			break;
-		case TEE_OPERATION_MAC:
-			if (__TEE_IsHMAC(ops->info.algorithm))
-				mbedcrypto_hmac_cleanup(ops->ctx);
-			else if (ops->info.algorithm == TEE_ALG_POLY1305)
-				mbedcrypto_poly1305_cleanup(ops->ctx);
-			else
-				mbedcrypto_mac_cleanup(ops->ctx);
-			break;
-		case TEE_OPERATION_AE:
-			mbedcrypto_aead_cleanup(ops->ctx);
-			break;
-		default:
-			break;
-		}
-		TEE_Free(ops->ctx);
-	}
+	__TEE_CleanupOperationCtx(ops);
 	__TEE_DigestExtractClear(ops);
 	object_free(ops);
 
@@ -689,7 +694,8 @@ out:
 	return ret;
 }
 
-static TEE_Result __TEE_ResetOperation(TEE_OperationHandle operation)
+static TEE_Result __TEE_ResetOperation(TEE_OperationHandle operation,
+		bool require_key)
 {
 	TEE_Result ret = TEE_ERROR_GENERIC;
 	struct tee_operation *ops = NULL;
@@ -701,19 +707,24 @@ static TEE_Result __TEE_ResetOperation(TEE_OperationHandle operation)
 		goto out;
 	}
 
-	if (ops->info.mode != TEE_MODE_DIGEST &&
+	if (require_key && ops->info.mode != TEE_MODE_DIGEST &&
 	    !(ops->info.handleState & TEE_HANDLE_FLAG_KEY_SET)) {
 		ret = -EINVAL;
 		goto out;
 	}
 
-	ops->info.handleState &= ~TEE_HANDLE_FLAG_INITIALIZED;
+	ops->info.handleState &= ~(TEE_HANDLE_FLAG_INITIALIZED |
+				   TEE_HANDLE_FLAG_EXTRACTING |
+				   TEE_HANDLE_FLAG_AAD_TODO);
 	ops->operationState = TEE_OPERATION_STATE_INITIAL;
 
 	if (ops->info.mode == TEE_MODE_DIGEST) {
 		__TEE_DigestExtractClear(ops);
 		/* re-start the digest state */
-		mbedcrypto_hash_init(ops->ctx, ((struct mbedcrypto_hash_ctx *)ops->ctx)->algo);
+		ret = mbedcrypto_hash_init(ops->ctx,
+				((struct mbedcrypto_hash_ctx *)ops->ctx)->algo);
+		if (ret != 0)
+			goto out;
 		ops->info.handleState |= TEE_HANDLE_FLAG_INITIALIZED;
 	} else if (ops->info.operationClass == TEE_OPERATION_AE && ops->ctx) {
 		mbedcrypto_aead_cleanup(ops->ctx);
@@ -730,7 +741,7 @@ out:
 
 void TEE_ResetOperation(TEE_OperationHandle operation)
 {
-	TEE_Result ret = __TEE_ResetOperation(operation);
+	TEE_Result ret = __TEE_ResetOperation(operation, true);
 
 	if (ret != TEE_SUCCESS)
 		TEE_Panic(ret);
@@ -738,7 +749,7 @@ void TEE_ResetOperation(TEE_OperationHandle operation)
 
 TEE_Result TEE_ResetOperation_PS(TEE_OperationHandle operation)
 {
-	TEE_Result ret = __TEE_ResetOperation(operation);
+	TEE_Result ret = __TEE_ResetOperation(operation, false);
 
 	/* All current error paths in __TEE_ResetOperation are programmer errors. */
 	if (ret != TEE_SUCCESS)
@@ -993,6 +1004,66 @@ out:
 	return __TEE_PanicOrDie(ret, panic_code);
 }
 
+static int __TEE_CopyOperationCtx(struct tee_operation *dops,
+		struct tee_operation *sops)
+{
+	struct mbedcrypto_aead_ctx *aead = NULL;
+	size_t size = 0;
+	void *ctx = NULL;
+
+	if (!sops->ctx) {
+		__TEE_CleanupOperationCtx(dops);
+		return 0;
+	}
+
+	switch (sops->info.operationClass) {
+	case TEE_OPERATION_CIPHER:
+		size = sizeof(struct mbedcrypto_cipher_ctx);
+		break;
+	case TEE_OPERATION_MAC:
+		if (__TEE_IsHMAC(sops->info.algorithm))
+			size = sizeof(struct mbedcrypto_hmac_ctx);
+		else if (sops->info.algorithm == TEE_ALG_POLY1305)
+			size = sizeof(struct mbedcrypto_poly1305_ctx);
+		else
+			size = sizeof(struct mbedcrypto_mac_ctx);
+		break;
+	case TEE_OPERATION_AE:
+		size = sizeof(struct mbedcrypto_aead_ctx);
+		break;
+	default:
+		return 0;
+	}
+
+	ctx = TEE_Malloc(size, TEE_MALLOC_NO_FILL | TEE_MALLOC_NO_SHARE);
+	if (!ctx)
+		return -ENOMEM;
+
+	memcpy(ctx, sops->ctx, size);
+	if (dops->info.operationClass == TEE_OPERATION_AE) {
+		aead = ctx;
+		switch (dops->info.algorithm) {
+		case TEE_ALG_AES_GCM:
+			aead->aes_gcm.base.cipher = &aead->aes_gcm.aes;
+			break;
+		case TEE_ALG_AES_CCM:
+			aead->aes_ccm.base.cipher = &aead->aes_ccm.aes;
+			break;
+		case TEE_ALG_SM4_GCM:
+			aead->sm4_gcm.base.cipher = &aead->sm4_gcm.sm4;
+			break;
+		case TEE_ALG_SM4_CCM:
+			aead->sm4_ccm.base.cipher = &aead->sm4_ccm.sm4;
+			break;
+		default:
+			break;
+		}
+	}
+	__TEE_CleanupOperationCtx(dops);
+	dops->ctx = ctx;
+	return 0;
+}
+
 static int __TEE_CopyOperation(
 	TEE_OperationHandle dstOperation,
 	TEE_OperationHandle srcOperation)
@@ -1031,11 +1102,23 @@ static int __TEE_CopyOperation(
 			ret = TEE_SetOperationKey(dstOperation, sops->key);
 		else
 			ret = TEE_SetOperationKey2(dstOperation, sops->key, sops->key2);
+		if (ret != TEE_SUCCESS)
+			goto out;
+		ret = __TEE_CopyOperationCtx(dops, sops);
+		if (ret != 0)
+			goto out;
+		dops->tag_len = sops->tag_len;
+		dops->ae_payload_len = sops->ae_payload_len;
+		dops->ae_processed_len = sops->ae_processed_len;
 	} else {
 		ret = __TEE_DigestInit(dops);
 		if (ret != 0)
 			goto out;
 		mbedcrypto_hash_clone(dops->ctx, sops->ctx);
+		dops->digest_extract_len = sops->digest_extract_len;
+		dops->digest_extract_offs = sops->digest_extract_offs;
+		memcpy(dops->digest_extract_buf, sops->digest_extract_buf,
+		       sizeof(dops->digest_extract_buf));
 	}
 
 	dops->info.handleState = sops->info.handleState;
@@ -1064,18 +1147,18 @@ TEE_Result TEE_CopyOperation_PS(
 {
 	int ret = __TEE_CopyOperation(dstOperation, srcOperation);
 
-	if (ret != 0) {
-		/*
-		 * EBADF: bad handle - programmer error, always panic.
-		 * TEE_PANIC_xxxx codes from __TEE_CopyOperation: return them
-		 * directly regardless of mask state (_PS semantics).
-		 */
-		if (ret == -EBADF)
-			TEE_Panic(ret);
-		return (TEE_Result)ret;
-	}
+	if (ret == 0)
+		return TEE_SUCCESS;
 
-	return TEE_SUCCESS;
+	if (ret == TEE_PANIC_INVALID_ALG ||
+	    ret == TEE_PANIC_INVALID_MODE ||
+	    ret == TEE_PANIC_INVALID_SIZE ||
+	    ret == TEE_PANIC_HARDWARE_FAILURE ||
+	    ret == TEE_PANIC_CRYPTO_FAILURE)
+		return __TEE_PanicOrReturn((TEE_Result)ret);
+
+	/* Invalid handles and all other errors are programmer errors. */
+	TEE_Panic(ret);
 }
 
 static int __TEE_MbedEccCurveOf(int curve)
@@ -1702,8 +1785,7 @@ TEE_Result TEE_DigestUpdate_PS(TEE_OperationHandle operation,
 		/* EBADF/EINVAL: programmer error - always panic */
 		if (ret == -EBADF || ret == -EINVAL)
 			TEE_Panic(ret);
-		/* Crypto/hardware failure: always return TEE_PANIC_xxxx (_PS) */
-		return TEE_PANIC_CRYPTO_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 	}
 
 	return TEE_SUCCESS;
@@ -1972,12 +2054,10 @@ static int __TEE_MbedCipherInit(
 
 	/* re-start the cipher state */
 	if (ops->ctx) {
-		if (IV && IVLen) {
-			ret = mbedcrypto_cipher_set_iv(ops->ctx, IV, IVLen);
-			if (ret != 0) {
-				ret = -EMSGSIZE;
-				goto out;
-			}
+		ret = mbedcrypto_cipher_set_iv(ops->ctx, IV, IVLen);
+		if (ret != 0) {
+			ret = -EMSGSIZE;
+			goto out;
 		}
 		mbedcrypto_cipher_reset(ops->ctx);
 		ret = 0;
@@ -2028,12 +2108,10 @@ static int __TEE_MbedCipherInit(
 	if (ret != 0)
 		goto out;
 
-	if (IV && IVLen) {
-		ret = mbedcrypto_cipher_set_iv(ops->ctx, IV, IVLen);
-		if (ret != 0) {
-			ret = -EMSGSIZE;
-			goto out;
-		}
+	ret = mbedcrypto_cipher_set_iv(ops->ctx, IV, IVLen);
+	if (ret != 0) {
+		ret = -EMSGSIZE;
+		goto out;
 	}
 
 out:
@@ -2075,9 +2153,6 @@ static int __TEE_CipherInit(TEE_OperationHandle operation, void *IV, size_t IVLe
 		goto out;
 	}
 
-	ops->info.handleState &= ~TEE_HANDLE_FLAG_INITIALIZED;
-	ops->operationState = TEE_OPERATION_STATE_INITIAL;
-
 	ret = __TEE_MbedCipherInit(ops, cipher, IV, IVLen);
 	if (ret != 0)
 		goto out;
@@ -2106,13 +2181,68 @@ TEE_Result TEE_CipherInit_PS(TEE_OperationHandle operation, void *IV, size_t IVL
 
 	if (ret != 0) {
 		if (ret == -EMSGSIZE)
-			return TEE_PANIC_BAD_IV;
+			return __TEE_PanicOrReturn(TEE_PANIC_BAD_IV);
 		/* EBADF/EINVAL/ENOTSUP: programmer error - always panic */
 		if (ret == -EBADF || ret == -EINVAL || ret == -ENOTSUP)
 			TEE_Panic(ret);
-		return TEE_PANIC_CRYPTO_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 	}
 
+	return TEE_SUCCESS;
+}
+
+static size_t __TEE_CipherOutMax(struct tee_operation *ops, size_t srcLen,
+				 bool is_final)
+{
+	struct mbedcrypto_cipher_ctx *ctx = ops->ctx;
+	size_t bs = 0, total = 0, full = 0;
+
+	if (!ctx)
+		return 0;
+
+	if (srcLen > (size_t)-1 - ctx->partial_len)
+		return (size_t)-1;
+	total = ctx->partial_len + srcLen;
+
+	switch (ctx->type) {
+	case MBEDCRYPTO_CIPHER_AES_CTR:
+	case MBEDCRYPTO_CIPHER_SM4_CTR:
+	case MBEDCRYPTO_CIPHER_CHACHA20:
+		return srcLen;
+	default:
+		break;
+	}
+
+	if (!__TEE_IsCipherPadding(ops->info.algorithm))
+		return total;
+
+	bs = ctx->blksize;
+	full = (total / bs) * bs;
+	if (ctx->dir == MBEDCRYPTO_ENCRYPT) {
+		if (!is_final)
+			return full;
+		if (full > (size_t)-1 - bs)
+			return (size_t)-1;
+		return full + bs;
+	}
+	if (is_final)
+		return (total != 0 && (total % bs) == 0) ? total - 1 : 0;
+	return total > bs ? (total / bs - 1) * bs : 0;
+}
+
+static TEE_Result __TEE_CipherCheckOut(struct tee_operation *ops,
+		void *srcData, size_t srcLen, void *destData, size_t *destLen,
+		bool is_final)
+{
+	struct mbedcrypto_cipher_ctx *ctx = ops->ctx;
+	size_t out_max = __TEE_CipherOutMax(ops, srcLen, is_final);
+
+	if ((out_max > 0 && !destData) ||
+	    (destLen && *destLen < out_max))
+		return TEE_ERROR_SHORT_BUFFER;
+	if (srcLen > 0 && srcData == destData && out_max > 0 &&
+	    ctx && ctx->partial_len > 0)
+		return TEE_ERROR_DATA_TO_WRITE;
 	return TEE_SUCCESS;
 }
 
@@ -2123,7 +2253,7 @@ TEE_Result TEE_CipherUpdate(TEE_OperationHandle operation,
 	TEE_Result panic_code = 0; /* 0 = programmer error: always panic */
 	struct tee_operation *ops = NULL;
 
-	if (!destLen || (*destLen < srcLen))
+	if (!destLen)
 		return TEE_ERROR_SHORT_BUFFER;
 
 	if (((srcLen > 0) && (!srcData)) ||
@@ -2152,7 +2282,16 @@ TEE_Result TEE_CipherUpdate(TEE_OperationHandle operation,
 		goto out;
 	}
 
+	ret = __TEE_CipherCheckOut(ops, srcData, srcLen, destData, destLen,
+				   false);
+	if (ret != TEE_SUCCESS)
+		goto out;
+
 	ret = mbedcrypto_cipher_update(ops->ctx, srcData, srcLen, destData, destLen);
+	if (ret == -EAGAIN) {
+		ret = TEE_ERROR_DATA_TO_WRITE;
+		goto out;
+	}
 	if (ret != 0) {
 		panic_code = __TEE_PanicOnEINVAL(ret, TEE_PANIC_BAD_INPUT_LENGTH);
 		goto out;
@@ -2176,10 +2315,8 @@ TEE_Result TEE_CipherDoFinal(TEE_OperationHandle operation,
 	TEE_Result panic_code = 0; /* 0 = programmer error: always panic */
 	struct tee_operation *ops = NULL;
 
-	if (destData) {
-		if (!destLen || (*destLen < srcLen))
-			return TEE_ERROR_SHORT_BUFFER;
-	}
+	if (destData && !destLen)
+		return TEE_ERROR_SHORT_BUFFER;
 
 	if ((srcLen > 0) && (!srcData))
 		TEE_Panic(EINVAL);
@@ -2204,8 +2341,17 @@ TEE_Result TEE_CipherDoFinal(TEE_OperationHandle operation,
 		goto out;
 	}
 
+	ret = __TEE_CipherCheckOut(ops, srcData, srcLen, destData, destLen,
+				   true);
+	if (ret != TEE_SUCCESS)
+		goto out;
+
 	ret = mbedcrypto_cipher_final(ops->ctx,
 		srcData, srcLen, destData, destLen);
+	if (ret == -EAGAIN) {
+		ret = TEE_ERROR_DATA_TO_WRITE;
+		goto out;
+	}
 	if (ret != 0) {
 		panic_code = __TEE_PanicOnEINVAL(ret,
 			TEE_PANIC_BAD_INPUT_LENGTH);
@@ -2368,12 +2514,11 @@ TEE_Result TEE_MACInit_PS(TEE_OperationHandle operation, void *IV, size_t IVLen)
 
 	if (ret != 0) {
 		if (ret == -EMSGSIZE)
-			return TEE_PANIC_BAD_IV;
+			return __TEE_PanicOrReturn(TEE_PANIC_BAD_IV);
 		/* EBADF/EINVAL/ENOTSUP: programmer error - always panic */
 		if (ret == -EBADF || ret == -EINVAL || ret == -ENOTSUP)
 			TEE_Panic(ret);
-		/* Crypto/hardware failure: always return TEE_PANIC_xxxx (_PS) */
-		return TEE_PANIC_CRYPTO_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 	}
 
 	return TEE_SUCCESS;
@@ -2438,8 +2583,7 @@ TEE_Result TEE_MACUpdate_PS(TEE_OperationHandle operation, void *chunk, size_t c
 		/* EBADF/EINVAL/EFAULT: programmer error - always panic */
 		if (ret == -EBADF || ret == -EINVAL || ret == -EFAULT)
 			TEE_Panic(ret);
-		/* Crypto/hardware failure: always return TEE_PANIC_xxxx (_PS) */
-		return TEE_PANIC_CRYPTO_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 	}
 
 	return TEE_SUCCESS;
@@ -2693,7 +2837,8 @@ TEE_Result TEE_AEInit(TEE_OperationHandle operation,
 	ops->ae_payload_len = __TEE_IsCCM(ops->info.algorithm) ? payloadLen : 0;
 	ops->ae_processed_len = 0;
 
-	ops->info.handleState |= TEE_HANDLE_FLAG_INITIALIZED;
+	ops->info.handleState |= TEE_HANDLE_FLAG_INITIALIZED |
+				 TEE_HANDLE_FLAG_AAD_TODO;
 	ops->operationState = TEE_OPERATION_STATE_INITIAL;
 	ret = TEE_SUCCESS;
 
@@ -2716,7 +2861,7 @@ static int __TEE_AEUpdateAAD(TEE_OperationHandle operation,
 	struct tee_operation *ops = NULL;
 
 	if (AADdataLen != 0 && (!AADdata))
-		return EFAULT;
+		return -EFAULT;
 
 	object_lock();
 	ops = object_of(operation);
@@ -2728,8 +2873,10 @@ static int __TEE_AEUpdateAAD(TEE_OperationHandle operation,
 	LMSG("algo %x AADdataLen %d\n", ops->info.algorithm, AADdataLen);
 
 	if ((ops->info.operationClass != TEE_OPERATION_AE) ||
+		!(ops->info.handleState & TEE_HANDLE_FLAG_KEY_SET) ||
 		!(ops->info.handleState & TEE_HANDLE_FLAG_INITIALIZED) ||
-		(ops->operationState != TEE_OPERATION_STATE_INITIAL)) {
+		(ops->info.handleState & TEE_HANDLE_FLAG_EXTRACTING) ||
+		!(ops->info.handleState & TEE_HANDLE_FLAG_AAD_TODO)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -2764,12 +2911,11 @@ TEE_Result TEE_AEUpdateAAD_PS(TEE_OperationHandle operation,
 
 	if (ret != 0) {
 		if (ret == -EMSGSIZE)
-			return TEE_PANIC_BAD_AAD_LENGTH;
+			return __TEE_PanicOrReturn(TEE_PANIC_BAD_AAD_LENGTH);
 		/* EBADF/EINVAL/EFAULT: programmer error - always panic */
 		if (ret == -EBADF || ret == -EINVAL || ret == -EFAULT)
 			TEE_Panic(ret);
-		/* Crypto/hardware failure: always return TEE_PANIC_xxxx (_PS) */
-		return TEE_PANIC_CRYPTO_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 	}
 
 	return TEE_SUCCESS;
@@ -2823,8 +2969,10 @@ TEE_Result TEE_AEUpdate(TEE_OperationHandle operation, void *srcData,
 	}
 
 	ops->ae_processed_len += srcLen;
-	if (srcLen != 0)
+	if (srcLen != 0) {
+		ops->info.handleState &= ~TEE_HANDLE_FLAG_AAD_TODO;
 		ops->operationState = TEE_OPERATION_STATE_ACTIVE;
+	}
 	ret = TEE_SUCCESS;
 
 out:
@@ -2928,7 +3076,8 @@ TEE_Result TEE_AEEncryptFinal(TEE_OperationHandle operation,
 
 	*tagLen = ops->tag_len;
 
-	ops->info.handleState &= ~TEE_HANDLE_FLAG_INITIALIZED;
+	ops->info.handleState &= ~(TEE_HANDLE_FLAG_INITIALIZED |
+				   TEE_HANDLE_FLAG_AAD_TODO);
 	ops->operationState = TEE_OPERATION_STATE_INITIAL;
 	if (ops->ctx && ops->info.operationClass == TEE_OPERATION_AE) {
 		mbedcrypto_aead_cleanup(ops->ctx);
@@ -3041,7 +3190,8 @@ TEE_Result TEE_AEDecryptFinal(TEE_OperationHandle operation,
 	else
 		ret = TEE_SUCCESS;
 
-	ops->info.handleState &= ~TEE_HANDLE_FLAG_INITIALIZED;
+	ops->info.handleState &= ~(TEE_HANDLE_FLAG_INITIALIZED |
+				   TEE_HANDLE_FLAG_AAD_TODO);
 	ops->operationState = TEE_OPERATION_STATE_INITIAL;
 	if (ops->ctx && ops->info.operationClass == TEE_OPERATION_AE) {
 		mbedcrypto_aead_cleanup(ops->ctx);
@@ -4279,7 +4429,17 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 		goto out;
 	}
 
+	if ((obj->info.handleFlags & TEE_HANDLE_FLAG_PERSISTENT) ||
+	    (obj->info.handleFlags & TEE_HANDLE_FLAG_INITIALIZED)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	if (ops->info.algorithm == TEE_ALG_DH_DERIVE_SHARED_SECRET) {
+		if (obj->info.objectType != TEE_TYPE_GENERIC_SECRET) {
+			ret = TEE_PANIC_INVALID_ALG_2;
+			goto out;
+		}
 		mbedcrypto_dh_init(&dhm);
 		for (i = 0; i < paramCount; i++) {
 			if (params[i].attributeID == TEE_ATTR_DH_PUBLIC_VALUE) {
@@ -4344,9 +4504,15 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 
 		ret = mbedcrypto_dh_derive_shared(&dhm, secret, dhm_len,
 						&olen, tee_prng, NULL);
+		if (ret == -EINVAL)
+			ret = TEE_ERROR_INVALID_PUBLIC_KEY;
 		if (ret != 0)
 			goto out;
 	} else if (ops->info.algorithm == TEE_ALG_ECDH_DERIVE_SHARED_SECRET) {
+		if (obj->info.objectType != TEE_TYPE_GENERIC_SECRET) {
+			ret = TEE_PANIC_INVALID_ALG_2;
+			goto out;
+		}
 		mbedcrypto_ecdh_init(&ecdh);
 		for (i = 0; i < paramCount; i++) {
 			if (params[i].attributeID == TEE_ATTR_ECC_PUBLIC_VALUE_X) {
@@ -4406,6 +4572,11 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 			}
 		}
 
+		if ((ecdh.grp.pbits + 7) / 8 > obj->info.maxObjectSize / 8) {
+			ret = -E2BIG;
+			goto out;
+		}
+
 		olen = roundup(obj->info.maxObjectSize, 8) / 8;
 		secret = TEE_Malloc(olen, TEE_MALLOC_FILL_ZERO);
 		if (!secret) {
@@ -4415,16 +4586,36 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 
 		ret = mbedcrypto_ecdh_derive_shared(&ecdh, &olen, secret,
 				olen, tee_prng, NULL);
+		if (ret == -EINVAL)
+			ret = TEE_ERROR_INVALID_PUBLIC_KEY;
 		if (ret != 0)
 			goto out;
-	} else if (ops->info.algorithm == TEE_ALG_X25519) {
+	} else if (ops->info.algorithm == TEE_ALG_X25519 ||
+		   ops->info.algorithm == TEE_ALG_X448) {
 		uint8_t *priv = NULL, *peer_pub = NULL;
+		size_t priv_len = 0, peer_pub_len = 0, key_size = 0;
+		uint32_t priv_attr = 0, peer_attr = 0;
+
+		if (obj->info.objectType != TEE_TYPE_GENERIC_SECRET) {
+			ret = TEE_PANIC_INVALID_ALG_2;
+			goto out;
+		}
+		if (ops->info.algorithm == TEE_ALG_X25519) {
+			key_size = MBEDCRYPTO_X25519_KEY_SIZE;
+			priv_attr = TEE_ATTR_X25519_PRIVATE_VALUE;
+			peer_attr = TEE_ATTR_X25519_PUBLIC_VALUE;
+		} else {
+			key_size = MBEDCRYPTO_X448_KEY_SIZE;
+			priv_attr = TEE_ATTR_X448_PRIVATE_VALUE;
+			peer_attr = TEE_ATTR_X448_PUBLIC_VALUE;
+		}
 
 		/* Get peer's public key from params */
 		for (i = 0; i < paramCount; i++) {
 			if (params[i].attributeID == TEE_ATTR_ECC_PUBLIC_VALUE_X ||
-			    params[i].attributeID == TEE_ATTR_X25519_PUBLIC_VALUE) {
+			    params[i].attributeID == peer_attr) {
 				peer_pub = params[i].content.ref.buffer;
+				peer_pub_len = params[i].content.ref.length;
 				break;
 			}
 		}
@@ -4432,11 +4623,17 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 			ret = TEE_PANIC_MISSING_PARAMETER;
 			goto out;
 		}
+		if (peer_pub_len != key_size) {
+			ret = TEE_ERROR_INVALID_PUBLIC_KEY;
+			goto out;
+		}
 
 		/* Get our private key */
 		for (i = 0; i < kobj->attr_nr; i++) {
-			if (kobj->attr[i].attributeID == TEE_ATTR_ECC_PRIVATE_VALUE) {
+			if (kobj->attr[i].attributeID == TEE_ATTR_ECC_PRIVATE_VALUE ||
+			    kobj->attr[i].attributeID == priv_attr) {
 				priv = kobj->attr[i].content.ref.buffer;
+				priv_len = kobj->attr[i].content.ref.length;
 				break;
 			}
 		}
@@ -4444,58 +4641,62 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 			ret = TEE_PANIC_MISSING_PARAMETER;
 			goto out;
 		}
+		if (priv_len != key_size) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (obj->info.maxObjectSize < key_size * 8) {
+			ret = -E2BIG;
+			goto out;
+		}
 
-		olen = MBEDCRYPTO_X25519_KEY_SIZE;
+		olen = key_size;
 		secret = TEE_Malloc(olen, TEE_MALLOC_FILL_ZERO);
 		if (!secret) {
 			ret = -ENOMEM;
 			goto out;
 		}
 
-		ret = mbedcrypto_x25519_calc_secret(secret, priv, peer_pub);
-		if (ret != 0)
-			goto out;
-	} else if (ops->info.algorithm == TEE_ALG_X448) {
-		uint8_t *priv = NULL, *peer_pub = NULL;
-
-		/* Get peer's public key from params */
-		for (i = 0; i < paramCount; i++) {
-			if (params[i].attributeID == TEE_ATTR_ECC_PUBLIC_VALUE_X) {
-				peer_pub = params[i].content.ref.buffer;
-				break;
-			}
-		}
-		if (!peer_pub) {
-			ret = TEE_PANIC_MISSING_PARAMETER;
-			goto out;
-		}
-
-		/* Get our private key */
-		for (i = 0; i < kobj->attr_nr; i++) {
-			if (kobj->attr[i].attributeID == TEE_ATTR_ECC_PRIVATE_VALUE) {
-				priv = kobj->attr[i].content.ref.buffer;
-				break;
-			}
-		}
-		if (!priv) {
-			ret = TEE_PANIC_MISSING_PARAMETER;
-			goto out;
-		}
-
-		olen = MBEDCRYPTO_X448_KEY_SIZE;
-		secret = TEE_Malloc(olen, TEE_MALLOC_FILL_ZERO);
-		if (!secret) {
-			ret = -ENOMEM;
-			goto out;
-		}
-
-		ret = mbedcrypto_x448_calc_secret(secret, priv, peer_pub);
+		if (ops->info.algorithm == TEE_ALG_X25519)
+			ret = mbedcrypto_x25519_calc_secret(secret, priv, peer_pub);
+		else
+			ret = mbedcrypto_x448_calc_secret(secret, priv, peer_pub);
+		if (ret == -EINVAL)
+			ret = TEE_ERROR_INVALID_PUBLIC_KEY;
 		if (ret != 0)
 			goto out;
 	} else if (ops->info.algorithm == TEE_ALG_HKDF) {
 		uint8_t *ikm = NULL, *salt = NULL, *info = NULL;
 		size_t ikm_len = 0, salt_len = 0, info_len = 0;
+		size_t hash_len = 0, kdf_size = 0;
+		bool have_kdf_size = false;
 		int hash_id = MBEDCRYPTO_HASH_SHA256;
+
+		switch (obj->info.objectType) {
+		case TEE_TYPE_AES:
+		case TEE_TYPE_CHACHA20:
+		case TEE_TYPE_DES:
+		case TEE_TYPE_DES3:
+		case TEE_TYPE_POLY1305:
+		case TEE_TYPE_SM4:
+		case TEE_TYPE_HMAC_MD5:
+		case TEE_TYPE_HMAC_SHA1:
+		case TEE_TYPE_HMAC_SHA224:
+		case TEE_TYPE_HMAC_SHA256:
+		case TEE_TYPE_HMAC_SHA384:
+		case TEE_TYPE_HMAC_SHA512:
+		case TEE_TYPE_HMAC_SHA3_224:
+		case TEE_TYPE_HMAC_SHA3_256:
+		case TEE_TYPE_HMAC_SHA3_384:
+		case TEE_TYPE_HMAC_SHA3_512:
+		case TEE_TYPE_HMAC_SM3:
+		case TEE_TYPE_GENERIC_SECRET:
+		case TEE_TYPE_HKDF:
+			break;
+		default:
+			ret = TEE_PANIC_INVALID_ALG_2;
+			goto out;
+		}
 
 		/* Get IKM from key object */
 		for (i = 0; i < kobj->attr_nr; i++) {
@@ -4526,10 +4727,37 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 					ret = -ENOTSUP;
 					goto out;
 				}
+			} else if (params[i].attributeID ==
+				   TEE_ATTR_KDF_KEY_SIZE) {
+				kdf_size = params[i].content.value.a;
+				have_kdf_size = true;
 			}
 		}
 
-		olen = roundup(obj->info.maxObjectSize, 8) / 8;
+		if ((salt_len > 0 && !salt) || (info_len > 0 && !info)) {
+			ret = TEE_PANIC_BAD_PARAMETERS;
+			goto out;
+		}
+
+		hash_len = mbedcrypto_hash_size(hash_id);
+		if (have_kdf_size) {
+			if (kdf_size == 0) {
+				ret = TEE_PANIC_BAD_PARAMETERS;
+				goto out;
+			}
+			if (kdf_size > obj->info.maxObjectSize / 8) {
+				ret = -E2BIG;
+				goto out;
+			}
+			olen = kdf_size;
+		} else {
+			olen = roundup(obj->info.maxObjectSize, 8) / 8;
+		}
+		if (olen == 0 || olen > 255 * hash_len) {
+			ret = -E2BIG;
+			goto out;
+		}
+
 		secret = TEE_Malloc(olen, TEE_MALLOC_FILL_ZERO);
 		if (!secret) {
 			ret = -ENOMEM;
@@ -4538,8 +4766,10 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 
 		ret = mbedcrypto_hkdf_derive_hash(hash_id, salt, salt_len,
 				ikm, ikm_len, info, info_len, secret, olen);
-		if (ret != 0)
+		if (ret != 0) {
+			ret = TEE_PANIC_CRYPTO_FAILURE;
 			goto out;
+		}
 	} else if (ops->info.algorithm == TEE_ALG_SM2_KEP) {
 		struct mbedcrypto_ecp_keypair my_key, my_eph;
 		struct mbedcrypto_ecp_point peer_key, peer_eph;
@@ -4552,6 +4782,13 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 		size_t kdf_key_size = 0;
 		uint8_t *conf_out_buf = NULL;
 		size_t conf_out_len = 0;
+
+		if (obj->info.objectType != TEE_TYPE_GENERIC_SECRET &&
+		    obj->info.objectType != TEE_TYPE_HMAC_SM3 &&
+		    obj->info.objectType != TEE_TYPE_SM4) {
+			ret = TEE_PANIC_INVALID_ALG_2;
+			goto out;
+		}
 
 		mbedcrypto_ecp_keypair_init(&my_key);
 		mbedcrypto_ecp_keypair_init(&my_eph);
@@ -4665,10 +4902,19 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 		}
 
 		/* kdf_key_size is in bits, convert to bytes */
-		if (kdf_key_size)
+		if (kdf_key_size) {
+			if (kdf_key_size > obj->info.maxObjectSize) {
+				ret = -E2BIG;
+				goto sm2kep_out;
+			}
 			olen = roundup(kdf_key_size, 8) / 8;
-		else
+		} else {
 			olen = roundup(obj->info.maxObjectSize, 8) / 8;
+		}
+		if (olen > obj->info.maxObjectSize / 8) {
+			ret = -E2BIG;
+			goto sm2kep_out;
+		}
 
 		secret = TEE_Malloc(olen + 64, TEE_MALLOC_FILL_ZERO);
 		if (!secret) {
@@ -4702,6 +4948,8 @@ static int __TEE_DeriveKeyCommon(TEE_OperationHandle operation,
 		ret = mbedcrypto_sm2kep_derive(&my_key, &my_eph,
 					       &peer_key, &peer_eph,
 					       &kp);
+		if (ret == -EINVAL)
+			ret = TEE_ERROR_INVALID_PUBLIC_KEY;
 
 sm2kep_out:
 		mbedcrypto_ecp_keypair_cleanup(&my_key);
@@ -4747,25 +4995,28 @@ TEE_Result TEE_DeriveKey_PS(TEE_OperationHandle operation, TEE_Attribute *params
 {
 	int ret = __TEE_DeriveKeyCommon(operation, params, paramCount, derivedKey);
 
-	if (ret != 0) {
-		if (ret == TEE_PANIC_MISSING_PARAMETER ||
-			ret == TEE_PANIC_BAD_PARAMETERS ||
-			ret == TEE_PANIC_INVALID_ALG ||
-			ret == TEE_PANIC_INVALID_ALG_2 ||
-			ret == TEE_PANIC_INVALID_SIZE ||
-			ret == TEE_PANIC_HARDWARE_FAILURE ||
-			ret == TEE_PANIC_CRYPTO_FAILURE)
-			return ret;
-		if (ret == -ENOTSUP)
-			return TEE_PANIC_INVALID_ALG;
-		if (ret == -EBADF || ret == -EINVAL)
-			TEE_Panic(ret);
-		if (ret == -E2BIG)
-			return TEE_PANIC_INVALID_SIZE;
-		return TEE_PANIC_CRYPTO_FAILURE;
-	}
+	if (ret == 0)
+		return TEE_SUCCESS;
 
-	return TEE_SUCCESS;
+	if (ret == TEE_ERROR_INVALID_PUBLIC_KEY)
+		return ret;
+
+	if (ret == TEE_PANIC_MISSING_PARAMETER ||
+	    ret == TEE_PANIC_BAD_PARAMETERS ||
+	    ret == TEE_PANIC_INVALID_ALG ||
+	    ret == TEE_PANIC_INVALID_ALG_2 ||
+	    ret == TEE_PANIC_INVALID_SIZE ||
+	    ret == TEE_PANIC_HARDWARE_FAILURE ||
+	    ret == TEE_PANIC_CRYPTO_FAILURE)
+		return __TEE_PanicOrReturn((TEE_Result)ret);
+	if (ret == -ENOTSUP)
+		return __TEE_PanicOrReturn(TEE_PANIC_INVALID_ALG);
+	if (ret == -E2BIG)
+		return __TEE_PanicOrReturn(TEE_PANIC_INVALID_SIZE);
+	if (ret == -EBADF || ret == -EINVAL)
+		TEE_Panic(ret);
+
+	return __TEE_PanicOrReturn(TEE_PANIC_CRYPTO_FAILURE);
 }
 
 TEE_Result TEE_EncapsulateKey(TEE_OperationHandle operation,
@@ -4801,10 +5052,10 @@ TEE_Result TEE_GenerateRandom_PS(void *randomBuffer, size_t randomBufferLen)
 		return TEE_SUCCESS;
 
 	if (ret == -EAGAIN || ret == -ENODATA)
-		return TEE_PANIC_INSUFFICIENT_ENTROPY;
+		return __TEE_PanicOrReturn(TEE_PANIC_INSUFFICIENT_ENTROPY);
 
 	if (ret == -EIO)
-		return TEE_PANIC_HARDWARE_FAILURE;
+		return __TEE_PanicOrReturn(TEE_PANIC_HARDWARE_FAILURE);
 
 	/* Any other error is not representable by a _PS panic code here. */
 	TEE_Panic(ret);

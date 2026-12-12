@@ -77,7 +77,7 @@ int mbedcrypto_rsa_derive_crt(struct mbedcrypto_rsa_ctx *ctx);
 
 /*
  * Generate an RSA keypair.
- * nbits: key size (1024, 2048, 3072, 4096).
+ * nbits: key size (1024, 2048, 3072, 4096, 6144, 7680, 8192).
  * exponent: public exponent (typically 65537).
  */
 int mbedcrypto_rsa_keygen(struct mbedcrypto_rsa_ctx *ctx,

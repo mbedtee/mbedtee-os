@@ -12,8 +12,8 @@
 
 #include <mbedcrypto.h>
 
-/* Max RSA key size in bytes (4096-bit) */
-#define RSA_MAX_BYTES  512
+/* Max RSA key size in bytes (8192-bit) */
+#define RSA_MAX_BYTES  1024
 
 /* ---------------------------------------------------------------------- */
 /*  DigestInfo DER prefixes for PKCS#1 v1.5 signatures (RFC 8017 Sec.9.2) */

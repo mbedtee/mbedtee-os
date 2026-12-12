@@ -128,7 +128,7 @@ extern "C" {
 #define TEE_MALLOC_FILL_ZERO                    0x00000000
 #define TEE_MALLOC_NO_FILL                      0x00000001
 #define TEE_MALLOC_NO_SHARE                     0x00000002
-#define TEE_MAX_RETAINED_DATA                   0
+#define TEE_MAX_RETAINED_DATA                   32
 
 /* Other constants */
 #define TEE_STORAGE_PRIVATE                     0x00000001
@@ -160,6 +160,7 @@ extern "C" {
 #define TEE_HANDLE_FLAG_KEY_SET                 0x00040000
 #define TEE_HANDLE_FLAG_EXPECT_TWO_KEYS         0x00080000
 #define TEE_HANDLE_FLAG_EXTRACTING              0x00100000
+#define TEE_HANDLE_FLAG_AAD_TODO                0x00200000
 
 #define TEE_OPERATION_CIPHER                    1
 #define TEE_OPERATION_MAC                       3

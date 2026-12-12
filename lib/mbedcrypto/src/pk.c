@@ -991,14 +991,24 @@ static int mbedcrypto_pk_write_file(const char *path,
 int mbedcrypto_pk_encode_rsa_pubkey_file(struct mbedcrypto_rsa_ctx *rsa,
 		const char *path)
 {
-	uint8_t buf[1024];
+	size_t bufsz = 0;
+	uint8_t *buf = NULL;
 	int ret = 0;
 
-	ret = mbedcrypto_pk_encode_rsa_pubkey_der(rsa, buf, sizeof(buf));
-	if (ret < 0)
-		return ret;
+	if (!rsa)
+		return -EINVAL;
 
-	return mbedcrypto_pk_write_file(path, buf, ret);
+	bufsz = mbedcrypto_rsa_len(rsa) * 2 + 64;
+	buf = malloc(bufsz);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = mbedcrypto_pk_encode_rsa_pubkey_der(rsa, buf, bufsz);
+	if (ret >= 0)
+		ret = mbedcrypto_pk_write_file(path, buf, ret);
+
+	free(buf);
+	return ret;
 }
 
 int mbedcrypto_pk_encode_rsa_privkey_file(struct mbedcrypto_rsa_ctx *rsa,

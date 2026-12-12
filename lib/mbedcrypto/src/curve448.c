@@ -529,6 +529,8 @@ int mbedcrypto_x448_calc_secret(
 		const uint8_t their_pub[MBEDCRYPTO_X448_KEY_SIZE])
 {
 	uint8_t e[56];
+	uint8_t acc = 0;
+	size_t i = 0;
 
 	if (!secret || !our_priv || !their_pub)
 		return -EINVAL;
@@ -537,7 +539,13 @@ int mbedcrypto_x448_calc_secret(
 	x448_clamp(e);
 	x448_scalar_mult(secret, e, their_pub);
 
+	for (i = 0; i < 56; i++)
+		acc |= secret[i];
 	mbedcrypto_zeroize(e, 56);
+	if (acc == 0) {
+		mbedcrypto_zeroize(secret, 56);
+		return -EINVAL;
+	}
 	return 0;
 }
 

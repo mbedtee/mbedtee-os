@@ -456,6 +456,8 @@ int mbedcrypto_x25519_calc_secret(
 		const uint8_t their_pub[MBEDCRYPTO_X25519_KEY_SIZE])
 {
 	uint8_t e[32];
+	uint8_t acc = 0;
+	size_t i = 0;
 
 	if (!secret || !our_priv || !their_pub)
 		return -EINVAL;
@@ -464,7 +466,13 @@ int mbedcrypto_x25519_calc_secret(
 	x25519_clamp(e);
 	x25519_scalar_mult(secret, e, their_pub);
 
+	for (i = 0; i < 32; i++)
+		acc |= secret[i];
 	mbedcrypto_zeroize(e, 32);
+	if (acc == 0) {
+		mbedcrypto_zeroize(secret, 32);
+		return -EINVAL;
+	}
 	return 0;
 }
 
