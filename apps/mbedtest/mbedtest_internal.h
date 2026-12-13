@@ -165,12 +165,7 @@ void proc_spawn_waitpid_basic_test(void);
 
 /* float (mbedtest_float.c) */
 void float_test(void);
-void float_corner_test(void);
-int  float_f_test(int rounds);
-int  float_d_test(int rounds);
-int  float_ld_test(int rounds);
-int  float_f_neg_test(int rounds);
-int  float_d_neg_test(int rounds);
+void float_silent_run(void);
 
 /* rand (mbedtest_rand.c) */
 int rng_test(int bytes, const char *path);
@@ -273,7 +268,6 @@ int  mq_fd_2proc_recv(const char *mq_name);
 int  mq_2proc_send(void);
 int  mq_2proc_recv(const char *mq_name);
 void mq_setattr_nonblock_test(void);
-void mq_priority_order_test(void);
 void mq_notify_oneshot_thread_test(void);
 void mq_notify_oneshot_signal_test(void);
 void mq_timed_edges_test(void);

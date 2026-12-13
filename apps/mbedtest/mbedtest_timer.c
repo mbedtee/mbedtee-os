@@ -234,11 +234,7 @@ static void timer_thd_cb(union sigval v)
 
 	sigev_cnt++;
 
-	float_f_test(test_rand() % 50 + 1);
-	float_d_test(test_rand() % 10 + 1);
-	float_ld_test(test_rand() % 2 + 1);
-	float_f_neg_test(test_rand() % 30 + 1);
-	float_d_neg_test(test_rand() % 8 + 1);
+	float_silent_run();
 
 	TDBG("%lx, %s val=%d sigev_cnt=%d\n", (unsigned long)pthread_self(),
 		str, v.sival_int, sigev_cnt);
@@ -324,11 +320,7 @@ static int timer_test_core(int max_rounds, const char *label,
 		CHECK(ret == 0, errno, "timer_settime %s timer=%lx",
 		      label, (unsigned long)timerid);
 
-		float_f_test(test_rand() % 50 + 1);
-		float_d_test(test_rand() % 10 + 1);
-		float_ld_test(test_rand() % 2 + 1);
-		float_f_neg_test(test_rand() % 30 + 1);
-		float_d_neg_test(test_rand() % 8 + 1);
+		float_silent_run();
 
 		while (cnt < 5) {
 			ret = timer_getoverrun(timerid);
@@ -400,11 +392,7 @@ static void timer_sig_cb(int signo, siginfo_t *info, void *ctx)
 
 	sigev_cnt_sig++;
 
-	float_f_test(test_rand() % 50 + 1);
-	float_d_test(test_rand() % 10 + 1);
-	float_ld_test(test_rand() % 2 + 1);
-	float_f_neg_test(test_rand() % 30 + 1);
-	float_d_neg_test(test_rand() % 8 + 1);
+	float_silent_run();
 
 	TEST_END();
 }
@@ -908,11 +896,7 @@ static void combo_thd_cb(union sigval v)
 		pthread_cond_signal(&combo_cv);
 	pthread_mutex_unlock(&combo_mu);
 
-	float_f_test(test_rand() % 50 + 1);
-	float_d_test(test_rand() % 10 + 1);
-	float_ld_test(test_rand() % 2 + 1);
-	float_f_neg_test(test_rand() % 30 + 1);
-	float_d_neg_test(test_rand() % 8 + 1);
+	float_silent_run();
 
 	TEST_END();
 }
@@ -926,11 +910,7 @@ static void combo_sig_cb(int signo, siginfo_t *info, void *ctx)
 	TEST_START_SIG("combo_sig_cb");
 
 	combo_sig_cnt++;
-	float_f_test(test_rand() % 50 + 1);
-	float_d_test(test_rand() % 10 + 1);
-	float_ld_test(test_rand() % 2 + 1);
-	float_f_neg_test(test_rand() % 30 + 1);
-	float_d_neg_test(test_rand() % 8 + 1);
+	float_silent_run();
 
 	TEST_END();
 }
@@ -1021,11 +1001,7 @@ int timer_combo(void)
 		ret = timer_settime(tid_sig, 0, &its_sig, NULL);
 		CHECK(ret == 0, errno, "timer_settime SIGNAL round=%d", i);
 
-		float_f_test(test_rand() % 50 + 1);
-		float_d_test(test_rand() % 10 + 1);
-		float_ld_test(test_rand() % 2 + 1);
-		float_f_neg_test(test_rand() % 30 + 1);
-		float_d_neg_test(test_rand() % 8 + 1);
+		float_silent_run();
 
 		/* wait until enough callbacks from both modes, or 5 s timeout */
 		clock_gettime(CLOCK_REALTIME, &deadline);

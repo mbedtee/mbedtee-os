@@ -2079,18 +2079,22 @@ out:
 }
 
 /*
- * shmfs_mmap1: Test shared memory basic mmap operations
- * Tests: shm_open, mmap, write, read verification
+ * shmfs_mmap_common: shared body for shmfs_mmap1 and shmfs_mmap2.
+ * large selects the 512 KiB run with a random write offset.
  */
-static int shmfs_mmap1(void)
+#define SHMFS_MMAP2_SIZE	(512 * 1024)
+
+static int shmfs_mmap_common(const char *tname, const char *tag,
+			     size_t map_size, const char *data, size_t len,
+			     bool large)
 {
-	int ret = -1, fd = -1;
+	int ret = -1, fd = -1, offset = 0;
 	char name[128] = {0};
 	char *ptr1 = NULL;
 
-	TEST_START("shmfs_mmap1");
+	TEST_START(tname);
 
-	snprintf(name, sizeof(name), "/shm1-%d%d-%x.txt",
+	snprintf(name, sizeof(name), "/%s-%d%d-%x.txt", tag,
 		gettid(), getpid(), test_rand());
 
 	test_shm_unlink(name);
@@ -2103,27 +2107,35 @@ static int shmfs_mmap1(void)
 		fd = shm_open(name, O_RDWR | O_CREAT, 0666);
 	CHECK(fd >= 0, errno, "shm_open %s fd=%d", name, fd);
 
-	if (test_rand() % 2) {
-		ret = test_write_full(fd, "1as1as11", 8);
-		CHECK(ret == 8, errno,
+	if (!large && test_rand() % 2) {
+		ret = test_write_full(fd, data, len);
+		CHECK(ret == (ssize_t)len, errno,
 			"mmap seed write %s ret=%d", name, ret);
 	}
 
-	ptr1 = mmap(NULL, 1024, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ptr1 = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(errno != ENOMEM, errno, "mmap %s ptr=%p", name, ptr1);
 	CHECK(ptr1 && ptr1 != MAP_FAILED, errno, "mmap %s ptr=%p", name, ptr1);
 
-	ret = test_write_full(fd, "1as1as11", 8);
+	if (large) {
+		offset = test_rand() % map_size + 1;
+		offset -= (int)len;
+		if (offset < 0)
+			offset = 0;
+		ret = lseek(fd, offset, SEEK_SET);
+		CHECK(ret >= 0, errno, "mmap lseek off=%d ret=%d", offset, ret);
+	}
+
+	ret = test_write_full(fd, data, len);
 	CHECK(errno != ENOMEM, errno, "write %s ret=%d", name, ret);
-
-	CHECK(ret == 8, errno, "write %s ret=%d", name, ret);
-
-	CHECK(memcmp(ptr1, "1as1as11", 8) == 0,
-		EBADMSG, "mmap content %s", name);
+	CHECK(ret == (ssize_t)len, errno, "write %s ret=%d", name, ret);
+	CHECK(memcmp(ptr1 + offset, data, len) == 0, EBADMSG,
+		"mmap content %s off=%d", name, offset);
 
 	CHECK(test_close_fd(&fd) == 0, errno);
 
 	if (test_rand() % 3 == 0) {
-		ret = munmap(ptr1, 1024);
+		ret = munmap(ptr1, map_size);
 		CHECK(ret >= 0, errno);
 		ptr1 = NULL;
 	}
@@ -2131,7 +2143,7 @@ static int shmfs_mmap1(void)
 out:
 	test_close_fd(&fd);
 	if (ptr1 && ptr1 != MAP_FAILED) {
-		munmap(ptr1, 1024);
+		munmap(ptr1, map_size);
 		ptr1 = NULL;
 	}
 
@@ -2140,68 +2152,23 @@ out:
 }
 
 /*
+ * shmfs_mmap1: Test shared memory basic mmap operations
+ * Tests: shm_open, mmap, write, read verification
+ */
+static int shmfs_mmap1(void)
+{
+	return shmfs_mmap_common("shmfs_mmap1", "shm1", 1024,
+		"1as1as11", 8, false);
+}
+
+/*
  * shmfs_mmap2: Test shared memory large mmap with offsets
  * Tests: mmap, lseek, offset write/read
  */
-#define SHMFS_MMAP2_SIZE	(512 * 1024)
-
 static int shmfs_mmap2(void)
 {
-	int ret = -1, fd = -1, offset = 0;
-	char name[128] = {0};
-	char *ptr1 = NULL;
-
-	TEST_START("shmfs_mmap2");
-
-	snprintf(name, sizeof(name), "/shm2-%d%d-%x.txt",
-		gettid(), getpid(), test_rand());
-
-	test_shm_unlink(name);
-
-	pthread_cleanup_push((void (*)(void *))test_shm_unlink, name);
-
-	if (test_rand() % 2)
-		fd = shm_open(name, O_RDWR | O_CREAT | O_TRUNC, 0666);
-	else
-		fd = shm_open(name, O_RDWR | O_CREAT, 0666);
-	CHECK(fd >= 0, errno, "shm_open %s fd=%d", name, fd);
-
-	ptr1 = mmap(NULL, SHMFS_MMAP2_SIZE, PROT_READ | PROT_WRITE,
-		MAP_SHARED, fd, 0);
-	CHECK(errno != ENOMEM, errno, "mmap %s ptr=%p", name, ptr1);
-
-	CHECK(ptr1 && ptr1 != MAP_FAILED, errno, "mmap %s ptr=%p", name, ptr1);
-
-	offset = test_rand() % SHMFS_MMAP2_SIZE + 1;
-	offset -= 17;
-	if (offset < 0)
-		offset = 0;
-	ret = lseek(fd, offset, SEEK_SET);
-	CHECK(ret >= 0, errno, "mmap lseek off=%d ret=%d", offset, ret);
-
-	ret = test_write_full(fd, "2222222233333333\0", 17);
-	CHECK(ret == 17, errno, "mmap write off=%d ret=%d", offset, ret);
-
-	CHECK(memcmp(ptr1 + offset, "2222222233333333\0", 17) == 0,
-		EBADMSG, "mmap content off=%d", offset);
-
-	CHECK(test_close_fd(&fd) == 0, errno);
-
-	if (test_rand() % 3 == 0) {
-		ret = munmap(ptr1, SHMFS_MMAP2_SIZE);
-		CHECK(ret >= 0, errno);
-		ptr1 = NULL;
-	}
-
-out:
-	test_close_fd(&fd);
-	if (ptr1 && ptr1 != MAP_FAILED) {
-		munmap(ptr1, SHMFS_MMAP2_SIZE);
-		ptr1 = NULL;
-	}
-
-	pthread_cleanup_pop(1);
-	return TEST_END();
+	return shmfs_mmap_common("shmfs_mmap2", "shm2", SHMFS_MMAP2_SIZE,
+		"2222222233333333\0", 17, true);
 }
 
 /*

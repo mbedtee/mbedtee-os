@@ -81,7 +81,6 @@ static void mbedtest(void)
 	mq_notify_thread();
 	mq_notify_signal();
 	mq_setattr_nonblock_test();
-	mq_priority_order_test();
 	mq_notify_oneshot_thread_test();
 	mq_notify_oneshot_signal_test();
 	mq_timed_edges_test();
@@ -145,7 +144,6 @@ static void mbedtest(void)
 
 	/* ==== Concurrent stress (main + t1/t2/t3 run in parallel) ==== */
 	float_test();
-	float_corner_test();
 	fs_test();
 	rng_test(0, NULL);
 	dup_test();

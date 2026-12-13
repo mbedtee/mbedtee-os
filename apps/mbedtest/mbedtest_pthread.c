@@ -120,22 +120,11 @@ void test_abort_handler(void *arg)
 }
 
 /*
- * Thread 1 routine: mutex lock contention and read lock test
+ * Shared stress loop for t1/t2/t3; write_lock selects wrlock over rdlock.
  */
-void *t1_routine(void *arg)
+static void stress_worker_run(bool write_lock)
 {
-	int policy = -1;
-	struct sched_param p = {0};
 	int i = 0, ret = 0;
-
-	pthread_cleanup_push(test_abort_handler, "t1");
-
-	atexit(__pthread_thread_atexit);
-
-	while (!__atomic_load_n(&barrier_started, __ATOMIC_ACQUIRE))
-		usleep(5000);
-	ret = pthread_barrier_wait(&test_barrier);
-	TDBG("t1 pthread_barrier_wait %d\n", ret);
 
 	float_test();
 	fs_test();
@@ -150,14 +139,41 @@ void *t1_routine(void *arg)
 	}
 
 	for (i = 0; i < GLOBAL_RWLOCK_CNT; i++) {
-		ret = pthread_rwlock_rdlock(&test_rwlock);
-		if (ret != 0)
-			TERR("rwlock rd failed %d\n", ret);
+		if (write_lock) {
+			ret = pthread_rwlock_wrlock(&test_rwlock);
+			if (ret != 0)
+				TERR("rwlock wr failed %d\n", ret);
+		} else {
+			ret = pthread_rwlock_rdlock(&test_rwlock);
+			if (ret != 0)
+				TERR("rwlock rd failed %d\n", ret);
+		}
 		global_variable_rwlock++;
 		ret = pthread_rwlock_unlock(&test_rwlock);
 		if (ret != 0)
 			TERR("rwlock unlock failed %d\n", ret);
 	}
+}
+
+/*
+ * Thread 1 routine: mutex lock contention and read lock test
+ */
+void *t1_routine(void *arg)
+{
+	int policy = -1;
+	struct sched_param p = {0};
+	int ret = 0;
+
+	pthread_cleanup_push(test_abort_handler, "t1");
+
+	atexit(__pthread_thread_atexit);
+
+	while (!__atomic_load_n(&barrier_started, __ATOMIC_ACQUIRE))
+		usleep(5000);
+	ret = pthread_barrier_wait(&test_barrier);
+	TDBG("t1 pthread_barrier_wait %d\n", ret);
+
+	stress_worker_run(false);
 
 	clock_gettime(CLOCK_REALTIME, &tt2);
 	TDBG("t1 %lld.%09lu %d %d\n", (long long)tt2.tv_sec - tt1.tv_sec,
@@ -194,7 +210,7 @@ void *t2_routine(void *arg)
 {
 	int policy = -1;
 	struct sched_param p = {0};
-	int ret = 0, i = 0;
+	int ret = 0;
 
 	pthread_cleanup_push(test_abort_handler, "t2");
 	atexit(__pthread_thread_atexit);
@@ -205,27 +221,7 @@ void *t2_routine(void *arg)
 	ret = pthread_barrier_wait(&test_barrier);
 	TDBG("t2 pthread_barrier_wait %d\n", ret);
 
-	float_test();
-	fs_test();
-	dup_test(); /* last */
-
-	for (i = 0; i < GLOBAL_MUTEXLOCK_CNT; i++) {
-		pthread_mutex_lock(&test_mutex);
-		global_variable++;
-		ret = pthread_mutex_unlock(&test_mutex);
-		if (ret != 0)
-			TERR("---unlock ret %d---\n", ret);
-	}
-
-	for (i = 0; i < GLOBAL_RWLOCK_CNT; i++) {
-		ret = pthread_rwlock_rdlock(&test_rwlock);
-		if (ret != 0)
-			TERR("rwlock rd failed %d\n", ret);
-		global_variable_rwlock++;
-		ret = pthread_rwlock_unlock(&test_rwlock);
-		if (ret != 0)
-			TERR("rwlock unlock failed %d\n", ret);
-	}
+	stress_worker_run(false);
 
 	clock_gettime(CLOCK_REALTIME, &tt3);
 	TDBG("t2 %lld.%09lu %d %d\n", (long long)(tt3.tv_sec - tt1.tv_sec),
@@ -264,7 +260,7 @@ void *t3_routine(void *arg)
 {
 	int policy = -1;
 	struct sched_param p = {0};
-	int i = 0, ret = 0;
+	int ret = 0;
 
 	pthread_cleanup_push(test_abort_handler, "t3");
 	atexit(__pthread_thread_atexit);
@@ -275,27 +271,7 @@ void *t3_routine(void *arg)
 	ret = pthread_barrier_wait(&test_barrier);
 	TDBG("t3 pthread_barrier_wait %d\n", ret);
 
-	float_test();
-	fs_test();
-	dup_test(); /* last */
-
-	for (i = 0; i < GLOBAL_MUTEXLOCK_CNT; i++) {
-		pthread_mutex_lock(&test_mutex);
-		global_variable++;
-		ret = pthread_mutex_unlock(&test_mutex);
-		if (ret != 0)
-			TERR("---unlock ret %d---\n", ret);
-	}
-
-	for (i = 0; i < GLOBAL_RWLOCK_CNT; i++) {
-		ret = pthread_rwlock_wrlock(&test_rwlock);
-		if (ret != 0)
-			TERR("rwlock wr failed %d\n", ret);
-		global_variable_rwlock++;
-		ret = pthread_rwlock_unlock(&test_rwlock);
-		if (ret != 0)
-			TERR("rwlock unlock failed %d\n", ret);
-	}
+	stress_worker_run(true);
 
 	clock_gettime(CLOCK_REALTIME, &tt4);
 	TDBG("t3 %lld.%09lu %d %d\n", (long long)(tt4.tv_sec - tt1.tv_sec),

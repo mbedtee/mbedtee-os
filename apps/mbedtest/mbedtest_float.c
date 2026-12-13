@@ -4,9 +4,7 @@
  *
  * mbedtest_float.c -- Float/Double/LongDouble arithmetic tests.
  *
- * Tests: float_f_test, float_d_test, float_ld_test,
- *        float_f_neg_test, float_d_neg_test,
- *        float_test, float_convert_test, float_corner_test.
+ * Entry point: float_test -- arithmetic, conversion and corner cases.
  */
 
 #include <float.h>
@@ -120,39 +118,45 @@ static volatile double div_d_neg[4] = {
 	-4.2479487385308933765219374238379,
 };
 
-__noinline int float_f_test(int rounds)
+static __noinline int float_f_run(const volatile float *in1,
+	const volatile float *in2, const volatile float *add,
+	const volatile float *mul, const volatile float *div,
+	const char *tag, int rounds)
 {
 	int i = 0, loops = 0;
 	float tmp = 0.0f, diff = 0.0f;
 
 	for (loops = 0; loops < rounds; loops++) {
-		for (i = 0; i < ARRAY_SIZE(in_f1); i++) {
-			tmp = in_f1[i] + in_f2[i];
-			diff = fabs(tmp - add_f[i]);
-			CHECK(diff < 0.00001, EDOM,
-				"i=%d add_f diff=%f exp=%f got=%f",
-				i, diff, add_f[i], tmp);
+		for (i = 0; i < 4; i++) {
+			tmp = in1[i] + in2[i];
+			diff = fabsf(tmp - add[i]);
+			CHECK(diff < 0.00001f, EDOM,
+				"i=%d add_%s diff=%f exp=%f got=%f",
+				i, tag, (double)diff, (double)add[i],
+				(double)tmp);
 		}
 
-		for (i = 0; i < ARRAY_SIZE(in_f1); i++) {
-			tmp = in_f1[i] * in_f2[i];
+		for (i = 0; i < 4; i++) {
+			tmp = in1[i] * in2[i];
 
 			if (test_rand() % 17 == 0)
 				pthread_yield();
 
-			diff = fabs(tmp - mul_f[i]);
-			CHECK(diff < 0.0001, EDOM,
-				"i=%d mul_f diff=%f exp=%f got=%f",
-				i, diff, mul_f[i], tmp);
+			diff = fabsf(tmp - mul[i]);
+			CHECK(diff < 0.0001f, EDOM,
+				"i=%d mul_%s diff=%f exp=%f got=%f",
+				i, tag, (double)diff, (double)mul[i],
+				(double)tmp);
 		}
 
-		for (i = 0; i < ARRAY_SIZE(in_f1); i++) {
-			tmp = in_f1[i] / in_f2[i];
+		for (i = 0; i < 4; i++) {
+			tmp = in1[i] / in2[i];
 
-			diff = fabs(tmp - div_f[i]);
-			CHECK(diff < 0.0001, EDOM,
-				"i=%d div_f diff=%f exp=%f got=%f",
-				i, diff, div_f[i], tmp);
+			diff = fabsf(tmp - div[i]);
+			CHECK(diff < 0.0001f, EDOM,
+				"i=%d div_%s diff=%f exp=%f got=%f",
+				i, tag, (double)diff, (double)div[i],
+				(double)tmp);
 		}
 	}
 
@@ -160,66 +164,73 @@ out:
 	return TEST_ERRNO();
 }
 
-__noinline int float_d_test(int rounds)
+static __noinline int float_f_test(int rounds)
+{
+	return float_f_run(in_f1, in_f2, add_f, mul_f, div_f, "f", rounds);
+}
+
+static __noinline int float_d_run(const volatile double *in1,
+	const volatile double *in2, const volatile double *add,
+	const volatile double *mul, const volatile double *div,
+	const char *tag, int rounds)
 {
 	int i = 0, loops = 0;
-	double tmp[ARRAY_SIZE(in_d1) * 3] = {0};
-	double diff[ARRAY_SIZE(in_d1) * 3] = {0};
+	double tmp[12] = {0};
+	double diff[12] = {0};
 
 	for (loops = 0; loops < rounds; loops++) {
+		tmp[0] = in1[0] + in2[0];
+		tmp[1] = in1[1] + in2[1];
+		tmp[2] = in1[2] + in2[2];
+		tmp[3] = in1[3] + in2[3];
 
-		tmp[0] = in_d1[0] + in_d2[0];
-		tmp[1] = in_d1[1] + in_d2[1];
-		tmp[2] = in_d1[2] + in_d2[2];
-		tmp[3] = in_d1[3] + in_d2[3];
-
-		tmp[4] = in_d1[0] * in_d2[0];
-		tmp[5] = in_d1[1] * in_d2[1];
-		tmp[6] = in_d1[2] * in_d2[2];
-		tmp[7] = in_d1[3] * in_d2[3];
-
-		if (test_rand() % 23 == 0)
-			pthread_yield();
-
-		tmp[8] = in_d1[0] / in_d2[0];
-		tmp[9] = in_d1[1] / in_d2[1];
-		tmp[10] = in_d1[2] / in_d2[2];
-		tmp[11] = in_d1[3] / in_d2[3];
-
-		diff[0] = fabs(tmp[0] - add_d[0]);
-		diff[1] = fabs(tmp[1] - add_d[1]);
-		diff[2] = fabs(tmp[2] - add_d[2]);
-		diff[3] = fabs(tmp[3] - add_d[3]);
-
-		diff[4] = fabs(tmp[4] - mul_d[0]);
-		diff[5] = fabs(tmp[5] - mul_d[1]);
-		diff[6] = fabs(tmp[6] - mul_d[2]);
-		diff[7] = fabs(tmp[7] - mul_d[3]);
-
-		diff[8] = fabs(tmp[8] - div_d[0]);
-		diff[9] = fabs(tmp[9] - div_d[1]);
-		diff[10] = fabs(tmp[10] - div_d[2]);
-		diff[11] = fabs(tmp[11] - div_d[3]);
+		tmp[4] = in1[0] * in2[0];
+		tmp[5] = in1[1] * in2[1];
+		tmp[6] = in1[2] * in2[2];
+		tmp[7] = in1[3] * in2[3];
 
 		if (test_rand() % 23 == 0)
 			pthread_yield();
 
-		for (i = 0; i < ARRAY_SIZE(in_d1); i++) {
+		tmp[8] = in1[0] / in2[0];
+		tmp[9] = in1[1] / in2[1];
+		tmp[10] = in1[2] / in2[2];
+		tmp[11] = in1[3] / in2[3];
+
+		diff[0] = fabs(tmp[0] - add[0]);
+		diff[1] = fabs(tmp[1] - add[1]);
+		diff[2] = fabs(tmp[2] - add[2]);
+		diff[3] = fabs(tmp[3] - add[3]);
+
+		diff[4] = fabs(tmp[4] - mul[0]);
+		diff[5] = fabs(tmp[5] - mul[1]);
+		diff[6] = fabs(tmp[6] - mul[2]);
+		diff[7] = fabs(tmp[7] - mul[3]);
+
+		diff[8] = fabs(tmp[8] - div[0]);
+		diff[9] = fabs(tmp[9] - div[1]);
+		diff[10] = fabs(tmp[10] - div[2]);
+		diff[11] = fabs(tmp[11] - div[3]);
+
+		if (test_rand() % 23 == 0)
+			pthread_yield();
+
+		for (i = 0; i < 4; i++) {
 			CHECK(diff[i] < 0.000001, EDOM,
-				"i=%d add_d diff=%f exp=%f got=%f",
-				i, diff[i], add_d[i], tmp[i]);
+				"i=%d add_%s diff=%f exp=%f got=%f",
+				i, tag, diff[i], add[i], tmp[i]);
 		}
 
-		for (i = 4; i < ARRAY_SIZE(in_d1) + 4; i++) {
+		for (i = 4; i < 8; i++) {
 			CHECK(diff[i] < 0.0001, EDOM,
-				"i=%d mul_d diff=%f exp=%f got=%f",
-				i - 4, diff[i], mul_d[i - 4], tmp[i]);
+				"i=%d mul_%s diff=%f exp=%f got=%f",
+				i - 4, tag, diff[i], mul[i - 4], tmp[i]);
 		}
 
-		for (i = 8; i < ARRAY_SIZE(in_d1) + 8; i++) {
+		for (i = 8; i < 12; i++) {
 			CHECK(diff[i] < 0.00001, EDOM,
-				"i=%d div_d diff=%f exp=%f got=%f",
-				i - 8, diff[i], div_d[i - 8], tmp[i]);
+				"i=%d div_%s diff=%f exp=%f got=%f",
+				i - 8, tag, diff[i], div[i - 8], tmp[i]);
 		}
 	}
 
@@ -227,7 +238,12 @@ out:
 	return TEST_ERRNO();
 }
 
-__noinline int float_ld_test(int rounds)
+static __noinline int float_d_test(int rounds)
+{
+	return float_d_run(in_d1, in_d2, add_d, mul_d, div_d, "d", rounds);
+}
+
+static __noinline int float_ld_test(int rounds)
 {
 	int i = 0, loops = 0;
 	long double tmp[ARRAY_SIZE(in_ld1) * 4] = {0};
@@ -309,95 +325,16 @@ out:
  * float_f_neg_test -- float arithmetic with negative/mixed-sign operands.
  * Same structure as float_f_test but covers sign handling paths.
  */
-__noinline int float_f_neg_test(int rounds)
+static __noinline int float_f_neg_test(int rounds)
 {
-	int i = 0, loops = 0;
-	float tmp = 0.0f, diff = 0.0f;
-
-	for (loops = 0; loops < rounds; loops++) {
-		for (i = 0; i < ARRAY_SIZE(in_f1_neg); i++) {
-			tmp = in_f1_neg[i] + in_f2_neg[i];
-			diff = fabsf(tmp - add_f_neg[i]);
-			CHECK(diff < 0.00001f, EDOM,
-				"i=%d add_neg diff=%f exp=%f got=%f",
-				i, (double)diff, (double)add_f_neg[i],
-				(double)tmp);
-		}
-		for (i = 0; i < ARRAY_SIZE(in_f1_neg); i++) {
-			tmp = in_f1_neg[i] * in_f2_neg[i];
-			if (test_rand() % 17 == 0)
-				pthread_yield();
-			diff = fabsf(tmp - mul_f_neg[i]);
-			CHECK(diff < 0.0001f, EDOM,
-				"i=%d mul_neg diff=%f exp=%f got=%f",
-				i, (double)diff, (double)mul_f_neg[i],
-				(double)tmp);
-		}
-		for (i = 0; i < ARRAY_SIZE(in_f1_neg); i++) {
-			tmp = in_f1_neg[i] / in_f2_neg[i];
-			diff = fabsf(tmp - div_f_neg[i]);
-			CHECK(diff < 0.0001f, EDOM,
-				"i=%d div_neg diff=%f exp=%f got=%f",
-				i, (double)diff, (double)div_f_neg[i],
-				(double)tmp);
-		}
-	}
-
-out:
-	return TEST_ERRNO();
+	return float_f_run(in_f1_neg, in_f2_neg, add_f_neg,
+		mul_f_neg, div_f_neg, "neg", rounds);
 }
 
-__noinline int float_d_neg_test(int rounds)
+static __noinline int float_d_neg_test(int rounds)
 {
-	int i = 0, loops = 0;
-	double tmp[ARRAY_SIZE(in_d1_neg) * 3] = {0};
-	double diff[ARRAY_SIZE(in_d1_neg) * 3] = {0};
-
-	for (loops = 0; loops < rounds; loops++) {
-		tmp[0] = in_d1_neg[0] + in_d2_neg[0];
-		tmp[1] = in_d1_neg[1] + in_d2_neg[1];
-		tmp[2] = in_d1_neg[2] + in_d2_neg[2];
-		tmp[3] = in_d1_neg[3] + in_d2_neg[3];
-		tmp[4] = in_d1_neg[0] * in_d2_neg[0];
-		tmp[5] = in_d1_neg[1] * in_d2_neg[1];
-		tmp[6] = in_d1_neg[2] * in_d2_neg[2];
-		tmp[7] = in_d1_neg[3] * in_d2_neg[3];
-		if (test_rand() % 23 == 0)
-			pthread_yield();
-		tmp[8]  = in_d1_neg[0] / in_d2_neg[0];
-		tmp[9]  = in_d1_neg[1] / in_d2_neg[1];
-		tmp[10] = in_d1_neg[2] / in_d2_neg[2];
-		tmp[11] = in_d1_neg[3] / in_d2_neg[3];
-		diff[0] = fabs(tmp[0] - add_d_neg[0]);
-		diff[1] = fabs(tmp[1] - add_d_neg[1]);
-		diff[2] = fabs(tmp[2] - add_d_neg[2]);
-		diff[3] = fabs(tmp[3] - add_d_neg[3]);
-		diff[4] = fabs(tmp[4] - mul_d_neg[0]);
-		diff[5] = fabs(tmp[5] - mul_d_neg[1]);
-		diff[6] = fabs(tmp[6] - mul_d_neg[2]);
-		diff[7] = fabs(tmp[7] - mul_d_neg[3]);
-		diff[8]  = fabs(tmp[8]  - div_d_neg[0]);
-		diff[9]  = fabs(tmp[9]  - div_d_neg[1]);
-		diff[10] = fabs(tmp[10] - div_d_neg[2]);
-		diff[11] = fabs(tmp[11] - div_d_neg[3]);
-		if (test_rand() % 23 == 0)
-			pthread_yield();
-		for (i = 0; i < ARRAY_SIZE(in_d1_neg); i++)
-			CHECK(diff[i] < 0.000001, EDOM,
-				"i=%d add_d_neg diff=%f exp=%f got=%f",
-				i, diff[i], add_d_neg[i], tmp[i]);
-		for (i = 4; i < ARRAY_SIZE(in_d1_neg) + 4; i++)
-			CHECK(diff[i] < 0.0001, EDOM,
-				"i=%d mul_d_neg diff=%f exp=%f got=%f",
-				i - 4, diff[i], mul_d_neg[i - 4], tmp[i]);
-		for (i = 8; i < ARRAY_SIZE(in_d1_neg) + 8; i++)
-			CHECK(diff[i] < 0.00001, EDOM,
-				"i=%d div_d_neg diff=%f exp=%f got=%f",
-				i - 8, diff[i], div_d_neg[i - 8], tmp[i]);
-	}
-
-out:
-	return TEST_ERRNO();
+	return float_d_run(in_d1_neg, in_d2_neg, add_d_neg,
+		mul_d_neg, div_d_neg, "d_neg", rounds);
 }
 
 /*
@@ -410,8 +347,6 @@ static void float_convert_test(void)
 	unsigned u32 = 0;
 	float f = 0.0f;
 	double d = 0.0;
-
-	TEST_START("float_convert_test");
 
 	/* int -> float -> int roundtrip */
 	i32 = -42;
@@ -448,44 +383,14 @@ static void float_convert_test(void)
 	CHECK(i32 == 123456789, EDOM, "d->i32 i32=%d", i32);
 
 out:
-	TEST_END();
+	return;
 }
 
-/*
- * float_test: Test float/double/long double arithmetic
- * Tests: +, -, *, / operations with precision verification
- */
-void float_test(void)
-{
-	int i = 0;
-
-	TEST_START("float");
-
-	for (i = 0; i < test_rand() % 8 + 1; i++) {
-		CHECK(float_d_test(test_rand() % 10 + 1) == 0, EDOM);
-		CHECK(float_f_test(test_rand() % 50 + 1) == 0, EDOM);
-		CHECK(float_ld_test(test_rand() % 5 + 1) == 0, EDOM);
-	}
-
-	/* negative/mixed-sign coverage */
-	for (i = 0; i < test_rand() % 4 + 1; i++) {
-		CHECK(float_f_neg_test(test_rand() % 30 + 1) == 0, EDOM);
-		CHECK(float_d_neg_test(test_rand() % 8 + 1) == 0, EDOM);
-	}
-
-	float_convert_test();
-
-out:
-	TEST_END();
-}
-
-void float_corner_test(void)
+static void float_corner_test(void)
 {
 	volatile double d_nan, d_inf_pos, d_inf_neg, d_zero_neg, d_one;
 	volatile float f_nan, f_inf, f_zero_neg, f_denorm;
 	volatile double d_denorm;
-
-	TEST_START("float_corner_test");
 
 	d_one = 1.0;
 	d_nan = (double)NAN;
@@ -545,6 +450,48 @@ void float_corner_test(void)
 	f_denorm = FLT_MIN / 2.0f;
 	CHECK(!isnan(f_denorm) && !isinf(f_denorm), EDOM,
 		"float denormal NaN/Inf");
+
+out:
+	return;
+}
+
+/*
+ * float_silent_run: arithmetic stress for timer callbacks; checks are
+ * counted in the caller's test context.
+ */
+void float_silent_run(void)
+{
+	float_f_test(test_rand() % 50 + 1);
+	float_d_test(test_rand() % 10 + 1);
+	float_ld_test(test_rand() % 2 + 1);
+	float_f_neg_test(test_rand() % 30 + 1);
+	float_d_neg_test(test_rand() % 8 + 1);
+}
+
+/*
+ * float_test: Test float/double/long double arithmetic, conversion
+ * and corner cases.
+ */
+void float_test(void)
+{
+	int i = 0;
+
+	TEST_START("float");
+
+	for (i = 0; i < test_rand() % 8 + 1; i++) {
+		CHECK(float_d_test(test_rand() % 10 + 1) == 0, EDOM);
+		CHECK(float_f_test(test_rand() % 50 + 1) == 0, EDOM);
+		CHECK(float_ld_test(test_rand() % 5 + 1) == 0, EDOM);
+	}
+
+	/* negative/mixed-sign coverage */
+	for (i = 0; i < test_rand() % 4 + 1; i++) {
+		CHECK(float_f_neg_test(test_rand() % 30 + 1) == 0, EDOM);
+		CHECK(float_d_neg_test(test_rand() % 8 + 1) == 0, EDOM);
+	}
+
+	float_convert_test();
+	float_corner_test();
 
 out:
 	TEST_END();

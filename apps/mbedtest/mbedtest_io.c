@@ -255,133 +255,10 @@ static void *epdel_routine(void *arg)
 }
 
 /*
- * epoll_test1: explicit lifecycle -- every fd is EPOLL_CTL_DEL'd
- * then test_close_fd()'d. No leaks expected.
+ * epoll_wait_test: shared core for epoll_test1 and epoll_test2.
+ * stress hands ~4% of fds to epdel_routine for concurrent DEL/close.
  */
-void epoll_test1(void)
-{
-	struct epoll_event *evts = NULL, evt = {0};
-	int ret = -1, i = 0, n = -1, nrevts = 0, _fd = -1;
-	int nr = test_rand() % EPOLL_MAX_FDS + 1;
-	int randx = 0;
-	int initp[2] = {-1, -1};
-	char str[256] = {0};
-	int *epollfds = NULL;
-
-	TEST_START("epoll_test1");
-	randx = test_rand();
-
-	epollfds = calloc(EPOLL_MAX_FDS, sizeof(int));
-	CHECK(epollfds, ENOMEM);
-	memset(epollfds, -1, EPOLL_MAX_FDS * sizeof(int));
-	epfd = -1;
-
-	/* Use a self-pipe so epoll_wait always finds data ready */
-	ret = pipe(initp);
-	CHECK(ret == 0, errno);
-	ret = write(initp[1], "x", 1);
-	test_close_fd(&initp[1]);
-	_fd = initp[0];
-	initp[0] = -1;
-	CHECK(_fd >= 0 && ret == 1, errno);
-
-	epfd = epoll_create(1);
-	CHECK(epfd > 0, errno);
-
-	evt.events = EPOLLIN;
-	/* magic sentinel to verify epoll returns the same data we registered */
-	evt.data.u64 = 0x6a5612341177ffaa;
-
-	evts = malloc(nr * sizeof(struct epoll_event));
-	CHECK(evts, ENOMEM);
-	ret = epoll_wait(epfd, evts, nr, 0);
-	TDBG("epoll_wait maxnr=%d ret = %d errno %d\n", nr, ret, errno);
-
-	/* EPOLL_CTL_DEL on the epoll fd itself - should fail */
-	ret = epoll_ctl(epfd, EPOLL_CTL_DEL, epfd, NULL);
-	TDBG("EPOLL_CTL_DEL ret = %d errno %d\n", ret, errno);
-
-	ret = epoll_ctl(epfd, EPOLL_CTL_ADD, _fd, &evt);
-	/* a failed ADD (e.g. ENOMEM) would leave the wait below with no event */
-	CHECK(ret == 0, errno, "ADD ret=%d", ret);
-	TDBG("EPOLL_CTL_ADD 1ret = %d errno %d\n", ret, errno);
-	ret = epoll_ctl(epfd, EPOLL_CTL_ADD, _fd, NULL);
-	TDBG("EPOLL_CTL_ADD 2ret = %d errno %d\n", ret, errno);
-	ret = epoll_ctl(epfd, EPOLL_CTL_ADD, _fd, &evt);
-	TDBG("EPOLL_CTL_ADD 3ret = %d errno %d\n", ret, errno);
-
-	ret = epoll_wait(epfd, evts, nr, test_rand() % 5000);
-	CHECK(ret > 0, errno, "epoll_wait errno=%d", errno);
-	CHECK((evts[0].events & EPOLLIN) != 0, EPROTO,
-		"epoll revents=%d", evts[0].events);
-	CHECK(evts[0].data.u64 == evt.data.u64, EBADMSG,
-		"epoll data=0x%llx expected=0x%llx",
-		(long long)evts[0].data.u64, (long long)evt.data.u64);
-	TDBG("epoll_wait revents=%d data=0x%llx\n",
-		evts[0].events, (long long)evts[0].data.u64);
-
-	for (i = 0; i < nr; i++) {
-		epollfds[i] = open("/dev/uart1", O_RDWR | O_NONBLOCK);
-		if (epollfds[i] < 0) {
-			epollfds[i] = open("/dev/uart0", O_RDWR | O_NONBLOCK);
-			TDBG("opened /dev/uart0 %d\n", epollfds[i]);
-		}
-		if (epollfds[i] < 0)
-			break;
-
-		randx = test_rand();
-
-		evt.events = EPOLLIN | ((randx % 2) ? EPOLLET : 0) |
-					(((test_rand() % 5) == 0) ? EPOLLONESHOT : 0);
-
-		evt.data.fd = epollfds[i];
-		ret = epoll_ctl(epfd, EPOLL_CTL_ADD, epollfds[i], &evt);
-		if (ret != 0)
-			break;
-	}
-	CHECK(i, errno);
-
-	nrevts = epoll_wait(epfd, evts, i, randx % 4000);
-	TDBG("epoll_wait %d nrevts = %d[%d] errno %d\n",
-		i, nrevts, nr, errno);
-
-	for (n = 0; n < nrevts; n++) {
-		ret = read(evts[n].data.fd, str, sizeof(str) - 1);
-		if (strlen(str))
-			TDBG("fd %d revent %d readret = %d errno %d str %s\n",
-				evts[n].data.fd, evts[n].events, ret, errno, str);
-		epoll_ctl(epfd, EPOLL_CTL_DEL, evts[n].data.fd, NULL);
-	}
-
-	for (i = 0; i < nr; i++) {
-		if (epollfds[i] < 0)
-			continue;
-		if (i >= nrevts)
-			epoll_ctl(epfd, EPOLL_CTL_DEL, epollfds[i], NULL);
-		test_close_fd(&epollfds[i]);
-	}
-
-out:
-	free(evts);
-	for (i = 0; i < nr && epollfds; i++)
-		test_close_fd(&epollfds[i]);
-	test_close_fd(&_fd);
-	test_close_fd(&epfd);
-	free(epollfds);
-
-	TEST_END();
-}
-
-/*
- * epoll_test2: stress-test epoll's resilience to externally-closed
- * and leaked fds.  ~4% of fds are handed to epdel_routine (detached
- * thread) which randomly EPOLL_CTL_DEL's or close()'s them -- testing
- * that epoll survives an external close (EPOLLHUP / silent drop).
- * In cleanup, ~50% of remaining fds are closed and only out:
- * double-closes any stragglers, so the kernel must also handle any
- * fd that was intentionally left open (process-exit teardown).
- */
-void epoll_test2(void)
+static void epoll_wait_test(const char *name, uint64_t magic, bool stress)
 {
 	struct epoll_event *evts = NULL, evt = {0};
 	pthread_t epdel = 0;
@@ -392,7 +269,7 @@ void epoll_test2(void)
 	char str[256] = {0};
 	int *epollfds = NULL;
 
-	TEST_START("epoll_test2");
+	TEST_START(name);
 	randx = test_rand();
 
 	epollfds = calloc(EPOLL_MAX_FDS, sizeof(int));
@@ -413,12 +290,10 @@ void epoll_test2(void)
 	CHECK(epfd > 0, errno);
 
 	evt.events = EPOLLIN;
-	/* second magic sentinel for epoll_test2 verification */
-	evt.data.u64 = 0xa55a12341177ff33;
+	evt.data.u64 = magic;
 
 	evts = malloc(nr * sizeof(struct epoll_event));
 	CHECK(evts, ENOMEM);
-
 	ret = epoll_wait(epfd, evts, nr, 0);
 	TDBG("epoll_wait maxnr=%d ret = %d errno %d\n", nr, ret, errno);
 
@@ -463,8 +338,7 @@ void epoll_test2(void)
 		ret = epoll_ctl(epfd, EPOLL_CTL_ADD, epollfds[i], &evt);
 		if (ret != 0)
 			break;
-		/* ~4% of fds handed to epdel_routine for concurrent DEL/close stress */
-		if ((randx % 23) == 0 && (++del_routine < 10)) {
+		if (stress && (randx % 23) == 0 && (++del_routine < 10)) {
 			ret = pthread_create(&epdel, NULL, epdel_routine,
 				(void *)(intptr_t)epollfds[i]);
 			if (ret == 0)
@@ -489,10 +363,15 @@ void epoll_test2(void)
 	for (i = 0; i < nr; i++) {
 		if (epollfds[i] < 0)
 			continue;
-		/* ~50% of remaining fds closed early; out: double-closes stragglers */
-		if (test_rand() % 2 == 0)
+		if (stress) {
+			if (test_rand() % 2 == 0)
+				test_close_fd(&epollfds[i]);
+			epollfds[i] = -1;
+		} else {
+			if (i >= nrevts)
+				epoll_ctl(epfd, EPOLL_CTL_DEL, epollfds[i], NULL);
 			test_close_fd(&epollfds[i]);
-		epollfds[i] = -1;
+		}
 	}
 
 out:
@@ -502,7 +381,29 @@ out:
 	test_close_fd(&_fd);
 	test_close_fd(&epfd);
 	free(epollfds);
+
 	TEST_END();
+}
+
+/*
+ * epoll_test1: explicit lifecycle -- every fd is EPOLL_CTL_DEL'd
+ * then test_close_fd()'d. No leaks expected.
+ */
+void epoll_test1(void)
+{
+	epoll_wait_test("epoll_test1", 0x6a5612341177ffaaULL, false);
+}
+
+/*
+ * epoll_test2: stress-test epoll's resilience to externally-closed
+ * and leaked fds.  ~4% of fds are handed to epdel_routine (detached
+ * thread) which randomly EPOLL_CTL_DEL's or close()'s them -- testing
+ * that epoll survives an external close (EPOLLHUP / silent drop).
+ * In cleanup, ~50% of remaining fds are closed early.
+ */
+void epoll_test2(void)
+{
+	epoll_wait_test("epoll_test2", 0xa55a12341177ff33ULL, true);
 }
 
 /*

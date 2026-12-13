@@ -91,68 +91,15 @@ static void mq_notify_thread_cb(union sigval sv)
 }
 
 /*
- * mq_notify_thread: Test mq_notify with SIGEV_THREAD
- * Tests: message queue notification via thread callback
+ * mq_notify_run: shared SIGEV_THREAD/SIGEV_SIGNAL notification loop.
  */
-int mq_notify_thread(void)
+static int mq_notify_run(const char *tname, bool signal_mode)
 {
 	int ret = -1, i = 0, cnt = 0;
-	struct sigevent not;
-	struct mq_attr attr = {
-		.mq_maxmsg = 100,
-		.mq_msgsize = NOTIFY_TEST_BUF_SIZE,
-	};
-
-	TEST_START("mq_notify_thread");
-
-	for (i = 0; i < NOTIFY_TEST_ROUND/2; i++) {
-		__atomic_store_n(&mqnotify_exit[i], false, __ATOMIC_RELEASE);
-		snprintf(mq_notify_name[i], sizeof(mq_notify_name[i]),
-			"/%04d.msgq.notify%d", gettid(), i);
-		mqdes[i] = mq_open(mq_notify_name[i], O_CREAT | O_RDWR, 0666, &attr);
-		CHECK(mqdes[i] != (mqd_t)-1, errno,
-			"mq_open notify thread %s", mq_notify_name[i]);
-
-		not.sigev_notify = SIGEV_THREAD;
-		not.sigev_notify_function = mq_notify_thread_cb;
-		not.sigev_notify_attributes = NULL;
-		not.sigev_value.sival_int = i; /* Arg. to thread func. */
-		ret = mq_notify(mqdes[i], &not);
-		CHECK(ret == 0 || errno == EBUSY, errno,
-			"mq_notify thread %s ret=%d", mq_notify_name[i], ret);
-
-		ret = mq_send(mqdes[i], (void *)mq_notify_name,
-			test_rand() % 256, test_rand() % (MQ_PRIO_MAX - 1));
-		CHECK(ret == 0, errno, "mq_send notify thread %s", mq_notify_name[i]);
-
-		while (!__atomic_load_n(&mqnotify_exit[i], __ATOMIC_ACQUIRE) &&
-		       (++cnt < 100)) {
-			usleep(5000);
-			TDBG("wating tfunc_exit i=%d\n", i);
-		}
-		CHECK(__atomic_load_n(&mqnotify_exit[i], __ATOMIC_ACQUIRE),
-			ETIMEDOUT, "mq_notify thread callback %s", mq_notify_name[i]);
-		ret = test_close_mq_fd(&mqdes[i]);
-		CHECK(ret >= 0, errno, "mq_close notify thread %s", mq_notify_name[i]);
-		test_mq_unlink(mq_notify_name[i]);
-		cnt = 0;
-	}
-
-out:
-	if (i >= 0 && i < NOTIFY_TEST_ROUND/2 && mqdes[i] != -1) {
-		test_close_mq_fd(&mqdes[i]);
-		test_mq_unlink(mq_notify_name[i]);
-	}
-	return TEST_END();
-}
-
-/*
- * mq_notify_signal: Test mq_notify with SIGEV_SIGNAL
- * Tests: message queue notification via signal handler
- */
-int mq_notify_signal(void)
-{
-	int ret = -1, i = 0, cnt = 0;
+	int first = signal_mode ? NOTIFY_TEST_ROUND / 2 : 0;
+	int last = signal_mode ? NOTIFY_TEST_ROUND : NOTIFY_TEST_ROUND / 2;
+	int wait_loops = signal_mode ? 40 : 100;
+	const char *label = signal_mode ? "signal" : "thread";
 	struct sigevent evp = {0};
 	struct mq_attr attr = {
 		.mq_maxmsg = 100,
@@ -160,54 +107,80 @@ int mq_notify_signal(void)
 	};
 	struct sigaction sa = {0};
 
-	TEST_START("mq_notify_signal");
+	TEST_START(tname);
 
-	sa.sa_flags = SA_SIGINFO;
-	sa.sa_sigaction = mq_notify_sigev;
-	sigemptyset(&sa.sa_mask);
-	ret = sigaction(SIGUSR1, &sa, NULL);
-	CHECK(ret >= 0, errno);
+	if (signal_mode) {
+		sa.sa_flags = SA_SIGINFO;
+		sa.sa_sigaction = mq_notify_sigev;
+		sigemptyset(&sa.sa_mask);
+		ret = sigaction(SIGUSR1, &sa, NULL);
+		CHECK(ret >= 0, errno);
+	} else {
+		evp.sigev_notify = SIGEV_THREAD;
+		evp.sigev_notify_function = mq_notify_thread_cb;
+		evp.sigev_notify_attributes = NULL;
+	}
 
-	for (i = NOTIFY_TEST_ROUND/2; i < NOTIFY_TEST_ROUND; i++) {
+	for (i = first; i < last; i++) {
 		__atomic_store_n(&mqnotify_exit[i], false, __ATOMIC_RELEASE);
 		snprintf(mq_notify_name[i], sizeof(mq_notify_name[i]),
 			"/%04d.msgq.notify%d", gettid(), i);
 		mqdes[i] = mq_open(mq_notify_name[i], O_CREAT | O_RDWR, 0666, &attr);
 		CHECK(mqdes[i] != (mqd_t)-1, errno,
-			"mq_open notify signal %s", mq_notify_name[i]);
+			"mq_open notify %s %s", label, mq_notify_name[i]);
 
-		evp.sigev_notify = SIGEV_SIGNAL;
-		evp.sigev_signo = SIGUSR1;
-		evp.sigev_value.sival_int = i; /* Arg. to func for idx. */
-
+		if (signal_mode) {
+			evp.sigev_notify = SIGEV_SIGNAL;
+			evp.sigev_signo = SIGUSR1;
+		}
+		evp.sigev_value.sival_int = i;
 		ret = mq_notify(mqdes[i], &evp);
 		CHECK(ret == 0 || errno == EBUSY, errno,
-			"mq_notify signal %s ret=%d", mq_notify_name[i], ret);
+			"mq_notify %s %s ret=%d", label,
+			mq_notify_name[i], ret);
 
 		ret = mq_send(mqdes[i], (void *)mq_notify_name,
 			test_rand() % 256, test_rand() % (MQ_PRIO_MAX - 1));
-		CHECK(ret == 0, errno, "mq_send notify signal %s", mq_notify_name[i]);
+		CHECK(ret == 0, errno, "mq_send notify %s %s",
+			label, mq_notify_name[i]);
 
 		while (!__atomic_load_n(&mqnotify_exit[i], __ATOMIC_ACQUIRE) &&
-		       (++cnt < 40)) {
+		       (++cnt < wait_loops)) {
 			usleep(5000);
 			TDBG("wating tfunc_exit i=%d\n", i);
 		}
 		CHECK(__atomic_load_n(&mqnotify_exit[i], __ATOMIC_ACQUIRE),
-			ETIMEDOUT, "mq_notify signal callback %s", mq_notify_name[i]);
+			ETIMEDOUT, "mq_notify %s callback %s",
+			label, mq_notify_name[i]);
 		ret = test_close_mq_fd(&mqdes[i]);
-		CHECK(ret >= 0, errno, "mq_close notify signal %s", mq_notify_name[i]);
+		CHECK(ret >= 0, errno, "mq_close notify %s %s",
+			label, mq_notify_name[i]);
 		test_mq_unlink(mq_notify_name[i]);
 		cnt = 0;
 	}
 
 out:
-	if (i >= NOTIFY_TEST_ROUND/2 && i < NOTIFY_TEST_ROUND &&
-	    mqdes[i] != -1) {
+	if (i >= first && i < last && mqdes[i] != -1) {
 		test_close_mq_fd(&mqdes[i]);
 		test_mq_unlink(mq_notify_name[i]);
 	}
 	return TEST_END();
+}
+
+/*
+ * mq_notify_thread: Test mq_notify with SIGEV_THREAD
+ */
+int mq_notify_thread(void)
+{
+	return mq_notify_run("mq_notify_thread", false);
+}
+
+/*
+ * mq_notify_signal: Test mq_notify with SIGEV_SIGNAL
+ */
+int mq_notify_signal(void)
+{
+	return mq_notify_run("mq_notify_signal", true);
 }
 
 /*
@@ -617,52 +590,6 @@ out:
 	TEST_END();
 }
 
-/*
- * mq_priority_order_test: verify messages with different
- * priorities are received in priority order (highest first).
- */
-void mq_priority_order_test(void)
-{
-	int ret = -1;
-	mqd_t q = (mqd_t)-1;
-	char name[64] = {0};
-	struct mq_attr a = {0};
-	char buf[16] = {0};
-	unsigned int prio = 0;
-
-	TEST_START("mq_priority_order_test");
-
-	snprintf(name, sizeof(name), "/%04d.prioq.%d",
-		gettid(), test_rand());
-	test_mq_unlink(name);
-	a.mq_maxmsg = 8;
-	a.mq_msgsize = sizeof(buf);
-	q = mq_open(name, O_CREAT | O_RDWR, 0666, &a);
-	CHECK(q != (mqd_t)-1, errno);
-
-	ret = mq_send(q, "L", 2, 1);
-	CHECK(ret == 0, errno);
-	ret = mq_send(q, "H", 2, 3);
-	CHECK(ret == 0, errno);
-
-	memset(buf, 0, sizeof(buf));
-	ret = mq_receive(q, buf, sizeof(buf), &prio);
-	CHECK(ret == 2, errno);
-	CHECK(prio == 3, EBADMSG);
-	CHECK(buf[0] == 'H', EBADMSG);
-
-	memset(buf, 0, sizeof(buf));
-	ret = mq_receive(q, buf, sizeof(buf), &prio);
-	CHECK(ret == 2, errno);
-	CHECK(prio == 1, EBADMSG);
-	CHECK(buf[0] == 'L', EBADMSG);
-
-out:
-	test_close_mq_fd(&q);
-	test_mq_unlink(name);
-	TEST_END();
-}
-
 static void mq_oneshot_cb(union sigval)
 {
 	__atomic_add_fetch(&mq_oneshot_cnt, 1, __ATOMIC_ACQUIRE);
@@ -674,78 +601,11 @@ static void mq_oneshot_sig(int, siginfo_t *, void *)
 }
 
 /*
- * mq_notify_oneshot_thread_test: verify mq_notify is
- * oneshot -- only one notification fires, then must be
- * re-registered. Uses thread-based notification.
+ * mq_notify_oneshot_run: verify mq_notify is oneshot -- only one
+ * notification fires, then must be re-registered. signo == 0 uses
+ * SIGEV_THREAD, otherwise SIGEV_SIGNAL with that signal.
  */
-void mq_notify_oneshot_thread_test(void)
-{
-	int ret = -1, cnt = 0;
-	mqd_t q = (mqd_t)-1;
-	char name[64] = {0}, buf[16] = {0};
-	struct mq_attr a = {0};
-	struct sigevent sev = {0};
-	unsigned int prio = 0;
-
-	TEST_START("mq_notify_oneshot_thread");
-
-	snprintf(name, sizeof(name), "/%04d.oneshot.%d%x",
-			gettid(), test_rand(), test_rand());
-	test_mq_unlink(name);
-
-	a.mq_maxmsg = 8;
-	a.mq_msgsize = sizeof(buf);
-	q = mq_open(name, O_CREAT | O_RDWR, 0666, &a);
-	CHECK(q != (mqd_t)-1, errno);
-
-	__atomic_store_n(&mq_oneshot_cnt, 0, __ATOMIC_RELEASE);
-	sev.sigev_notify = SIGEV_THREAD;
-	sev.sigev_notify_function = mq_oneshot_cb;
-	sev.sigev_notify_attributes = NULL;
-	sev.sigev_value.sival_int = 0;
-	ret = mq_notify(q, &sev);
-	CHECK(ret == 0, errno);
-	ret = mq_send(q, "1", 2, 1);
-	CHECK(ret == 0, errno);
-	while ((__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) != 1) && (++cnt < 400))
-		usleep(20000);
-	CHECK(__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) == 1, ETIMEDOUT);
-
-	ret = mq_receive(q, buf, sizeof(buf), &prio);
-	CHECK(ret >= 0, errno);
-
-	ret = mq_send(q, "2", 2, 1);
-	CHECK(ret == 0, errno);
-	usleep(300000);
-	CHECK(__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) == 1, EBADMSG);
-
-	ret = mq_receive(q, buf, sizeof(buf), &prio);
-	CHECK(ret >= 0, errno);
-
-	ret = mq_notify(q, &sev);
-	CHECK(ret == 0, errno);
-
-	ret = mq_send(q, "3", 2, 1);
-	CHECK(ret == 0, errno);
-	cnt = 0;
-	while (__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) != 2 && (++cnt < 400))
-		usleep(20000);
-	CHECK(__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) == 2, ETIMEDOUT);
-
-	ret = mq_receive(q, buf, sizeof(buf), &prio);
-	CHECK(ret >= 0, errno);
-
-out:
-	test_close_mq_fd(&q);
-	test_mq_unlink(name);
-	TEST_END();
-}
-
-/*
- * mq_notify_oneshot_signal_test: same as thread variant
- * but uses signal-based notification (SIGEV_SIGNAL).
- */
-void mq_notify_oneshot_signal_test(void)
+static void mq_notify_oneshot_run(const char *tname, int signo)
 {
 	int ret = -1, cnt = 0;
 	mqd_t q = (mqd_t)-1;
@@ -753,22 +613,33 @@ void mq_notify_oneshot_signal_test(void)
 	struct mq_attr a = {0};
 	struct sigevent sev = {0};
 	struct sigaction sa = {0}, oldsa = {0};
-	int have_oldsa = 0;
+	int have_oldsa = 0, quiet_us = signo ? 30000 : 300000;
 	unsigned int prio = 0;
 	sigset_t set;
 
-	TEST_START("mq_notify_oneshot_signal");
+	TEST_START(tname);
 
-	sigemptyset(&set);
-	sigaddset(&set, SIGUSR2);
-	pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+	if (signo) {
+		sigemptyset(&set);
+		sigaddset(&set, signo);
+		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 
-	sa.sa_flags = SA_SIGINFO;
-	sa.sa_sigaction = mq_oneshot_sig;
-	sigemptyset(&sa.sa_mask);
-	ret = sigaction(SIGUSR2, &sa, &oldsa);
-	CHECK(ret >= 0, errno);
-	have_oldsa = 1;
+		sa.sa_flags = SA_SIGINFO;
+		sa.sa_sigaction = mq_oneshot_sig;
+		sigemptyset(&sa.sa_mask);
+		ret = sigaction(signo, &sa, &oldsa);
+		CHECK(ret >= 0, errno);
+		have_oldsa = 1;
+
+		sev.sigev_notify = SIGEV_SIGNAL;
+		sev.sigev_signo = signo;
+		sev.sigev_value.sival_int = 0;
+	} else {
+		sev.sigev_notify = SIGEV_THREAD;
+		sev.sigev_notify_function = mq_oneshot_cb;
+		sev.sigev_notify_attributes = NULL;
+		sev.sigev_value.sival_int = 0;
+	}
 
 	snprintf(name, sizeof(name), "/%04d.oneshot.%d%x",
 			gettid(), test_rand(), test_rand());
@@ -780,9 +651,6 @@ void mq_notify_oneshot_signal_test(void)
 	CHECK(q != (mqd_t)-1, errno);
 
 	__atomic_store_n(&mq_oneshot_cnt, 0, __ATOMIC_RELEASE);
-	sev.sigev_notify = SIGEV_SIGNAL;
-	sev.sigev_signo = SIGUSR2;
-	sev.sigev_value.sival_int = 0;
 	ret = mq_notify(q, &sev);
 	CHECK(ret == 0, errno);
 
@@ -797,7 +665,7 @@ void mq_notify_oneshot_signal_test(void)
 
 	ret = mq_send(q, "2", 2, 1);
 	CHECK(ret == 0, errno);
-	usleep(30000);
+	usleep(quiet_us);
 	CHECK(__atomic_load_n(&mq_oneshot_cnt, __ATOMIC_ACQUIRE) == 1, EBADMSG);
 
 	ret = mq_receive(q, buf, sizeof(buf), &prio);
@@ -819,8 +687,24 @@ out:
 	test_close_mq_fd(&q);
 	test_mq_unlink(name);
 	if (have_oldsa)
-		sigaction(SIGUSR2, &oldsa, NULL);
+		sigaction(signo, &oldsa, NULL);
 	TEST_END();
+}
+
+/*
+ * mq_notify_oneshot_thread_test: thread-based notification.
+ */
+void mq_notify_oneshot_thread_test(void)
+{
+	mq_notify_oneshot_run("mq_notify_oneshot_thread", 0);
+}
+
+/*
+ * mq_notify_oneshot_signal_test: signal-based notification.
+ */
+void mq_notify_oneshot_signal_test(void)
+{
+	mq_notify_oneshot_run("mq_notify_oneshot_signal", SIGUSR2);
 }
 
 /*
@@ -899,12 +783,16 @@ void mq_timed_edges_test(void)
 	ret = mq_timedreceive(mq, buf, sizeof(buf), &prio, &ts);
 	CHECK(ret > 0, errno, "recv #1");
 	CHECK(prio == 2, EBADMSG, "prio #1=%u", prio);
+	CHECK(buf[0] == 'B', EBADMSG, "recv #1 data=0x%02x",
+		(unsigned char)buf[0]);
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 	test_timespec_add_ms(&ts, 200);
 	ret = mq_timedreceive(mq, buf, sizeof(buf), &prio, &ts);
 	CHECK(ret > 0, errno, "recv #2");
 	CHECK(prio == 1, EBADMSG, "prio #2=%u", prio);
+	CHECK(buf[0] == 'A', EBADMSG, "recv #2 data=0x%02x",
+		(unsigned char)buf[0]);
 
 	/* verify curmsgs back to 0 */
 	ret = mq_getattr(mq, &cur);

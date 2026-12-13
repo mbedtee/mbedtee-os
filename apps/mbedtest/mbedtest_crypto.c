@@ -2061,6 +2061,35 @@ out:
 	TEST_END();
 }
 
+static int gcm_kat_check(const uint8_t *key, int keybits,
+			 const uint8_t *iv, const uint8_t *aad,
+			 const uint8_t *pt, size_t pt_len,
+			 const uint8_t *ct, const uint8_t *tag)
+{
+	struct mbedcrypto_aes_gcm_ctx gctx;
+	uint8_t out[64], out_tag[16];
+	int ret = 0;
+
+	mbedcrypto_aes_gcm_setkey(&gctx, key, keybits);
+	ret = mbedcrypto_aes_gcm_encrypt(&gctx, iv, 12, aad, 20, pt, pt_len,
+		out, out_tag, 16);
+	mbedcrypto_aes_gcm_cleanup(&gctx);
+	if (ret != 0)
+		return ret;
+	if (memcmp(out, ct, pt_len) != 0 || memcmp(out_tag, tag, 16) != 0)
+		return -EBADMSG;
+
+	mbedcrypto_aes_gcm_setkey(&gctx, key, keybits);
+	ret = mbedcrypto_aes_gcm_decrypt(&gctx, iv, 12, aad, 20, ct, pt_len,
+		out, tag, 16);
+	mbedcrypto_aes_gcm_cleanup(&gctx);
+	if (ret != 0)
+		return ret;
+	if (memcmp(out, pt, pt_len) != 0)
+		return -EBADMSG;
+	return 0;
+}
+
 static void test_gcm(void)
 {
 	TEST_START("AES-GCM");
@@ -2068,7 +2097,6 @@ static void test_gcm(void)
 
 	/* NIST SP 800-38D Test Case 4: AES-128, 96-bit IV, 160-bit AAD, 480-bit PT */
 	uint8_t key[16], iv[12], aad[20], pt[64], ct[64], tag[16];
-	uint8_t out[64], dtag[16], decpt[64];
 	int t = 0;
 	size_t d = 0, i = 0, off = 0;
 
@@ -2085,20 +2113,8 @@ static void test_gcm(void)
 		"1ba30b396a0aac973d58e091", ct, 60);
 	hex2bin("5bc94fbc3221a5db94fae95ae7121a47", tag, 16);
 
-	/* One-shot encrypt */
-	mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
-	int ret = mbedcrypto_aes_gcm_encrypt(&gctx, iv, 12, aad, 20, pt, 60, out, dtag, 16);
+	int ret = gcm_kat_check(key, 128, iv, aad, pt, 60, ct, tag);
 	CHECK(ret == 0, ret);
-	CHECK(memcmp(out, ct, 60) == 0, EBADMSG);
-	CHECK(memcmp(dtag, tag, 16) == 0, EBADMSG);
-	mbedcrypto_aes_gcm_cleanup(&gctx);
-
-	/* One-shot decrypt */
-	mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
-	ret = mbedcrypto_aes_gcm_decrypt(&gctx, iv, 12, aad, 20, ct, 60, decpt, tag, 16);
-	CHECK(ret == 0, ret);
-	CHECK(memcmp(decpt, pt, 60) == 0, EBADMSG);
-	mbedcrypto_aes_gcm_cleanup(&gctx);
 
 	/* In-place encrypt then decrypt */
 	{
@@ -2181,67 +2197,33 @@ static void test_gcm(void)
 
 	/* NIST SP 800-38D Test Case 16: AES-256, 96-bit IV, 160-bit AAD, 480-bit PT */
 	{
-		uint8_t k256[32], iv256[12], aad256[20], pt256[60], ct256[60], tag256[16];
-		uint8_t enc_out[60], enc_tag[16], dec_out[60];
+		uint8_t k256[32], ct256[60], tag256[16];
 
 		hex2bin("feffe9928665731c6d6a8f9467308308"
 			"feffe9928665731c6d6a8f9467308308", k256, 32);
-		hex2bin("cafebabefacedbaddecaf888", iv256, 12);
-		hex2bin("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad256, 20);
-		hex2bin("d9313225f88406e5a55909c5aff5269a"
-			"86a7a9531534f7da2e4c303d8a318a72"
-			"1c3c0c95956809532fcf0e2449a6b525"
-			"b16aedf5aa0de657ba637b39", pt256, 60);
 		hex2bin("522dc1f099567d07f47f37a32a84427d"
 			"643a8cdcbfe5c0c97598a2bd2555d1aa"
 			"8cb08e48590dbb3da7b08b1056828838"
 			"c5f61e6393ba7a0abcc9f662", ct256, 60);
 		hex2bin("76fc6ece0f4e1768cddf8853bb2d551b", tag256, 16);
 
-		mbedcrypto_aes_gcm_setkey(&gctx, k256, 256);
-		ret = mbedcrypto_aes_gcm_encrypt(&gctx, iv256, 12, aad256, 20, pt256, 60, enc_out, enc_tag, 16);
+		ret = gcm_kat_check(k256, 256, iv, aad, pt, 60, ct256, tag256);
 		CHECK(ret == 0, ret);
-		CHECK(memcmp(enc_out, ct256, 60) == 0, EBADMSG);
-		CHECK(memcmp(enc_tag, tag256, 16) == 0, EBADMSG);
-		mbedcrypto_aes_gcm_cleanup(&gctx);
-
-		mbedcrypto_aes_gcm_setkey(&gctx, k256, 256);
-		ret = mbedcrypto_aes_gcm_decrypt(&gctx, iv256, 12, aad256, 20, ct256, 60, dec_out, tag256, 16);
-		CHECK(ret == 0, ret);
-		CHECK(memcmp(dec_out, pt256, 60) == 0, EBADMSG);
-		mbedcrypto_aes_gcm_cleanup(&gctx);
 	}
 
 	/* AES-192 GCM KAT (NIST SP 800-38D Test Case 8) */
 	{
-		uint8_t k192[24], iv192[12], aad192[20], pt192[60];
-		uint8_t ct192[60], tag192[16], enc_out[60], enc_tag[16], dec_out[60];
+		uint8_t k192[24], ct192[60], tag192[16];
 
 		hex2bin("feffe9928665731c6d6a8f9467308308feffe9928665731c", k192, 24);
-		hex2bin("cafebabefacedbaddecaf888", iv192, 12);
-		hex2bin("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad192, 20);
-		hex2bin("d9313225f88406e5a55909c5aff5269a"
-			"86a7a9531534f7da2e4c303d8a318a72"
-			"1c3c0c95956809532fcf0e2449a6b525"
-			"b16aedf5aa0de657ba637b39", pt192, 60);
 		hex2bin("3980ca0b3c00e841eb06fac4872a2757"
 			"859e1ceaa6efd984628593b40ca1e19c"
 			"7d773d00c144c525ac619d18c84a3f47"
 			"18e2448b2fe324d9ccda2710", ct192, 60);
 		hex2bin("2519498e80f1478f37ba55bd6d27618c", tag192, 16);
 
-		mbedcrypto_aes_gcm_setkey(&gctx, k192, 192);
-		ret = mbedcrypto_aes_gcm_encrypt(&gctx, iv192, 12, aad192, 20, pt192, 60, enc_out, enc_tag, 16);
+		ret = gcm_kat_check(k192, 192, iv, aad, pt, 60, ct192, tag192);
 		CHECK(ret == 0, ret);
-		CHECK(memcmp(enc_out, ct192, 60) == 0, EBADMSG);
-		CHECK(memcmp(enc_tag, tag192, 16) == 0, EBADMSG);
-		mbedcrypto_aes_gcm_cleanup(&gctx);
-
-		mbedcrypto_aes_gcm_setkey(&gctx, k192, 192);
-		ret = mbedcrypto_aes_gcm_decrypt(&gctx, iv192, 12, aad192, 20, ct192, 60, dec_out, tag192, 16);
-		CHECK(ret == 0, ret);
-		CHECK(memcmp(dec_out, pt192, 60) == 0, EBADMSG);
-		mbedcrypto_aes_gcm_cleanup(&gctx);
 	}
 
 	/* --- Extended coverage (merged from test_gcm_ext) --- */
@@ -2463,30 +2445,14 @@ static void test_gcm(void)
 	/* In-place multi-part GCM encrypt/decrypt */
 	{
 		struct mbedcrypto_aes_gcm_ctx gctx;
-		uint8_t gk[16], giv[12], gaad[20], gpt[60];
-		uint8_t gct_ref[60], gtag_ref[16];
-
-		hex2bin("feffe9928665731c6d6a8f9467308308", gk, 16);
-		hex2bin("cafebabefacedbaddecaf888", giv, 12);
-		hex2bin("feedfacedeadbeeffeedfacedeadbeefabaddad2", gaad, 20);
-		hex2bin("d9313225f88406e5a55909c5aff5269a"
-			"86a7a9531534f7da2e4c303d8a318a72"
-			"1c3c0c95956809532fcf0e2449a6b525"
-			"b16aedf5aa0de657ba637b39", gpt, 60);
-
-		/* Reference */
-		mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-		mbedcrypto_aes_gcm_encrypt(&gctx, giv, 12, gaad, 20, gpt, 60,
-				gct_ref, gtag_ref, 16);
-		mbedcrypto_aes_gcm_cleanup(&gctx);
 
 		/* In-place 16-byte chunk encrypt */
 		{
 			uint8_t buf[60], tg[16];
-			memcpy(buf, gpt, 60);
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			memcpy(buf, pt, 60);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			size_t total = 0;
 			for (off = 0; off < 60; off += 16) {
 				size_t chunk = (off + 16 <= 60) ? 16 : (60 - off);
@@ -2496,14 +2462,14 @@ static void test_gcm(void)
 				total += o;
 			}
 			mbedcrypto_aes_gcm_final(&gctx, tg, 16);
-			CHECK(memcmp(buf, gct_ref, 60) == 0
-					&& memcmp(tg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, ct, 60) == 0
+					&& memcmp(tg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 
 			/* In-place 16-byte chunk decrypt */
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			total = 0;
 			for (off = 0; off < 60; off += 16) {
 				size_t chunk = (off + 16 <= 60) ? 16 : (60 - off);
@@ -2514,18 +2480,18 @@ static void test_gcm(void)
 			}
 			uint8_t dtg[16];
 			mbedcrypto_aes_gcm_final(&gctx, dtg, 16);
-			CHECK(memcmp(buf, gpt, 60) == 0
-					&& memcmp(dtg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, pt, 60) == 0
+					&& memcmp(dtg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 		}
 
 		/* In-place byte-by-byte encrypt+decrypt */
 		{
 			uint8_t buf[60], tg[16];
-			memcpy(buf, gpt, 60);
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			memcpy(buf, pt, 60);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			size_t total = 0;
 			for (i = 0; i < 60; i++) {
 				size_t o;
@@ -2534,13 +2500,13 @@ static void test_gcm(void)
 				total += o;
 			}
 			mbedcrypto_aes_gcm_final(&gctx, tg, 16);
-			CHECK(memcmp(buf, gct_ref, 60) == 0
-					&& memcmp(tg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, ct, 60) == 0
+					&& memcmp(tg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			total = 0;
 			for (i = 0; i < 60; i++) {
 				size_t o;
@@ -2550,8 +2516,8 @@ static void test_gcm(void)
 			}
 			uint8_t dtg[16];
 			mbedcrypto_aes_gcm_final(&gctx, dtg, 16);
-			CHECK(memcmp(buf, gpt, 60) == 0
-					&& memcmp(dtg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, pt, 60) == 0
+					&& memcmp(dtg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 		}
 
@@ -2559,10 +2525,10 @@ static void test_gcm(void)
 		{
 			uint8_t buf[60], tg[16];
 			size_t chunks[] = { 3, 7, 13, 5, 4, 16, 12 };
-			memcpy(buf, gpt, 60);
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			memcpy(buf, pt, 60);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_ENCRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			size_t off = 0, total = 0;
 			for (i = 0; i < 7; i++) {
 				size_t o;
@@ -2571,13 +2537,13 @@ static void test_gcm(void)
 				off += chunks[i]; total += o;
 			}
 			mbedcrypto_aes_gcm_final(&gctx, tg, 16);
-			CHECK(memcmp(buf, gct_ref, 60) == 0
-					&& memcmp(tg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, ct, 60) == 0
+					&& memcmp(tg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 
-			mbedcrypto_aes_gcm_setkey(&gctx, gk, 128);
-			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, giv, 12);
-			mbedcrypto_aes_gcm_update_aad(&gctx, gaad, 20);
+			mbedcrypto_aes_gcm_setkey(&gctx, key, 128);
+			mbedcrypto_aes_gcm_start(&gctx, MBEDCRYPTO_AES_DECRYPT, iv, 12);
+			mbedcrypto_aes_gcm_update_aad(&gctx, aad, 20);
 			off = 0; total = 0;
 			for (i = 0; i < 7; i++) {
 				size_t o;
@@ -2587,8 +2553,8 @@ static void test_gcm(void)
 			}
 			uint8_t dtg[16];
 			mbedcrypto_aes_gcm_final(&gctx, dtg, 16);
-			CHECK(memcmp(buf, gpt, 60) == 0
-					&& memcmp(dtg, gtag_ref, 16) == 0, EBADMSG);
+			CHECK(memcmp(buf, pt, 60) == 0
+					&& memcmp(dtg, tag, 16) == 0, EBADMSG);
 			mbedcrypto_aes_gcm_cleanup(&gctx);
 		}
 	}
@@ -2681,6 +2647,47 @@ out:
 	TEST_END();
 }
 
+static int ccm_kat_check(const uint8_t *key, int keybits,
+			 const uint8_t *nonce, size_t nlen,
+			 const uint8_t *aad, size_t alen,
+			 const uint8_t *pt, size_t plen,
+			 const char *ct_hex, const char *tag_hex,
+			 size_t tlen)
+{
+	struct mbedcrypto_aes_ccm_ctx cctx;
+	uint8_t out[48], tag[16], dec[48];
+	size_t olen = 0;
+	int ret = 0;
+
+	mbedcrypto_aes_ccm_setkey(&cctx, key, keybits);
+	mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce, nlen);
+	mbedcrypto_aes_ccm_set_len(&cctx, alen, plen, tlen);
+	if (alen != 0)
+		mbedcrypto_aes_ccm_update_aad(&cctx, aad, alen);
+	mbedcrypto_aes_ccm_update(&cctx, pt, plen, out, &olen);
+	ret = mbedcrypto_aes_ccm_final(&cctx, tag, tlen);
+	mbedcrypto_aes_ccm_cleanup(&cctx);
+	if (ret != 0)
+		return ret;
+	if (hexcmp(out, ct_hex, plen) != 0 ||
+	    hexcmp(tag, tag_hex, tlen) != 0)
+		return -EBADMSG;
+
+	mbedcrypto_aes_ccm_setkey(&cctx, key, keybits);
+	mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce, nlen);
+	mbedcrypto_aes_ccm_set_len(&cctx, alen, plen, tlen);
+	if (alen != 0)
+		mbedcrypto_aes_ccm_update_aad(&cctx, aad, alen);
+	mbedcrypto_aes_ccm_update(&cctx, out, plen, dec, &olen);
+	ret = mbedcrypto_aes_ccm_final(&cctx, tag, tlen);
+	mbedcrypto_aes_ccm_cleanup(&cctx);
+	if (ret != 0)
+		return ret;
+	if (memcmp(dec, pt, plen) != 0)
+		return -EBADMSG;
+	return 0;
+}
+
 static void test_ccm(void)
 {
 	TEST_START("AES-CCM");
@@ -2738,30 +2745,16 @@ static void test_ccm(void)
 	{
 		uint8_t nonce[8] = {1,2,3,4,5,6,7,8};
 		uint8_t aad[16] = {0xaa, 0xbb, 0xcc};
-		uint8_t pt_data[24], ct_data[24], dec_data[24], tag_buf[8];
-		size_t olen;
+		uint8_t pt_data[24];
+		int ret = 0;
+
 		for (i = 0; i < 24; i++)
 			pt_data[i] = i;
 
-		mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce, 8);
-		mbedcrypto_aes_ccm_set_len(&cctx, 3, 24, 8);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad, 3);
-		mbedcrypto_aes_ccm_update(&cctx, pt_data, 24, ct_data, &olen);
-		mbedcrypto_aes_ccm_final(&cctx, tag_buf, 8);
-		/* KAT: verify against OpenSSL 3.0.13 reference */
-		CHECK(hexcmp(ct_data, "4e3e13081da81f855e3cd86d572cbbdac52a880b49d7a6c5", 24) == 0, EBADMSG);
-		CHECK(hexcmp(tag_buf, "6ed59701d77b8135", 8) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
-
-		mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce, 8);
-		mbedcrypto_aes_ccm_set_len(&cctx, 3, 24, 8);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad, 3);
-		mbedcrypto_aes_ccm_update(&cctx, ct_data, 24, dec_data, &olen);
-		int ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 8);
-		CHECK(ret == 0 && memcmp(dec_data, pt_data, 24) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
+		ret = ccm_kat_check(key, 128, nonce, 8, aad, 3, pt_data, 24,
+			"4e3e13081da81f855e3cd86d572cbbdac52a880b49d7a6c5",
+			"6ed59701d77b8135", 8);
+		CHECK(ret == 0, ret);
 	}
 
 	/* CCM with different data lengths */
@@ -2803,180 +2796,105 @@ static void test_ccm(void)
 		}
 	}
 
-	/* AES-256 CCM KAT (RFC 3610 style, key from NIST CAVP AES-256-CCM) */
+	/* AES-256/192 CCM KATs (NIST CAVP AES-CCM, Alen=8, Plen=24, Nlen=7, Tlen=4) */
 	{
-		uint8_t k256[32], nonce[7], aad_buf[8], pt_data[24], ct_data[24], tag_buf[4];
-		uint8_t enc_ct[24], enc_tag[4], dec_pt[24];
-		size_t olen;
+		static const struct {
+			const char *key;
+			int keybits;
+			const char *nonce;
+			const char *aad;
+			const char *pt;
+			const char *ct;
+			const char *tag;
+		} kats[] = {
+			{ "eda32f751456e33195f1f499cf2dc7c97ea127b6d488f211ccc5126fbb24afa6",
+			  256,
+			  "a544218dadd3c1",
+			  "d3d5424e20fbec43",
+			  "4bbb61e0409802d003630e027a204e09862c3d5b40db2ba6",
+			  "ab14fe5307729ea950578293ba5b620e2a3a1b3079935c71",
+			  "b3d1fca2" },
+			{ "ceb009aea4454451feadf0e6b36f45555dd04723baa448e8",
+			  192,
+			  "764043c49460b7",
+			  "6e80dd7f1badf3a1",
+			  "c0ff898b2016816e09e02484c4c4e22dce26217f4c7c0b0e",
+			  "8222c1f01013726568819b391684ed1b8850973a0264a3e3",
+			  "6af9902a" },
+		};
+		uint8_t kbuf[32], nonce[7], aad_buf[8], pt_data[24];
+		int k = 0;
 
-		hex2bin("eda32f751456e33195f1f499cf2dc7c97ea127b6d488f211ccc5126fbb24afa6", k256, 32);
-		hex2bin("a544218dadd3c1", nonce, 7);
-		hex2bin("d3d5424e20fbec43", aad_buf, 8);
-		hex2bin("4bbb61e0409802d003630e027a204e09862c3d5b40db2ba6", pt_data, 24);
-		hex2bin("ab14fe5307729ea950578293ba5b620e2a3a1b3079935c71", ct_data, 24);
-		hex2bin("b3d1fca2", tag_buf, 4);
+		for (k = 0; k < 2; k++) {
+			int ret = 0;
 
-		mbedcrypto_aes_ccm_setkey(&cctx, k256, 256);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce, 7);
-		mbedcrypto_aes_ccm_set_len(&cctx, 8, 24, 4);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad_buf, 8);
-		mbedcrypto_aes_ccm_update(&cctx, pt_data, 24, enc_ct, &olen);
-		int r = mbedcrypto_aes_ccm_final(&cctx, enc_tag, 4);
-		CHECK(r == 0, EBADMSG);
-		CHECK(memcmp(enc_ct, ct_data, 24) == 0, EBADMSG);
-		CHECK(memcmp(enc_tag, tag_buf, 4) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
-
-		mbedcrypto_aes_ccm_setkey(&cctx, k256, 256);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce, 7);
-		mbedcrypto_aes_ccm_set_len(&cctx, 8, 24, 4);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad_buf, 8);
-		mbedcrypto_aes_ccm_update(&cctx, ct_data, 24, dec_pt, &olen);
-		r = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 4);
-		CHECK(r == 0, EBADMSG);
-		CHECK(memcmp(dec_pt, pt_data, 24) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
-	}
-
-	/* AES-192 CCM KAT (NIST CAVP AES-192-CCM, Alen=8, Plen=24, Nlen=7, Tlen=4) */
-	{
-		uint8_t k192[24], nonce[7], aad_buf[8], pt_data[24], ct_data[24], tag_buf[4];
-		uint8_t enc_ct[24], enc_tag[4], dec_pt[24];
-		size_t olen;
-
-		hex2bin("ceb009aea4454451feadf0e6b36f45555dd04723baa448e8", k192, 24);
-		hex2bin("764043c49460b7", nonce, 7);
-		hex2bin("6e80dd7f1badf3a1", aad_buf, 8);
-		hex2bin("c0ff898b2016816e09e02484c4c4e22dce26217f4c7c0b0e", pt_data, 24);
-		hex2bin("8222c1f01013726568819b391684ed1b8850973a0264a3e3", ct_data, 24);
-		hex2bin("6af9902a", tag_buf, 4);
-
-		mbedcrypto_aes_ccm_setkey(&cctx, k192, 192);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce, 7);
-		mbedcrypto_aes_ccm_set_len(&cctx, 8, 24, 4);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad_buf, 8);
-		mbedcrypto_aes_ccm_update(&cctx, pt_data, 24, enc_ct, &olen);
-		int r = mbedcrypto_aes_ccm_final(&cctx, enc_tag, 4);
-		CHECK(r == 0, EBADMSG);
-		CHECK(memcmp(enc_ct, ct_data, 24) == 0, EBADMSG);
-		CHECK(memcmp(enc_tag, tag_buf, 4) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
-
-		mbedcrypto_aes_ccm_setkey(&cctx, k192, 192);
-		mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce, 7);
-		mbedcrypto_aes_ccm_set_len(&cctx, 8, 24, 4);
-		mbedcrypto_aes_ccm_update_aad(&cctx, aad_buf, 8);
-		mbedcrypto_aes_ccm_update(&cctx, ct_data, 24, dec_pt, &olen);
-		r = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 4);
-		CHECK(r == 0, EBADMSG);
-		CHECK(memcmp(dec_pt, pt_data, 24) == 0, EBADMSG);
-		mbedcrypto_aes_ccm_cleanup(&cctx);
+			hex2bin(kats[k].key, kbuf, kats[k].keybits / 8);
+			hex2bin(kats[k].nonce, nonce, 7);
+			hex2bin(kats[k].aad, aad_buf, 8);
+			hex2bin(kats[k].pt, pt_data, 24);
+			ret = ccm_kat_check(kbuf, kats[k].keybits,
+				nonce, 7, aad_buf, 8, pt_data, 24,
+				kats[k].ct, kats[k].tag, 4);
+			CHECK(ret == 0, ret);
+		}
 	}
 
 	/* --- Extended coverage (merged from test_ccm_ext) --- */
 	{
-		struct mbedcrypto_aes_ccm_ctx cctx;
 		uint8_t key[16];
+		int ret = 0;
+
 		for (i = 0; i < 16; i++)
 			key[i] = i;
 
 		/* CCM with 7-byte nonce (minimum) and 4-byte tag (minimum) */
 		{
-			uint8_t nonce7[7];
-			uint8_t pt[16], ct_buf[16], dec_buf[16], tag_buf[4];
-			size_t olen;
-			int ret = 0;
+			uint8_t nonce7[7], pt[16];
 
 			nonce7[0] = 0x10;
 			memset(nonce7 + 1, 0, 6);
 			memset(pt, 0, sizeof(pt));
-			mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-			mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce7, 7);
-			mbedcrypto_aes_ccm_set_len(&cctx, 0, 16, 4);
-			mbedcrypto_aes_ccm_update(&cctx, pt, 16, ct_buf, &olen);
-			ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 4);
+			ret = ccm_kat_check(key, 128, nonce7, 7, NULL, 0, pt, 16,
+				"c6ebc153d81ba4df36158520ed0b9bc8",
+				"9ec59747", 4);
 			CHECK(ret == 0, ret);
-			/* KAT: verify against OpenSSL 3.0.13 reference */
-			CHECK(hexcmp(ct_buf, "c6ebc153d81ba4df36158520ed0b9bc8", 16) == 0, EBADMSG);
-			CHECK(hexcmp(tag_buf, "9ec59747", 4) == 0, EBADMSG);
-			mbedcrypto_aes_ccm_cleanup(&cctx);
-
-			mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-			mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce7, 7);
-			mbedcrypto_aes_ccm_set_len(&cctx, 0, 16, 4);
-			mbedcrypto_aes_ccm_update(&cctx, ct_buf, 16, dec_buf, &olen);
-			ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 4);
-			CHECK(ret == 0 && memcmp(dec_buf, pt, 16) == 0, EBADMSG);
-			mbedcrypto_aes_ccm_cleanup(&cctx);
 		}
 
 		/* CCM with 13-byte nonce and 16-byte tag */
 		{
-			uint8_t nonce13[13];
+			uint8_t nonce13[13], pt[32];
+
 			for (i = 0; i < 13; i++)
 				nonce13[i] = i + 0x20;
-			uint8_t pt[32], ct_buf[32], dec_buf[32], tag_buf[16];
-			size_t olen;
 			for (i = 0; i < 32; i++)
 				pt[i] = i ^ 0xBB;
 
-			mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-			mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce13, 13);
-			mbedcrypto_aes_ccm_set_len(&cctx, 0, 32, 16);
-			mbedcrypto_aes_ccm_update(&cctx, pt, 32, ct_buf, &olen);
-			int ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 16);
+			ret = ccm_kat_check(key, 128, nonce13, 13, NULL, 0, pt, 32,
+				"d10f2b7e84cc13dd81076dc6e391afd7b7412703d9e0cc3b796a39086aea3300",
+				"748fea33f452918915f479eea5f12c44", 16);
 			CHECK(ret == 0, ret);
-			/* KAT: verify against OpenSSL 3.0.13 reference */
-			CHECK(hexcmp(ct_buf, "d10f2b7e84cc13dd81076dc6e391afd7b7412703d9e0cc3b796a39086aea3300", 32) == 0, EBADMSG);
-			CHECK(hexcmp(tag_buf, "748fea33f452918915f479eea5f12c44", 16) == 0, EBADMSG);
-			mbedcrypto_aes_ccm_cleanup(&cctx);
-
-			mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-			mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce13, 13);
-			mbedcrypto_aes_ccm_set_len(&cctx, 0, 32, 16);
-			mbedcrypto_aes_ccm_update(&cctx, ct_buf, 32, dec_buf, &olen);
-			ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, 16);
-			CHECK(ret == 0 && memcmp(dec_buf, pt, 32) == 0, EBADMSG);
-			mbedcrypto_aes_ccm_cleanup(&cctx);
 		}
 
 		/* CCM with AAD and various tag sizes */
 		{
 			uint8_t nonce[10] = {1,2,3,4,5,6,7,8,9,10};
 			uint8_t aad[12] = "authdata!!!";
-			uint8_t pt[20], ct_buf[20], dec_buf[20];
+			uint8_t pt[20];
+			int tag_lens[] = { 6, 10, 14 };
+			const char *tag_hex[] = {
+				"0dc26b3f78c1",
+				"a2a3d05c024518715244",
+				"9c4efe99ced2979f4a4bd3181e71",
+			};
+
 			for (i = 0; i < 20; i++)
 				pt[i] = i;
-
-			int tag_lens[] = { 6, 10, 14 };
 			for (t = 0; t < 3; t++) {
-				uint8_t tag_buf[16];
-				size_t olen;
-
-				mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-				mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_ENCRYPT, nonce, 10);
-				mbedcrypto_aes_ccm_set_len(&cctx, 11, 20, tag_lens[t]);
-				mbedcrypto_aes_ccm_update_aad(&cctx, aad, 11);
-				mbedcrypto_aes_ccm_update(&cctx, pt, 20, ct_buf, &olen);
-				mbedcrypto_aes_ccm_final(&cctx, tag_buf, tag_lens[t]);
-				/* KAT: verify against OpenSSL 3.0.13 reference */
-				CHECK(hexcmp(ct_buf, "f4ea76ca3e5dd14ab8ba56ee5e86c4f956e9bbdd", 20) == 0, EBADMSG);
-				if (tag_lens[t] == 6)
-					CHECK(hexcmp(tag_buf, "0dc26b3f78c1", 6) == 0, EBADMSG);
-				else if (tag_lens[t] == 10)
-					CHECK(hexcmp(tag_buf, "a2a3d05c024518715244", 10) == 0, EBADMSG);
-				else if (tag_lens[t] == 14)
-					CHECK(hexcmp(tag_buf, "9c4efe99ced2979f4a4bd3181e71", 14) == 0, EBADMSG);
-				mbedcrypto_aes_ccm_cleanup(&cctx);
-
-				mbedcrypto_aes_ccm_setkey(&cctx, key, 128);
-				mbedcrypto_aes_ccm_start(&cctx, MBEDCRYPTO_AES_DECRYPT, nonce, 10);
-				mbedcrypto_aes_ccm_set_len(&cctx, 11, 20, tag_lens[t]);
-				mbedcrypto_aes_ccm_update_aad(&cctx, aad, 11);
-				mbedcrypto_aes_ccm_update(&cctx, ct_buf, 20, dec_buf, &olen);
-				int ret = mbedcrypto_aes_ccm_final(&cctx, tag_buf, tag_lens[t]);
-				CHECK(ret == 0 && memcmp(dec_buf, pt, 20) == 0, EBADMSG);
-				mbedcrypto_aes_ccm_cleanup(&cctx);
+				ret = ccm_kat_check(key, 128, nonce, 10, aad, 11,
+					pt, 20,
+					"f4ea76ca3e5dd14ab8ba56ee5e86c4f956e9bbdd",
+					tag_hex[t], tag_lens[t]);
+				CHECK(ret == 0, ret);
 			}
 		}
 	}
@@ -4988,36 +4906,19 @@ static void test_ecdsa(void)
 		mbedcrypto_ecdsa_cleanup(&ectx);
 	}
 
-	/* Additional curves: Brainpool */
-	{
-		struct mbedcrypto_ecdsa_ctx ectx;
-		mbedcrypto_ecdsa_init(&ectx);
-		struct mbedcrypto_ecp_keypair *kp = (struct mbedcrypto_ecp_keypair *)&ectx;
-		int ret = mbedcrypto_ecp_keygen(MBEDCRYPTO_ECP_DP_BP256R1, kp, test_rng, NULL);
-		CHECK(ret == 0, ret);
-
-		uint8_t hash[32] = {1,2,3}, sig[128];
-		size_t slen = sizeof(sig);
-		ret = mbedcrypto_ecdsa_sign_der(&ectx, 0, hash, 32,
-			sig, sizeof(sig), &slen, test_rng, NULL);
-		CHECK(ret == 0, ret);
-		ret = mbedcrypto_ecdsa_verify_der(&ectx, hash, 32, sig, slen);
-		CHECK(ret == 0, ret);
-		mbedcrypto_ecdsa_cleanup(&ectx);
-	}
-
 	/* --- Extended coverage (merged from test_ecdsa_ext) --- */
 	{
-		/* Test additional curves: SECP192R1, BP384R1, BP512R1 */
+		/* Test additional curves: SECP192R1, BP256R1, BP384R1, BP512R1 */
 		int curves[] = {
 			MBEDCRYPTO_ECP_DP_SECP192R1,
+			MBEDCRYPTO_ECP_DP_BP256R1,
 			MBEDCRYPTO_ECP_DP_BP384R1,
 			MBEDCRYPTO_ECP_DP_BP512R1,
 		};
-		size_t hlens[] = { 24, 48, 64 };
-		const char *names[] = { "P-192", "BP-384", "BP-512" };
+		size_t hlens[] = { 24, 32, 48, 64 };
+		const char *names[] = { "P-192", "BP-256", "BP-384", "BP-512" };
 
-		for (c = 0; c < 3; c++) {
+		for (c = 0; c < 4; c++) {
 			struct mbedcrypto_ecdsa_ctx ectx;
 			mbedcrypto_ecdsa_init(&ectx);
 			struct mbedcrypto_ecp_keypair *kp = (struct mbedcrypto_ecp_keypair *)&ectx;
@@ -6694,27 +6595,6 @@ static void test_ecp(void)
 		CHECK(ret == 0, ret);
 		CHECK(mbedcrypto_ecp_is_infinity(&R), EBADMSG);
 
-		mbedcrypto_ecp_point_cleanup(&R);
-		mbedcrypto_ecp_group_cleanup(&grp);
-
-		/* SECP192R1: basic mul/check */
-		mbedcrypto_ecp_group_init(&grp);
-		ret = mbedcrypto_ecp_load_group(&grp, MBEDCRYPTO_ECP_DP_SECP192R1);
-		CHECK(ret == 0, ret);
-		ret = mbedcrypto_ecp_validate_point(&grp, &grp.G);
-		CHECK(ret == 0, ret);
-
-		/* 1*G = G */
-		struct mbedcrypto_bignum one;
-		mbedcrypto_bn_init(&one);
-		mbedcrypto_bn_set_word(&one, 1);
-		mbedcrypto_ecp_point_init(&R);
-		ret = mbedcrypto_ecp_scalar_mul(&grp, &R, &one, &grp.G, test_rng, NULL);
-		CHECK(ret == 0, ret);
-		ret = mbedcrypto_ecp_validate_point(&grp, &R);
-		CHECK(ret == 0, ret);
-
-		mbedcrypto_bn_cleanup(&one);
 		mbedcrypto_ecp_point_cleanup(&R);
 		mbedcrypto_ecp_group_cleanup(&grp);
 
