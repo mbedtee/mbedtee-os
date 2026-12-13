@@ -1154,6 +1154,10 @@ static void test_aes_cts(void)
 
 	uint8_t key128[16], key192[24], key256[32];
 	size_t bi = 0, cs = 0, ds = 0, fi = 0, i = 0, k = 0, off = 0, t = 0;
+	static uint8_t pt_ref[32768];
+	static uint8_t ct_ref[32768];
+	static uint8_t work[32768];
+	static uint8_t fbuf[4096 + 32]; /* +32 for CTS partial flush */
 	hex2bin("2b7e151628aed2a6abf7158809cf4f3c", key128, 16);
 	hex2bin("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", key192, 24);
 	hex2bin("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", key256, 32);
@@ -1338,9 +1342,6 @@ static void test_aes_cts(void)
 		 * cipher_cts_buffered: partial blocks from a prior
 		 * update must not corrupt subsequent input.
 		 */
-		static uint8_t bigbuf[16384];
-		static uint8_t pt_ref[16384];
-		static uint8_t ct_ref[16384];
 		size_t data_sizes[] = { 1024, 16384 };
 		size_t chunk_sizes[] = { 17, 1024 };
 		uint8_t iv[16];
@@ -1355,10 +1356,10 @@ static void test_aes_cts(void)
 				pt_ref[i] = i * 37 + 17;
 
 			/* Reference: one-shot encrypt */
-			memcpy(bigbuf, pt_ref, dlen);
+			memcpy(work, pt_ref, dlen);
 			memset(iv, 0, 16);
 			cipher_multi(MBEDCRYPTO_CIPHER_AES_CTS, key256, 256, 0,
-				iv, 16, bigbuf, dlen, ct_ref, &olen, 0);
+				iv, 16, work, dlen, ct_ref, &olen, 0);
 
 			for (cs = 0; cs < sizeof(chunk_sizes)/sizeof(chunk_sizes[0]); cs++) {
 				size_t chunk = chunk_sizes[cs];
@@ -1366,22 +1367,22 @@ static void test_aes_cts(void)
 					continue;
 
 				/* Multi-call in-place encrypt */
-				memcpy(bigbuf, pt_ref, dlen);
+				memcpy(work, pt_ref, dlen);
 				memset(iv, 0, 16);
 				CHECK(cipher_multi(MBEDCRYPTO_CIPHER_AES_CTS,
 					key256, 256, 0, iv, 16,
-					bigbuf, dlen, bigbuf, &olen, chunk) == 0
+					work, dlen, work, &olen, chunk) == 0
 					&& olen == dlen
-					&& memcmp(bigbuf, ct_ref, dlen) == 0, EBADMSG);
+					&& memcmp(work, ct_ref, dlen) == 0, EBADMSG);
 
 				/* Multi-call in-place decrypt */
-				memcpy(bigbuf, ct_ref, dlen);
+				memcpy(work, ct_ref, dlen);
 				memset(iv, 0, 16);
 				CHECK(cipher_multi(MBEDCRYPTO_CIPHER_AES_CTS,
 					key256, 256, 1, iv, 16,
-					bigbuf, dlen, bigbuf, &olen, chunk) == 0
+					work, dlen, work, &olen, chunk) == 0
 					&& olen == dlen
-					&& memcmp(bigbuf, pt_ref, dlen) == 0, EBADMSG);
+					&& memcmp(work, pt_ref, dlen) == 0, EBADMSG);
 			}
 		}
 	}
@@ -1401,10 +1402,6 @@ static void test_aes_cts(void)
 	 * overlap condition is never true.
 	 */
 	{
-		static uint8_t pt_ref[32768];
-		static uint8_t ct_buf[32768];
-		static uint8_t dc_buf[32768];
-		static uint8_t fbuf[8192 + 32]; /* +32 for CTS partial flush */
 		uint8_t iv[16];
 		size_t file_sizes[] = {8193, 32768};
 		size_t buf_sizes[] = {4096};
@@ -1440,7 +1437,7 @@ static void test_aes_cts(void)
 				else
 					mbedcrypto_cipher_final(&ectx,
 						fbuf, rd, fbuf, &olen);
-				memcpy(ct_buf + opos, fbuf, olen);
+				memcpy(ct_ref + opos, fbuf, olen);
 				opos += olen;
 			}
 			mbedcrypto_cipher_cleanup(&ectx);
@@ -1456,7 +1453,7 @@ static void test_aes_cts(void)
 			while (pos < fsize) {
 				rd = (fsize - pos < bsz) ?
 					(fsize - pos) : bsz;
-				memcpy(fbuf, ct_buf + pos, rd);
+				memcpy(fbuf, ct_ref + pos, rd);
 				pos += rd;
 				if (pos < fsize)
 					mbedcrypto_cipher_update(&dctx,
@@ -1464,12 +1461,12 @@ static void test_aes_cts(void)
 				else
 					mbedcrypto_cipher_final(&dctx,
 						fbuf, rd, fbuf, &olen);
-				memcpy(dc_buf + opos, fbuf, olen);
+				memcpy(work + opos, fbuf, olen);
 				opos += olen;
 			}
 			mbedcrypto_cipher_cleanup(&dctx);
 			CHECK(opos == fsize, EBADMSG);
-			CHECK(memcmp(dc_buf, pt_ref, fsize) == 0, EBADMSG);
+			CHECK(memcmp(work, pt_ref, fsize) == 0, EBADMSG);
 		  }
 		}
 	}
@@ -6919,7 +6916,7 @@ static void test_cipher_dispatch(void)
 
 	/* --- Large-data multi-call roundtrip for all cipher modes --- */
 	{
-		static uint8_t bigpt[8192], bigct[8192], bigdec[8192], bigip[8192];
+		static uint8_t bigpt[8192], bigct[8192], bigdec[8192];
 		uint8_t bkey[64], biv[16];
 		size_t olen;
 
@@ -6990,23 +6987,23 @@ static void test_cipher_dispatch(void)
 					&& memcmp(bigdec, bigct, dlen) == 0, EBADMSG);
 
 				/* Multi-call in-place */
-				memcpy(bigip, bigpt, dlen);
+				memcpy(bigdec, bigpt, dlen);
 				memset(biv, 0, 16);
 				CHECK(cipher_multi(big_tests[t].type, bkey,
 					big_tests[t].keybits, 0,
 					biv, big_tests[t].iv_len,
-					bigip, dlen, bigip, &olen, chunk) == 0
+					bigdec, dlen, bigdec, &olen, chunk) == 0
 					&& olen == dlen
-					&& memcmp(bigip, bigct, dlen) == 0, EBADMSG);
+					&& memcmp(bigdec, bigct, dlen) == 0, EBADMSG);
 
-				memcpy(bigip, bigct, dlen);
+				memcpy(bigdec, bigct, dlen);
 				memset(biv, 0, 16);
 				CHECK(cipher_multi(big_tests[t].type, bkey,
 					big_tests[t].keybits, 1,
 					biv, big_tests[t].iv_len,
-					bigip, dlen, bigip, &olen, chunk) == 0
+					bigdec, dlen, bigdec, &olen, chunk) == 0
 					&& olen == dlen
-					&& memcmp(bigip, bigpt, dlen) == 0, EBADMSG);
+					&& memcmp(bigdec, bigpt, dlen) == 0, EBADMSG);
 			}
 		}
 	}
