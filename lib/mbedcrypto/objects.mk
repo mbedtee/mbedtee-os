@@ -54,6 +54,10 @@ lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_CHACHA20) += \
 		src/chacha20.o
 lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_SHA3) += \
 		src/sha3.o
+lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_MLDSA) += \
+		src/mldsa.o
+lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_MLKEM) += \
+		src/mlkem.o
 lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_PBKDF2) += \
 		src/pbkdf2.o
 lib-mbedcrypto-uobjs-$(CONFIG_MBEDCRYPTO_CURVE25519) += \

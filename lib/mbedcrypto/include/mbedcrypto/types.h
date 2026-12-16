@@ -42,7 +42,8 @@ void mbedcrypto_ct_cond_select(uint8_t *dest,
 
 /*
  * Wipe a buffer so that the compiler cannot drop the stores.  Use it
- * for secret material, in place of memset() before free().
+ * for secret material, in place of memset() before free().  A NULL
+ * buffer is ignored.
  */
 void mbedcrypto_zeroize(void *p, size_t len);
 

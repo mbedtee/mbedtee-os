@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+// SPDX-License-Identifier: Apache-2.0
 /*
  * Copyright (c) 2025 Xing Loong <xing.xl.loong@gmail.com>
  *
@@ -16,6 +16,14 @@
 
 #include "mbedtest.h"
 #include "mbedtest_internal.h"
+
+#if defined(CONFIG_MBEDCRYPTO_MLDSA)
+#include "mbedtest_mldsa.h"
+#endif
+
+#if defined(CONFIG_MBEDCRYPTO_MLKEM)
+#include "mbedtest_mlkem.h"
+#endif
 
 /* ----- Hex conversion helpers (used only by crypto tests) ------------ */
 static int hexval(char c)
@@ -417,6 +425,8 @@ static void test_sha3(void)
 	TEST_START("SHA-3");
 	struct mbedcrypto_sha3_ctx ctx, ctx2;
 	uint8_t out[64];
+	uint8_t shake_a[200], shake_b[200];
+	size_t off = 0, take = 0;
 	int i = 0;
 
 	/* SHA3-256("") - NIST */
@@ -496,6 +506,43 @@ static void test_sha3(void)
 	mbedcrypto_sha3_final(&ctx, out, 64);
 	CHECK(hexcmp(out, "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
 		"d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4", 64) == 0, EBADMSG);
+	mbedcrypto_sha3_cleanup(&ctx);
+
+	/* SHAKE128("abc", output=32 bytes) */
+	mbedcrypto_sha3_init(&ctx);
+	mbedcrypto_sha3_start(&ctx, MBEDCRYPTO_SHAKE128);
+	mbedcrypto_sha3_update(&ctx, (const uint8_t *)"abc", 3);
+	mbedcrypto_sha3_final(&ctx, out, 32);
+	CHECK(hexcmp(out, "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8", 32) == 0, EBADMSG);
+	mbedcrypto_sha3_cleanup(&ctx);
+
+	/* Chunked squeeze must match one call across the rate boundary. */
+	mbedcrypto_sha3_init(&ctx);
+	mbedcrypto_sha3_start(&ctx, MBEDCRYPTO_SHAKE128);
+	mbedcrypto_sha3_update(&ctx, (const uint8_t *)"abc", 3);
+	off = 0;
+	while (off < sizeof(shake_a)) {
+		take = sizeof(shake_a) - off;
+		if (take > 7)
+			take = 7;
+		CHECK(mbedcrypto_sha3_squeeze(&ctx, shake_a + off,
+			take) == 0, EINVAL);
+		off += take;
+	}
+	mbedcrypto_sha3_cleanup(&ctx);
+
+	mbedcrypto_sha3_init(&ctx);
+	mbedcrypto_sha3_start(&ctx, MBEDCRYPTO_SHAKE128);
+	mbedcrypto_sha3_update(&ctx, (const uint8_t *)"abc", 3);
+	mbedcrypto_sha3_final(&ctx, shake_b, sizeof(shake_b));
+	mbedcrypto_sha3_cleanup(&ctx);
+	CHECK(memcmp(shake_a, shake_b, sizeof(shake_a)) == 0, EBADMSG);
+
+	/* failed start() leaves rate 0: update must fail, not spin */
+	mbedcrypto_sha3_init(&ctx);
+	CHECK(mbedcrypto_sha3_start(&ctx, -1) == -EINVAL, EINVAL);
+	CHECK(mbedcrypto_sha3_update(&ctx, (const uint8_t *)"a", 1)
+		== -EINVAL, EINVAL);
 	mbedcrypto_sha3_cleanup(&ctx);
 
 	/* --- Extended coverage (merged from test_sha3_ext) --- */
@@ -8313,6 +8360,138 @@ static void perf_bignum(void)
 	mbedcrypto_bn_cleanup(&X);
 }
 
+#if defined(CONFIG_MBEDCRYPTO_MLDSA)
+static int mldsa_kat_verify(int alg, const uint8_t *pk, const uint8_t *sig,
+		size_t pk_len, size_t sig_len)
+{
+	static uint8_t scratch[MBEDCRYPTO_MLDSA87_SIGNATURE_SIZE];
+	size_t mlen = strlen(mldsa_test_msg);
+	int ret = 0;
+
+	ret = mbedcrypto_mldsa_verify(alg, sig, sig_len,
+		(const uint8_t *)mldsa_test_msg, mlen,
+		NULL, 0, pk, pk_len);
+	if (ret != 0)
+		return ret;
+
+	memcpy(scratch, sig, sig_len);
+	scratch[0] ^= 1;
+	ret = mbedcrypto_mldsa_verify(alg, scratch, sig_len,
+		(const uint8_t *)mldsa_test_msg, mlen,
+		NULL, 0, pk, pk_len);
+	if (ret != -EBADMSG)
+		return ret;
+
+	/* a truncated signature must be rejected as malformed */
+	ret = mbedcrypto_mldsa_verify(alg, sig, sig_len - 1,
+		(const uint8_t *)mldsa_test_msg, mlen,
+		NULL, 0, pk, pk_len);
+	if (ret != -EINVAL)
+		return ret;
+
+	return 0;
+}
+#endif /* CONFIG_MBEDCRYPTO_MLDSA */
+
+static void test_mldsa(void)
+{
+#if defined(CONFIG_MBEDCRYPTO_MLDSA)
+	size_t mlen = strlen(mldsa_test_msg);
+	size_t ctxlen = strlen(mldsa_test_ctx);
+	int ret = 0;
+
+	TEST_START("ML-DSA");
+
+	ret = mldsa_kat_verify(MBEDCRYPTO_MLDSA_44, mldsa44_pk,
+		mldsa44_sig, MBEDCRYPTO_MLDSA44_PUBLIC_KEY_SIZE,
+		MBEDCRYPTO_MLDSA44_SIGNATURE_SIZE);
+	CHECK(ret == 0, ret);
+
+	ret = mldsa_kat_verify(MBEDCRYPTO_MLDSA_65, mldsa65_pk,
+		mldsa65_sig, MBEDCRYPTO_MLDSA65_PUBLIC_KEY_SIZE,
+		MBEDCRYPTO_MLDSA65_SIGNATURE_SIZE);
+	CHECK(ret == 0, ret);
+
+	ret = mldsa_kat_verify(MBEDCRYPTO_MLDSA_87, mldsa87_pk,
+		mldsa87_sig, MBEDCRYPTO_MLDSA87_PUBLIC_KEY_SIZE,
+		MBEDCRYPTO_MLDSA87_SIGNATURE_SIZE);
+	CHECK(ret == 0, ret);
+
+	CHECK(mbedcrypto_mldsa_verify(MBEDCRYPTO_MLDSA_65, mldsa65_sig_ctx,
+		MBEDCRYPTO_MLDSA65_SIGNATURE_SIZE,
+		(const uint8_t *)mldsa_test_msg, mlen,
+		(const uint8_t *)mldsa_test_ctx, ctxlen,
+		mldsa65_pk, MBEDCRYPTO_MLDSA65_PUBLIC_KEY_SIZE) == 0,
+		EBADMSG);
+	CHECK(mbedcrypto_mldsa_verify(MBEDCRYPTO_MLDSA_65, mldsa65_sig_ctx,
+		MBEDCRYPTO_MLDSA65_SIGNATURE_SIZE,
+		(const uint8_t *)mldsa_test_msg, mlen,
+		(const uint8_t *)"wrong", 5,
+		mldsa65_pk, MBEDCRYPTO_MLDSA65_PUBLIC_KEY_SIZE) == -EBADMSG,
+		EBADMSG);
+
+out:
+	TEST_END();
+#endif /* CONFIG_MBEDCRYPTO_MLDSA */
+}
+
+/* A tampered ciphertext still returns 0, with a different key
+ * (FIPS 203 implicit rejection). */
+static void test_mlkem(void)
+{
+#if defined(CONFIG_MBEDCRYPTO_MLKEM)
+	uint8_t ss[MBEDCRYPTO_MLKEM_SHARED_KEY_SIZE];
+	uint8_t wrong[MBEDCRYPTO_MLKEM_SHARED_KEY_SIZE];
+	uint8_t bad[MBEDCRYPTO_MLKEM768_CIPHERTEXT_SIZE];
+	uint8_t bad_dk[MBEDCRYPTO_MLKEM768_DECAPSULATION_KEY_SIZE];
+	int ret = 0;
+
+	TEST_START("ML-KEM");
+
+	ret = mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_512, ss,
+		mlkem512_ct, sizeof(mlkem512_ct),
+		mlkem512_dk, sizeof(mlkem512_dk));
+	CHECK(ret == 0, ret);
+	CHECK(memcmp(ss, mlkem512_ss, sizeof(ss)) == 0, -EBADMSG);
+
+	ret = mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_768, ss,
+		mlkem768_ct, sizeof(mlkem768_ct),
+		mlkem768_dk, sizeof(mlkem768_dk));
+	CHECK(ret == 0, ret);
+	CHECK(memcmp(ss, mlkem768_ss, sizeof(ss)) == 0, -EBADMSG);
+
+	ret = mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_1024, ss,
+		mlkem1024_ct, sizeof(mlkem1024_ct),
+		mlkem1024_dk, sizeof(mlkem1024_dk));
+	CHECK(ret == 0, ret);
+	CHECK(memcmp(ss, mlkem1024_ss, sizeof(ss)) == 0, -EBADMSG);
+
+	memcpy(bad, mlkem768_ct, sizeof(bad));
+	bad[0] ^= 0x01;
+	ret = mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_768, wrong,
+		bad, sizeof(bad), mlkem768_dk, sizeof(mlkem768_dk));
+	CHECK(ret == 0, ret);
+	CHECK(memcmp(wrong, mlkem768_ss, sizeof(wrong)) != 0, 0);
+
+	CHECK(mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_768, ss,
+		mlkem768_ct, sizeof(mlkem768_ct) - 1,
+		mlkem768_dk, sizeof(mlkem768_dk)) == -EINVAL, EINVAL);
+	CHECK(mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_768, ss,
+		mlkem768_ct, sizeof(mlkem768_ct),
+		mlkem768_dk, sizeof(mlkem768_dk) - 1) == -EINVAL, EINVAL);
+
+	/* h in the key is not H(ek): a broken key, not a broken ciphertext. */
+	memcpy(bad_dk, mlkem768_dk, sizeof(bad_dk));
+	bad_dk[sizeof(bad_dk) - 2 * MBEDCRYPTO_MLKEM_SHARED_KEY_SIZE] ^= 0x01;
+	CHECK(mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_768, ss,
+		mlkem768_ct, sizeof(mlkem768_ct),
+		bad_dk, sizeof(bad_dk)) == -EINVAL, EINVAL);
+
+out:
+	TEST_END();
+#endif /* CONFIG_MBEDCRYPTO_MLKEM */
+}
+
 int mbedcrypto_test(int perf)
 {
 	setbuf(stdout, NULL);
@@ -8326,6 +8505,8 @@ int mbedcrypto_test(int perf)
 	test_sha512();
 	test_sm3();
 	test_sha3();
+	test_mldsa();
+	test_mlkem();
 	test_hash_dispatch();
 
 	test_hmac();

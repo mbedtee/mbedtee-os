@@ -4,6 +4,8 @@
 config AUTH_TA
 	bool "Authorizer TA"
 	depends on USER
+	select USER_MBEDCRYPTO
+	select MBEDCRYPTO_MLKEM
 	help
 		Say Y here to enable Authorizer TA.
 		Authorizer to decrypt/verify other dynamic TAs

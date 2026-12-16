@@ -3,21 +3,24 @@
  * Copyright (c) 2025 Xing Loong <xing.xl.loong@gmail.com>
  * SHA-3 (Keccak) hash family (FIPS 202)
  *
- * Implements Keccak-f[1600] permutation with sponge construction
- * for SHA3-224, SHA3-256, SHA3-384 and SHA3-512.
+ * Implements the Keccak-f[1600] permutation and the sponge
+ * construction for SHA3-224, SHA3-256, SHA3-384, SHA3-512 and
+ * SHAKE128/SHAKE256.
  */
 
 #include <string.h>
 
 #include <mbedcrypto/sha3.h>
 
-/* Rate in bytes for each SHA-3/SHAKE variant */
+/* Rate in bytes for each SHA-3/SHAKE variant.  The entries are indexed
+ * by the variant constant, so their order here is only for reading. */
 static const size_t sha3_rate[] = {
 	[MBEDCRYPTO_SHA3_224] = 200 - 2 * 28,  /* 144 */
 	[MBEDCRYPTO_SHA3_256] = 200 - 2 * 32,  /* 136 */
 	[MBEDCRYPTO_SHA3_384] = 200 - 2 * 48,  /* 104 */
 	[MBEDCRYPTO_SHA3_512] = 200 - 2 * 64,  /*  72 */
-	[MBEDCRYPTO_SHAKE256] = 136,            /* same as SHA3-256 */
+	[MBEDCRYPTO_SHAKE128] = 200 - 2 * 16,  /* 168 */
+	[MBEDCRYPTO_SHAKE256] = 200 - 2 * 32,  /* 136 */
 };
 
 /* Output length in bytes (0 = XOF / variable) */
@@ -26,6 +29,7 @@ static const size_t sha3_olen[] = {
 	[MBEDCRYPTO_SHA3_256] = 32,
 	[MBEDCRYPTO_SHA3_384] = 48,
 	[MBEDCRYPTO_SHA3_512] = 64,
+	[MBEDCRYPTO_SHAKE128] = 0,  /* variable */
 	[MBEDCRYPTO_SHAKE256] = 0,  /* variable */
 };
 
@@ -35,6 +39,7 @@ static const uint8_t sha3_dsep[] = {
 	[MBEDCRYPTO_SHA3_256] = 0x06,
 	[MBEDCRYPTO_SHA3_384] = 0x06,
 	[MBEDCRYPTO_SHA3_512] = 0x06,
+	[MBEDCRYPTO_SHAKE128] = 0x1f,
 	[MBEDCRYPTO_SHAKE256] = 0x1f,
 };
 
@@ -157,7 +162,10 @@ int mbedcrypto_sha3_start(struct mbedcrypto_sha3_ctx *ctx, int type)
 {
 	if (!ctx)
 		return -EINVAL;
-	if (type < MBEDCRYPTO_SHA3_224 || type > MBEDCRYPTO_SHAKE256)
+	/* the variant constants only have to index the tables below, so
+	 * their order in the header does not matter */
+	if ((size_t)type >= sizeof(sha3_rate) / sizeof(sha3_rate[0]) ||
+			sha3_rate[type] == 0)
 		return -EINVAL;
 
 	memset(ctx, 0, sizeof(*ctx));
@@ -174,6 +182,10 @@ int mbedcrypto_sha3_update(struct mbedcrypto_sha3_ctx *ctx,
 	size_t fill = 0;
 
 	if (!ctx)
+		return -EINVAL;
+	if (ctx->rate == 0)
+		return -EINVAL;
+	if (ctx->finalized)
 		return -EINVAL;
 	if (ilen == 0)
 		return 0;
@@ -211,51 +223,78 @@ int mbedcrypto_sha3_update(struct mbedcrypto_sha3_ctx *ctx,
 	return 0;
 }
 
-int mbedcrypto_sha3_final(struct mbedcrypto_sha3_ctx *ctx,
+static void keccak_squeeze(uint8_t *output, const uint64_t state[25],
+		size_t pos, size_t len)
+{
+	while (len > 0 && (pos & 7) != 0) {
+		*output++ = (uint8_t)(state[pos / 8] >> (8 * (pos % 8)));
+		pos++;
+		len--;
+	}
+	while (len >= 8) {
+		memcpy(output, &state[pos / 8], 8);
+		output += 8;
+		pos += 8;
+		len -= 8;
+	}
+	while (len > 0) {
+		*output++ = (uint8_t)(state[pos / 8] >> (8 * (pos % 8)));
+		pos++;
+		len--;
+	}
+}
+
+int mbedcrypto_sha3_squeeze(struct mbedcrypto_sha3_ctx *ctx,
 		uint8_t *output, size_t olen)
 {
-	size_t i = 0, out_olen = 0;
-	uint64_t lane = 0;
+	size_t done = 0, take = 0;
 
-	if (!ctx || !output)
+	if (!ctx || !output || ctx->rate == 0)
 		return -EINVAL;
 
-	/* For fixed-output SHA-3, enforce minimum olen */
+	/* For fixed-output SHA-3, only the digest length is meaningful. */
 	if (ctx->olen > 0) {
 		if (olen < ctx->olen)
 			return -ERANGE;
-		out_olen = ctx->olen;
-	} else {
-		/* SHAKE XOF: caller specifies output length */
-		out_olen = olen;
+		olen = ctx->olen;
 	}
 
-	/*
-	 * Padding: domain separator + pad10*1.
-	 * SHA-3: 0x06, SHAKE: 0x1f
-	 */
-	memset(ctx->buf + ctx->bufsz, 0, ctx->rate - ctx->bufsz);
-	ctx->buf[ctx->bufsz] = ctx->dsep;
-	ctx->buf[ctx->rate - 1] |= 0x80;
+	if (!ctx->finalized) {
+		/*
+		 * Padding: domain separator + pad10*1.
+		 * SHA-3: 0x06, SHAKE: 0x1f
+		 */
+		memset(ctx->buf + ctx->bufsz, 0, ctx->rate - ctx->bufsz);
+		ctx->buf[ctx->bufsz] = ctx->dsep;
+		ctx->buf[ctx->rate - 1] |= 0x80;
 
-	keccak_absorb(ctx->state, ctx->buf, ctx->rate);
+		keccak_absorb(ctx->state, ctx->buf, ctx->rate);
+		ctx->finalized = 1;
+	}
 
-	/* Squeeze: extract output, re-permuting if needed */
-	for (i = 0; i < out_olen; ) {
-		if (i > 0 && (i % ctx->rate) == 0)
+	while (olen > 0) {
+		if (ctx->squeeze_pos == ctx->rate) {
 			keccak_f1600(ctx->state);
-
-		lane = ctx->state[(i % ctx->rate) / 8];
-		if (out_olen - i >= 8) {
-			memcpy(output + i, &lane, 8);
-			i += 8;
-		} else {
-			memcpy(output + i, &lane, out_olen - i);
-			i = out_olen;
+			ctx->squeeze_pos = 0;
 		}
+
+		take = ctx->rate - ctx->squeeze_pos;
+		if (take > olen)
+			take = olen;
+		keccak_squeeze(output + done, ctx->state,
+			ctx->squeeze_pos, take);
+		ctx->squeeze_pos += take;
+		done += take;
+		olen -= take;
 	}
 
 	return 0;
+}
+
+int mbedcrypto_sha3_final(struct mbedcrypto_sha3_ctx *ctx,
+		uint8_t *output, size_t olen)
+{
+	return mbedcrypto_sha3_squeeze(ctx, output, olen);
 }
 
 void mbedcrypto_sha3_clone(struct mbedcrypto_sha3_ctx *dst,

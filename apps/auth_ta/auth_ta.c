@@ -5,7 +5,8 @@
  *
  * Protocol V2: multi-algorithm, AEAD encryption, encrypt-then-sign
  * Verification flow: verify signature first, then decrypt (verify-then-decrypt)
- * Supports sign: RSA-PSS (2048/3072/4096), ECDSA (P-256/P-384/P-521/BP-256/BP-384/BP-512), Ed25519
+ * Supports sign: RSA-PSS (2048/3072/4096), Ed25519, ML-DSA (44/65/87),
+ *                ECDSA (P-256/P-384/P-521/BP-256/BP-384/BP-512)
  * Supports enc: AES-256-GCM, SM4-GCM, ChaCha20-Poly1305
  */
 
@@ -47,9 +48,16 @@ static void secure_delay(void)
 #define APP_BP384_PUB_KEY_FILE "/apps/mbedtee-root.bp384.pub"
 #define APP_BP512_PUB_KEY_FILE "/apps/mbedtee-root.bp512.pub"
 #define APP_ED25519_PUB_KEY_FILE "/apps/mbedtee-root.ed25519.pub"
+#define APP_MLDSA44_PUB_KEY_FILE "/apps/mbedtee-root.mldsa44.pub"
+#define APP_MLDSA65_PUB_KEY_FILE "/apps/mbedtee-root.mldsa65.pub"
+#define APP_MLDSA87_PUB_KEY_FILE "/apps/mbedtee-root.mldsa87.pub"
 #define APP_ECDH_SERVER_PUB_FILE "/apps/mbedtee-root.ecdh-srv.ec256.pub"
 #define APP_ECDH_TEE_PRIV_FILE "/apps/mbedtee-root.ecdh-tee.ec256"
+#define APP_MLKEM_DK_FILE  "/apps/mbedtee-root.mlkem1024.dk"
+#define APP_MLKEM_CT_FILE  "/apps/mbedtee-root.mlkem1024.ct"
 #define APP_CERTIFICATE_EXT   ".certi"
+/* the largest root key of any supported algorithm: ML-DSA-87 */
+#define APP_ROOT_PUBKEY_MAX   MBEDCRYPTO_MLDSA87_PUBLIC_KEY_SIZE
 
 /* Protocol V2 constants (must match common.h in mbedtee-crypto) */
 #define CERTI_MAGIC   (0x54524543)
@@ -73,6 +81,10 @@ static void secure_delay(void)
 #define SIGN_ALGO_ECDSA_BP512_SHA512  0x000c
 /* Signature algorithms - EdDSA */
 #define SIGN_ALGO_ED25519             0x000d
+/* Signature algorithms - ML-DSA (FIPS 204) */
+#define SIGN_ALGO_MLDSA44             0x000e
+#define SIGN_ALGO_MLDSA65             0x000f
+#define SIGN_ALGO_MLDSA87             0x0010
 
 #define ENC_ALGO_AES_256_GCM          0x0001
 #define ENC_ALGO_SM4_GCM              0x0002
@@ -193,7 +205,7 @@ static int strlen_of(char *buf, char *e)
 /*
  * Verify signature using selected algorithm.
  * For RSA and ECDSA: hash the data first, then verify digest.
- * For Ed25519: pass full data directly (Ed25519 does internal hashing).
+ * For Ed25519 and ML-DSA: pass full data directly (hashing is internal).
  */
 static TEE_Result verify_signature(uint16_t sign_algo,
 	uint8_t *pubkey, uint32_t pubkey_size,
@@ -201,6 +213,7 @@ static TEE_Result verify_signature(uint16_t sign_algo,
 	uint8_t *signature, size_t sig_len)
 {
 	TEE_Result ret = TEE_ERROR_GENERIC;
+	int vret = 0;
 
 	switch (sign_algo) {
 	case SIGN_ALGO_RSA4096_PSS_SHA256:
@@ -479,6 +492,31 @@ ed_out:
 		TEE_FreeOperation(ed_ops);
 		break;
 	}
+	case SIGN_ALGO_MLDSA44:
+	case SIGN_ALGO_MLDSA65:
+	case SIGN_ALGO_MLDSA87: {
+		int alg = 0;
+
+		if (sign_algo == SIGN_ALGO_MLDSA44)
+			alg = MBEDCRYPTO_MLDSA_44;
+		else if (sign_algo == SIGN_ALGO_MLDSA65)
+			alg = MBEDCRYPTO_MLDSA_65;
+		else
+			alg = MBEDCRYPTO_MLDSA_87;
+
+		vret = mbedcrypto_mldsa_verify(alg, signature, sig_len,
+				data, data_len, NULL, 0,
+				pubkey, pubkey_size);
+		if (vret == 0)
+			ret = TEE_SUCCESS;
+		else if (vret == -ENOTSUP)
+			ret = TEE_ERROR_NOT_SUPPORTED;
+		else if (vret == -ENOMEM)
+			ret = TEE_ERROR_OUT_OF_MEMORY;
+		else
+			ret = TEE_ERROR_SIGNATURE_INVALID;
+		break;
+	}
 	default:
 		EMSG("Unknown sign_algo %d\n", sign_algo);
 		ret = TEE_ERROR_NOT_SUPPORTED;
@@ -573,6 +611,12 @@ static const char *get_root_pubkey_path(uint16_t sign_algo)
 		return APP_BP512_PUB_KEY_FILE;
 	case SIGN_ALGO_ED25519:
 		return APP_ED25519_PUB_KEY_FILE;
+	case SIGN_ALGO_MLDSA44:
+		return APP_MLDSA44_PUB_KEY_FILE;
+	case SIGN_ALGO_MLDSA65:
+		return APP_MLDSA65_PUB_KEY_FILE;
+	case SIGN_ALGO_MLDSA87:
+		return APP_MLDSA87_PUB_KEY_FILE;
 	case SIGN_ALGO_RSA4096_PSS_SHA256:
 	case SIGN_ALGO_RSA4096_PSS_SHA384:
 	case SIGN_ALGO_RSA4096_PSS_SHA512:
@@ -810,6 +854,105 @@ out:
 	return ret;
 }
 
+/*
+ * Keep the key derivation state out of auth_ta()'s frame so the
+ * certificate verification stack has room for RSA-PSS.
+ */
+static __attribute__((noinline)) int derive_root_key(uint8_t *key)
+{
+	struct mbedcrypto_ecdh_ctx ecdh;
+	struct mbedcrypto_ecp_keypair tee_kp, server_kp;
+	uint8_t shared_secret[66];
+	uint8_t kem_ss[MBEDCRYPTO_MLKEM_SHARED_KEY_SIZE];
+	uint8_t ikm[66 + MBEDCRYPTO_MLKEM_SHARED_KEY_SIZE];
+	uint8_t *mlkem_dk = NULL;
+	uint8_t *mlkem_ct = NULL;
+	size_t shared_len = 0;
+	int ret = -1;
+	int dk_len = 0, ct_len = 0;
+
+	/* Derive root crypto key via ECDH + ML-KEM + HKDF */
+	mbedcrypto_ecp_keypair_init(&tee_kp);
+	mbedcrypto_ecp_keypair_init(&server_kp);
+	mbedcrypto_ecdh_init(&ecdh);
+
+	ret = mbedcrypto_pk_decode_ec_privkey_file(&tee_kp,
+		APP_ECDH_TEE_PRIV_FILE);
+	if (ret != 0) {
+		EMSG("load TEE ECDH private key failed: %d\n", ret);
+		goto out;
+	}
+
+	ret = mbedcrypto_pk_decode_ec_pubkey_file(&server_kp,
+		APP_ECDH_SERVER_PUB_FILE);
+	if (ret != 0) {
+		EMSG("load server ECDH public key failed: %d\n", ret);
+		goto out;
+	}
+
+	ret = mbedcrypto_ecdh_setup(&ecdh,
+		MBEDCRYPTO_ECP_DP_SECP256R1, &tee_kp.d, &server_kp.Q);
+	if (ret != 0)
+		goto out;
+
+	ret = mbedcrypto_ecdh_derive_shared(&ecdh, &shared_len,
+		shared_secret, sizeof(shared_secret), NULL, NULL);
+	if (ret != 0) {
+		EMSG("ECDH derive shared failed: %d\n", ret);
+		goto out;
+	}
+
+	/* Mix in the ML-KEM secret the host derives from the same pair of
+	 * files; either half alone keeps the key out of reach. */
+	mlkem_dk = malloc(MBEDCRYPTO_MLKEM1024_DECAPSULATION_KEY_SIZE +
+			MBEDCRYPTO_MLKEM1024_CIPHERTEXT_SIZE);
+	if (!mlkem_dk) {
+		EMSG("ML-KEM buffers: out of memory\n");
+		ret = -1;
+		goto out;
+	}
+	mlkem_ct = mlkem_dk + MBEDCRYPTO_MLKEM1024_DECAPSULATION_KEY_SIZE;
+	dk_len = read_key_file(APP_MLKEM_DK_FILE, mlkem_dk,
+		MBEDCRYPTO_MLKEM1024_DECAPSULATION_KEY_SIZE);
+	if (dk_len != (int)MBEDCRYPTO_MLKEM1024_DECAPSULATION_KEY_SIZE) {
+		EMSG("load ML-KEM key failed: %d\n", dk_len);
+		ret = -1;
+		goto out;
+	}
+	ct_len = read_key_file(APP_MLKEM_CT_FILE, mlkem_ct,
+		MBEDCRYPTO_MLKEM1024_CIPHERTEXT_SIZE);
+	if (ct_len != (int)MBEDCRYPTO_MLKEM1024_CIPHERTEXT_SIZE) {
+		EMSG("load ML-KEM ciphertext failed: %d\n", ct_len);
+		ret = -1;
+		goto out;
+	}
+	ret = mbedcrypto_mlkem_decaps(MBEDCRYPTO_MLKEM_1024, kem_ss,
+		mlkem_ct, ct_len, mlkem_dk, dk_len);
+	if (ret != 0) {
+		EMSG("ML-KEM decaps failed: %d\n", ret);
+		goto out;
+	}
+	memcpy(ikm, shared_secret, shared_len);
+	memcpy(ikm + shared_len, kem_ss, sizeof(kem_ss));
+
+	ret = mbedcrypto_hkdf_derive(NULL, 0,
+		ikm, shared_len + sizeof(kem_ss),
+		(const uint8_t *)"mbedtee-root-cryptokey", 22,
+		key, AES256_KEY_SIZE);
+
+out:
+	mbedcrypto_zeroize(ikm, sizeof(ikm));
+	mbedcrypto_zeroize(kem_ss, sizeof(kem_ss));
+	mbedcrypto_zeroize(shared_secret, sizeof(shared_secret));
+	mbedcrypto_zeroize(mlkem_dk,
+		MBEDCRYPTO_MLKEM1024_DECAPSULATION_KEY_SIZE);
+	free(mlkem_dk);
+	mbedcrypto_ecdh_cleanup(&ecdh);
+	mbedcrypto_ecp_keypair_cleanup(&tee_kp);
+	mbedcrypto_ecp_keypair_cleanup(&server_kp);
+	return ret;
+}
+
 static void auth_ta(void)
 {
 	FILE *fp = NULL;
@@ -819,7 +962,7 @@ static void auth_ta(void)
 	size_t file_size = 0;
 	struct dirent *d = NULL;
 	char file_name[NAME_MAX/2];
-	uint8_t key[AES256_KEY_SIZE]; /* 32 bytes: derived via ECDH+HKDF */
+	uint8_t key[AES256_KEY_SIZE]; /* derived via ECDH+ML-KEM+HKDF */
 	uint32_t saved_sig_size = 0;
 	TEE_Result ret = TEE_SUCCESS;
 	struct certi_header *h = NULL;
@@ -827,65 +970,22 @@ static void auth_ta(void)
 	uint8_t *body = NULL;
 	uint8_t *certi_sig = NULL;
 	size_t signed_data_len = 0;
-	static uint8_t root_pubkey[544];
+	static uint8_t root_pubkey[APP_ROOT_PUBKEY_MAX];
 	int root_pubkey_size = 0;
 	const char *root_pubkey_path = NULL;
-	struct mbedcrypto_ecdh_ctx ecdh;
-	struct mbedcrypto_ecp_keypair tee_kp, server_kp;
-	uint8_t shared_secret[66];
-	size_t shared_len = 0;
-	int ecdh_ret;
+	int kdf_ret = 0;
 
-	/* Derive root crypto key via ECDH + HKDF */
-	mbedcrypto_ecp_keypair_init(&tee_kp);
-	mbedcrypto_ecp_keypair_init(&server_kp);
-	mbedcrypto_ecdh_init(&ecdh);
-
-	ecdh_ret = mbedcrypto_pk_decode_ec_privkey_file(&tee_kp,
-		APP_ECDH_TEE_PRIV_FILE);
-	if (ecdh_ret != 0) {
-		EMSG("load TEE ECDH private key failed: %d\n", ecdh_ret);
-		goto ecdh_fail;
-	}
-
-	ecdh_ret = mbedcrypto_pk_decode_ec_pubkey_file(&server_kp,
-		APP_ECDH_SERVER_PUB_FILE);
-	if (ecdh_ret != 0) {
-		EMSG("load server ECDH public key failed: %d\n", ecdh_ret);
-		goto ecdh_fail;
-	}
-
-	ecdh_ret = mbedcrypto_ecdh_setup(&ecdh,
-		MBEDCRYPTO_ECP_DP_SECP256R1, &tee_kp.d, &server_kp.Q);
-	if (ecdh_ret != 0)
-		goto ecdh_fail;
-
-	ecdh_ret = mbedcrypto_ecdh_derive_shared(&ecdh, &shared_len,
-		shared_secret, sizeof(shared_secret), NULL, NULL);
-	if (ecdh_ret != 0) {
-		EMSG("ECDH derive shared failed: %d\n", ecdh_ret);
-		goto ecdh_fail;
-	}
-
-	ecdh_ret = mbedcrypto_hkdf_derive(NULL, 0,
-		shared_secret, shared_len,
-		(const uint8_t *)"mbedtee-root-cryptokey", 22,
-		key, sizeof(key));
-
-ecdh_fail:
-	mbedcrypto_zeroize(shared_secret, sizeof(shared_secret));
-	mbedcrypto_ecdh_cleanup(&ecdh);
-	mbedcrypto_ecp_keypair_cleanup(&tee_kp);
-	mbedcrypto_ecp_keypair_cleanup(&server_kp);
-
-	if (ecdh_ret != 0) {
-		EMSG("ECDH key derivation failed\n");
+	kdf_ret = derive_root_key(key);
+	if (kdf_ret != 0) {
+		EMSG("root key derivation failed\n");
 		goto out;
 	}
 
 	/* make sure auth_ta() executes only once */
 	unlink(APP_ECDH_TEE_PRIV_FILE);
 	unlink(APP_ECDH_SERVER_PUB_FILE);
+	unlink(APP_MLKEM_DK_FILE);
+	unlink(APP_MLKEM_CT_FILE);
 
 	dir = opendir(APP_DIR);
 	if (!dir) {
@@ -1027,13 +1127,13 @@ ecdh_fail:
 
 next_certi:
 		fclose(fp);
-		fp = NULL;
-		if (body)
+		if (h)
 			mbedcrypto_zeroize(body, h->body_len);
 		free(body);
 		body = NULL;
 		free(buffer);
 		buffer = NULL;
+		h = NULL;
 	}
 
 out:

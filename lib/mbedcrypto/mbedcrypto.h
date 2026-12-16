@@ -51,6 +51,8 @@
 #include <mbedcrypto/curve25519.h>
 #include <mbedcrypto/curve448.h>
 #include <mbedcrypto/aes_siv.h>
+#include <mbedcrypto/mldsa.h>
+#include <mbedcrypto/mlkem.h>
 
 /* ---------------------------------------------------------------- */
 /* Hash dispatch (algorithm-agnostic hash abstraction)              */

@@ -18,8 +18,11 @@ config USER_MBEDCRYPTO
 		  Curves:    SECP192/256/384/521R1, BP256/384/512R1
 
 		Optional algorithms (enable via sub-options below):
-		  ChaCha20-Poly1305, SHA-3, SM3, SM4, SM2, PBKDF2,
-		  Curve25519/Ed25519/X25519, Curve448/Ed448/X448, AES-SIV
+		  ChaCha20-Poly1305, SHA-3, ML-DSA, ML-KEM, SM3, SM4, SM2,
+		  PBKDF2, Curve25519/Ed25519/X25519, Curve448/Ed448/X448,
+		  AES-SIV
+
+		ML-KEM is required when AUTH_TA is enabled.
 
 config KERNEL_MBEDCRYPTO
 	bool "Support the kernel mbedcrypto library"
@@ -43,11 +46,48 @@ config MBEDCRYPTO_CHACHA20
 		(RFC 7539).
 
 config MBEDCRYPTO_SHA3
-	bool "SHA-3 hash family (SHA3-224/256/384/512)"
+	bool "SHA-3 / SHAKE hash family (FIPS 202)"
 	default n
 	help
-		Say Y here to enable SHA-3 hash algorithms
-		(FIPS 202).
+		Say Y here to enable SHA3-224/256/384/512 and
+		SHAKE128/SHAKE256.
+
+config MBEDCRYPTO_MLDSA
+	bool "ML-DSA signature verification (FIPS 204)"
+	select MBEDCRYPTO_SHA3
+	default n
+	help
+		Say Y here to enable ML-DSA-44, ML-DSA-65 and ML-DSA-87
+		signature verification.
+
+		Only verification is provided.  Signing and key generation
+		are stateful/secret operations and belong to the host
+		signing tool or an HSM.
+
+config MBEDCRYPTO_MLKEM
+	bool "ML-KEM decapsulation (FIPS 203)"
+	select MBEDCRYPTO_SHA3
+	default n
+	help
+		Say Y here to enable ML-KEM-512, ML-KEM-768 and
+		ML-KEM-1024 decapsulation.
+
+		Only decapsulation is provided.  Key generation and
+		encapsulation run on the host signing tool, which deploys
+		the ML-KEM-1024 pair the TEE decapsulates with.
+
+config MBEDCRYPTO_MLKEM_FULL
+	bool "ML-KEM key generation and encapsulation (FIPS 203)"
+	depends on MBEDCRYPTO_MLKEM
+	default n
+	help
+		Adds ML-KEM key generation and encapsulation to the
+		decapsulation already provided by MBEDCRYPTO_MLKEM.
+
+		The TEE only ever decapsulates, so this stays off there.
+		The host signing tool turns it on; a build that offers a
+		KEM to a TA (a GP internal API that needs one, say)
+		would turn it on too.
 
 config MBEDCRYPTO_SM3
 	bool "SM3 cryptographic hash (GB/T 32905-2016)"
