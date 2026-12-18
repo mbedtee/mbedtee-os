@@ -119,7 +119,7 @@ static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 	struct shm_fnode *fn = shm_fnode_of(n);
 	struct scatter_page *sp = NULL;
 	off_t rd_off = 0, pgoff = 0;
-	size_t rd_bytes = 0, unalign = 0, remain = 0, cp_bytes = 0;
+	size_t rd_bytes = 0, unalign = 0, remain = 0;
 	void *va = NULL;
 
 	if (cnt == 0)
@@ -155,9 +155,8 @@ static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 
 		va = page_address(sp->page);
 
-		cp_bytes = copy_to_user(buf + rd_off, va + unalign, rd_bytes);
-
-		if (cp_bytes != 0) {
+		if (copy_to_caller(buf + rd_off, va + unalign,
+			rd_bytes) != 0) {
 			if (rd_off == 0)
 				rd_off = -EFAULT;
 			goto out;
@@ -225,7 +224,7 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 	struct shm_fnode *fn = shm_fnode_of(n);
 	struct scatter_page *sp = NULL;
 	off_t wr_off = 0, pgoff = 0;
-	size_t wr_bytes = 0, cp_bytes = 0;
+	size_t wr_bytes = 0;
 	size_t unalign = 0, remain = 0;
 	size_t newpages = 0, total = 0;
 	size_t keep = 0, spare = 0;
@@ -287,9 +286,8 @@ static ssize_t shm_write_at(struct file *f, const void *buf, size_t cnt,
 
 		va = page_address(sp->page);
 
-		cp_bytes = copy_from_user(va + unalign, buf + wr_off, wr_bytes);
-
-		if (cp_bytes != 0) {
+		if (copy_from_caller(va + unalign, buf + wr_off,
+			wr_bytes) != 0) {
 			if (wr_off == 0)
 				wr_off = -EFAULT;
 			goto out;

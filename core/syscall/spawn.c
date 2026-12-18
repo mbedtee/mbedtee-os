@@ -417,18 +417,18 @@ long syscall_posix_spawn(struct thread_ctx *regs)
 	uargv = (char * const *)args[4];
 	uenvp = (void *)args[5];
 
-	if (!upid || !uname || !uargv)
-		return -EFAULT;
 	if (uattrp || uenvp)
 		return -ENOTSUP;
-	if (!access_ok(upid, sizeof(*upid)))
+	if (uaccess_check(upid, sizeof(*upid), PG_RW) != 0)
 		return -EFAULT;
-	if (!access_ok(uargv, MAX_ARGV_NUM * sizeof(char *)))
+	if (uaccess_check(uargv, sizeof(char *), PG_RO) != 0)
 		return -EFAULT;
 
 	ret = strncpy_from_user(name, uname, sizeof(name));
 	if (ret < 0)
 		return ret;
+	if ((size_t)ret >= sizeof(name))
+		return -ENAMETOOLONG;
 
 	/*
 	 * Always build an inherit set. Even when file_actions is NULL, we want

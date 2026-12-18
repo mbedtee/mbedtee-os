@@ -428,8 +428,10 @@ static int epoll_xfer_events(struct epoll_fnode *epfn,
 		if (revents == 0)
 			continue;
 
-		if (put_user(revents, &events[nrevents].events) ||
-			put_user(ei->event.data, &events[nrevents].data)) {
+		if (copy_to_caller(&events[nrevents].events, &revents,
+			sizeof(events[nrevents].events)) != 0 ||
+			copy_to_caller(&events[nrevents].data, &ei->event.data,
+				sizeof(ei->event.data)) != 0) {
 			list_add(&ei->rdnode, &rdlist);
 			if (nrevents == 0)
 				nrevents = -EFAULT;

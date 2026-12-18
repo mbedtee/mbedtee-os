@@ -294,7 +294,10 @@ static ssize_t debugfs_read(struct file *f, void *buf, size_t cnt)
 
 	ret = min(cnt, d->cnt);
 
-	memcpy(buf, d->buf + d->pos, ret);
+	if (copy_to_caller(buf, d->buf + d->pos, ret) != 0) {
+		ret = -EFAULT;
+		goto out;
+	}
 
 	d->cnt -= ret;
 	d->pos += ret;
@@ -318,6 +321,7 @@ static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 	struct debugfs_file *d = f->priv;
 	struct tfs_node *n = f->fs_priv;
 	struct debugfs_fnode *dn = debugfs_fnode_of(n);
+	char kbuf[256];
 
 	if (!buf)
 		return -EINVAL;
@@ -325,9 +329,17 @@ static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 	if (!dn->fops->write)
 		return -ENXIO;
 
+	if (cnt >= sizeof(kbuf))
+		return -E2BIG;
+
+	if (copy_from_caller(kbuf, buf, cnt) != 0)
+		return -EFAULT;
+
+	kbuf[cnt] = 0;
+
 	tfs_lock_node(n);
 
-	ret = dn->fops->write(d, buf, cnt);
+	ret = dn->fops->write(d, kbuf, cnt);
 
 	tfs_update_time(NULL, &n->mtime, &n->ctime);
 

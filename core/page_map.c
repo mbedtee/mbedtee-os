@@ -7,7 +7,6 @@
 #include <mmu.h>
 #include <page.h>
 #include <errno.h>
-#include <thread.h>
 
 /*
  * map one page to va
@@ -51,35 +50,23 @@ void page_unmap(struct page *p, struct pt_struct *pt, void *va)
 	page_put(p);
 }
 
-int pin_user_pages(unsigned long start, int nr, struct page **pages)
+/*
+ * Convert a virtual address in @pt to its physical address. Returns 0 when
+ * the address is not mapped by a page-level entry.
+ */
+unsigned long user_virt_to_phys(struct pt_struct *pt, void *va)
 {
-	int cnt = 0;
-	unsigned long phys = 0;
-	struct page *p = NULL;
-	struct pt_struct *pt = current->proc->pt;
 	unsigned long flags = 0;
+	unsigned long pa = 0;
+
+	if (!pt)
+		return 0;
 
 	spin_lock_irqsave(&pt->lock, flags);
-
-	start = start & PAGE_MASK;
-
-	for (cnt = 0; cnt < nr; cnt++) {
-		phys = user_virt_to_phys((void *)start + (cnt * PAGE_SIZE));
-		if (phys == 0)
-			break;
-		p = phys_to_page(phys);
-		page_get(p);
-		pages[cnt] = p;
-	}
-
+	if (arch_page_phys(pt, (unsigned long)va & PAGE_MASK,
+		PG_NONE, &pa) != 0)
+		pa = 0;
 	spin_unlock_irqrestore(&pt->lock, flags);
-	return cnt;
-}
 
-void unpin_user_pages(struct page **pages, int nr)
-{
-	int i = 0;
-
-	for (i = 0; i < nr; i++)
-		page_put(pages[i]);
+	return pa ? (pa | ((unsigned long)va & ~PAGE_MASK)) : 0;
 }

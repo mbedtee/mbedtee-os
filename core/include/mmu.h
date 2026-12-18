@@ -21,6 +21,19 @@ extern "C" {
 #include <stddef.h>
 #include <spinlock.h>
 
+#define user_addr(addr)  (((unsigned long)(addr)) < USER_VA_TOP)
+#define address_ok(addr) ((addr) && user_addr(addr))
+
+#define size_ok(addr, size) (((unsigned long)(addr)) <= \
+		((unsigned long)(addr)) + (unsigned long)(size))
+
+/*
+ * shall within the pre-defined user range
+ */
+#define user_range_ok(addr, size) (address_ok((unsigned long)(addr)) && \
+	address_ok((unsigned long)(addr) + (unsigned long)(size)) && \
+	size_ok(addr, size))
+
 struct process;
 
 /*
@@ -59,17 +72,10 @@ void unmap(struct pt_struct *pt, void *va, unsigned long size);
 
 
 /*
- * Convert the userspace address to physical address
- * Workable only on: conversion for current process
+ * Convert a virtual address in @pt to its physical address. Returns 0 when
+ * the address is not mapped by a page-level entry.
  */
-unsigned long user_virt_to_phys(void *va);
-/*
- * slowpath of user_virt_to_phys()
- * Workable for current and other processes, but the most
- * possibly scenario is: conversion for other process
- */
-unsigned long user_virt_to_phys_pt(
-	struct pt_struct *pt, void *va);
+unsigned long user_virt_to_phys(struct pt_struct *pt, void *va);
 
 /*
  * alloc user page table
@@ -97,6 +103,14 @@ int __init map_early(unsigned long pa,	size_t size, unsigned long flags);
 void __init mmu_init(void);
 
 void __init mmu_init_kpt(struct pt_struct *pt);
+
+/*
+ * Translate one page-level mapping under @pt. The caller holds pt->lock.
+ * With @prot != PG_NONE, require the mapping to grant @prot and reject a
+ * mapping that is not user accessible.
+ */
+int arch_page_phys(struct pt_struct *pt, unsigned long va, int prot,
+	unsigned long *pa);
 
 /*
  * access ok() checks if the user

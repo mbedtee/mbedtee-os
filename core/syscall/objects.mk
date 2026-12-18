@@ -9,7 +9,9 @@ core-syscall-$(CONFIG_SYSCALL) += \
 
 core-syscall-$(CONFIG_POLL) += poll.o
 
-core-syscall-$(CONFIG_POLL) += select.o
+ifeq ($(CONFIG_POLL)$(CONFIG_SYSCALL),yy)
+core-syscall-y += select.o
+endif
 
 core-syscall-$(CONFIG_EPOLL) += epoll.o
 

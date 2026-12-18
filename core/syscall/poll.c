@@ -218,9 +218,9 @@ static void poll_freewait(struct poll_queue *pq)
 }
 
 static int poll_initwait(nfds_t nfds, struct pollfd *fds,
-	struct poll_queue *pq, bool iskerncall)
+	struct poll_queue *pq)
 {
-	int i = 0, ret = -1;
+	int i = 0;
 	int nfds_inline = 0, nfds_alloc = 0;
 
 	pq->fds = NULL;
@@ -233,14 +233,9 @@ static int poll_initwait(nfds_t nfds, struct pollfd *fds,
 
 	nfds_inline = min(nfds, (nfds_t)ARRAY_SIZE(pq->inlinefds));
 
-	if (!iskerncall) {
-		if (copy_from_user(pq->inlinefds, fds,
-			nfds_inline * sizeof(struct pollfd)))
-			return -EFAULT;
-	} else {
-		memcpy(pq->inlinefds, fds,
-			nfds_inline * sizeof(struct pollfd));
-	}
+	if (copy_from_caller(pq->inlinefds, fds,
+		nfds_inline * sizeof(struct pollfd)))
+		return -EFAULT;
 
 	for (i = 0; i < nfds_inline; i++)
 		pq->inlinefds[i].revents = 0;
@@ -252,15 +247,11 @@ static int poll_initwait(nfds_t nfds, struct pollfd *fds,
 		if (!pq->fds)
 			return -ENOMEM;
 
-		if (!iskerncall) {
-			if (copy_from_user(pq->fds, fds + nfds_inline,
-				nfds_alloc * sizeof(struct pollfd))) {
-				ret = -EFAULT;
-				goto out;
-			}
-		} else {
-			memcpy(pq->fds, fds + nfds_inline,
-				nfds_alloc * sizeof(struct pollfd));
+		if (copy_from_caller(pq->fds, fds + nfds_inline,
+			nfds_alloc * sizeof(struct pollfd))) {
+			vfree(pq->fds);
+			pq->fds = NULL;
+			return -EFAULT;
 		}
 
 		for (i = 0; i < nfds_alloc; i++)
@@ -273,12 +264,44 @@ static int poll_initwait(nfds_t nfds, struct pollfd *fds,
 	 */
 	list_add_tail(&pq->node, &current->polls);
 	return 0;
-
-out:
-	poll_freewait(pq);
-	return ret;
 }
 
+static int poll_copy_out(struct pollfd *fds, struct poll_queue *pq)
+{
+	int i = 0, nfds_inline = ARRAY_SIZE(pq->inlinefds);
+	struct pollfd *pfd = NULL;
+
+	for (i = 0; i < pq->nfds; i++) {
+		pfd = i < nfds_inline ? &pq->inlinefds[i] :
+			&pq->fds[i - nfds_inline];
+		if (copy_to_caller(&fds[i].revents, &pfd->revents,
+			sizeof(short)) != 0)
+			return -EFAULT;
+	}
+
+	return 0;
+}
+
+static int poll_wait_common(struct pollfd *fds, nfds_t nfds, int timemsecs)
+{
+	struct poll_queue pq;
+	int ret = -1, cnt = 0;
+
+	ret = poll_initwait(nfds, fds, &pq);
+	if (ret < 0)
+		return ret;
+
+	cnt = do_poll(&pq, timemsecs);
+
+	if ((cnt >= 0) && (poll_copy_out(fds, &pq) != 0))
+		cnt = -EFAULT;
+
+	poll_freewait(&pq);
+
+	return cnt;
+}
+
+#if defined(CONFIG_SYSCALL)
 /*
  * called from user space
  *
@@ -289,11 +312,6 @@ out:
  */
 long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
 {
-	struct pollfd *pfd = NULL;
-	struct poll_queue pq;
-	int ret = -1, i = 0, cnt = 0;
-	int nfds_inline = ARRAY_SIZE(pq.inlinefds);
-
 	/* no fds: a plain interruptible sleep, 0 on timeout (POSIX) */
 	if (nfds == 0)
 		return (msleep_interruptible(timemsecs) > 0) ? -EINTR : 0;
@@ -304,23 +322,12 @@ long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
 	if (nfds > PROCESS_FD_MAX)
 		return -EINVAL;
 
-	ret = poll_initwait(nfds, ufds, &pq, false);
-	if (ret < 0)
-		return ret;
+	if (uaccess_check(ufds, nfds * sizeof(struct pollfd), PG_RW) != 0)
+		return -EFAULT;
 
-	cnt = do_poll(&pq, timemsecs);
-
-	if (cnt >= 0) {
-		for (i = 0; i < nfds; i++) {
-			pfd = i < nfds_inline ? &pq.inlinefds[i] : &pq.fds[i - nfds_inline];
-			copy_to_user(&ufds[i].revents, &pfd->revents, sizeof(short));
-		}
-	}
-
-	poll_freewait(&pq);
-
-	return cnt;
+	return poll_wait_common(ufds, nfds, timemsecs);
 }
+#endif
 
 /*
  * called from kernel space
@@ -332,11 +339,6 @@ long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
  */
 int poll(struct pollfd *fds, nfds_t nfds, int timemsecs)
 {
-	struct pollfd *pfd = NULL;
-	struct poll_queue pq;
-	int ret = -1, i = 0, cnt = 0;
-	int nfds_inline = ARRAY_SIZE(pq.inlinefds);
-
 	/* no fds: a plain interruptible sleep, 0 on timeout (POSIX) */
 	if (nfds == 0)
 		return (msleep_interruptible(timemsecs) > 0) ? -EINTR : 0;
@@ -347,22 +349,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timemsecs)
 	if (nfds > PROCESS_FD_MAX)
 		return -EINVAL;
 
-	ret = poll_initwait(nfds, fds, &pq, true);
-	if (ret < 0)
-		return ret;
-
-	cnt = do_poll(&pq, timemsecs);
-
-	if (cnt >= 0) {
-		for (i = 0; i < nfds; i++) {
-			pfd = i < nfds_inline ? &pq.inlinefds[i] : &pq.fds[i - nfds_inline];
-			memcpy(&fds[i].revents, &pfd->revents, sizeof(short));
-		}
-	}
-
-	poll_freewait(&pq);
-
-	return cnt;
+	return poll_wait_common(fds, nfds, timemsecs);
 }
 
 static void poll_cleanup_t(struct thread *t)

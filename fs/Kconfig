@@ -22,6 +22,7 @@ config DEVFS
 
 config FS_VOLUME_DEV
 	bool "Storages under /dev"
+	depends on SYSCALL
 	depends on DEVFS && (BLK || MTD)
 	default n
 	help

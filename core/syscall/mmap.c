@@ -36,7 +36,7 @@ static void vm_unmap(struct process *proc,
 	struct page *p = NULL;
 
 	for (i = 0; i < nrpages; i++) {
-		pa = user_virt_to_phys_pt(vm->pt, va);
+		pa = user_virt_to_phys(vm->pt, va);
 
 		if (pa != 0) {
 			p = phys_to_page(pa);
@@ -136,7 +136,7 @@ void *vm_mmap(void *addr, size_t length, int prot,
 	if (addr && !page_aligned(addr))
 		return ERR_PTR(-EINVAL);
 
-	if (addr && !access_ok(addr, length))
+	if (addr && !user_range_ok(addr, length))
 		return ERR_PTR(-EFAULT);
 
 	d = fdesc_get(fd);
@@ -227,7 +227,7 @@ int vm_munmap(void *addr, size_t length)
 	struct process *proc = current->proc;
 	unsigned long flags = 0;
 
-	if (!access_ok(addr, length))
+	if (!user_range_ok(addr, length))
 		return -EFAULT;
 
 	vm_lock(proc, &flags);

@@ -15,6 +15,7 @@
 #include <kmalloc.h>
 #include <mutex.h>
 #include <page.h>
+#include <uaccess.h>
 #include <init.h>
 
 #include <lfs.h>
@@ -847,6 +848,25 @@ static int littlefs_refresh(struct littlefs *lfs, struct file *f,
 	return ret;
 }
 
+struct littlefs_buf {
+	struct littlefs *littlefs;
+	struct lfs_file *file;
+};
+
+static ssize_t littlefs_read_chunk(void *ctx, void *buf, size_t len)
+{
+	struct littlefs_buf *b = ctx;
+
+	return lfs_file_read(&b->littlefs->lfs, b->file, buf, len);
+}
+
+static ssize_t littlefs_write_chunk(void *ctx, void *buf, size_t len)
+{
+	struct littlefs_buf *b = ctx;
+
+	return lfs_file_write(&b->littlefs->lfs, b->file, buf, len);
+}
+
 /* @at: read at @off and restore the cursor; otherwise read at the cursor */
 static ssize_t littlefs_read_at(struct file *f, void *buf, size_t cnt,
 		off_t off, bool at)
@@ -855,6 +875,7 @@ static ssize_t littlefs_read_at(struct file *f, void *buf, size_t cnt,
 	lfs_soff_t saved = 0;
 	struct littlefs *lfs = file2littlefs(f);
 	struct littlefs_handle *h = f->priv;
+	struct littlefs_buf b = {0};
 
 	if (!h)
 		return -EBADF;
@@ -890,7 +911,9 @@ static ssize_t littlefs_read_at(struct file *f, void *buf, size_t cnt,
 			goto out;
 	}
 
-	ret = lfs_file_read(&lfs->lfs, h->file.live, buf, cnt);
+	b.littlefs = lfs;
+	b.file = h->file.live;
+	ret = xfer_to_caller(buf, cnt, littlefs_read_chunk, &b);
 
 	if (ret < 0) {
 		h->drifted = true;
@@ -928,6 +951,7 @@ static ssize_t littlefs_write_at(struct file *f, const void *buf, size_t cnt,
 	lfs_soff_t saved = 0;
 	struct littlefs *lfs = file2littlefs(f);
 	struct littlefs_handle *h = f->priv;
+	struct littlefs_buf b = {0};
 
 	if (!h)
 		return -EBADF;
@@ -965,7 +989,9 @@ static ssize_t littlefs_write_at(struct file *f, const void *buf, size_t cnt,
 			goto out;
 	}
 
-	written = lfs_file_write(&lfs->lfs, h->file.live, buf, cnt);
+	b.littlefs = lfs;
+	b.file = h->file.live;
+	written = xfer_from_caller(buf, cnt, littlefs_write_chunk, &b);
 	if (written < 0) {
 		h->drifted = true;
 		h->cursor = saved;

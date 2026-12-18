@@ -425,56 +425,45 @@ static void unmap_cleanup(struct pt_struct *pt)
 	} while (--nr_ptd);
 }
 
-unsigned long user_virt_to_phys(void *_va)
-{
-	unsigned long flags = 0;
-	unsigned long pa = 0, va = (long)_va;
-
-	local_irq_save(flags);
-
-	/* AT S1E0R, Address Translate Stage 1 EL0 Read */
-	asm volatile("at s1e0r, %0\n"
-				:
-				: "r" (va)
-				: "memory", "cc");
-
-	asm volatile("isb\n"
-				"mrs %0, par_el1\n"
-				: "=r" (pa)
-				:
-				: "memory", "cc");
-
-	local_irq_restore(flags);
-
-	/* Translate Fault */
-	if (pa & 1)
-		return 0;
-
-	pa &= (PAGE_MASK & PA_MASK);
-	return pa ? (pa | (va &	(~PAGE_MASK))) : 0;
-}
-
-unsigned long user_virt_to_phys_pt(
-	struct pt_struct *pt, void *_va)
+int arch_page_phys(struct pt_struct *pt, unsigned long va, int prot,
+	unsigned long *pa)
 {
 	ptd_t *ptd = NULL;
 	pmd_t *pmd = NULL;
 	pte_t *pte = NULL;
-	unsigned long pa = 0, va = (long)_va;
-	unsigned long flags = 0;
+	unsigned long val = 0;
+	unsigned long ap = 0;
 
-	local_irq_save(flags);
+	if (!pt || !pa || (va & ~PAGE_MASK))
+		return -EINVAL;
+
 	ptd = ptd_of(pt, va);
-	if (!ptd_null(ptd)) {
-		pmd = pmd_of(ptd, va);
-		if (!pmd_null(pmd)) {
-			pte = pte_of(pmd, va);
-			pa = pte->val & (PAGE_MASK & PA_MASK);
-		}
-	}
-	local_irq_restore(flags);
+	if (ptd_null(ptd))
+		return -EFAULT;
 
-	return pa ? (pa | (va &	(~PAGE_MASK))) : 0;
+	pmd = pmd_of(ptd, va);
+	if (pmd_null(pmd) || !pmd_type_table(pmd))
+		return -EFAULT;
+
+	pte = pte_of(pmd, va);
+	val = pte->val;
+	if (!val)
+		return -EFAULT;
+
+	if (prot != PG_NONE) {
+		ap = val & PT_AP_MASK;
+		if ((ap != KERN_RW_USER_RW) && (ap != KERN_RO_USER_RO))
+			return -EFAULT;
+		if ((prot == PG_RW) && (ap != KERN_RW_USER_RW))
+			return -EFAULT;
+	}
+
+	val &= (PAGE_MASK & PA_MASK);
+	if (!val)
+		return -EFAULT;
+
+	*pa = val;
+	return 0;
 }
 
 /*
@@ -487,7 +476,7 @@ static int arch_access_ok(struct pt_struct *pt,
 	pmd_t *pmd = NULL;
 	pte_t *pte = NULL;
 	size_t checked = 0;
-	unsigned long val = 0;
+	unsigned long val = 0, ap = 0;
 	unsigned long va = (unsigned long)addr;
 	unsigned long cur = 0;
 
@@ -503,17 +492,27 @@ static int arch_access_ok(struct pt_struct *pt,
 		if (pmd_type_table(pmd)) {
 			pte = pte_of(pmd, cur);
 			val = pte->val;
-			checked += PAGE_SIZE;
+			checked += PAGE_SIZE - (cur & (PAGE_SIZE - 1));
 		} else if (pmd_type_sect(pmd)) {
 			val = pmd->val;
-			checked += SECTION_SIZE;
+			checked += SECTION_SIZE - (cur & (SECTION_SIZE - 1));
 		} else
 			return false;
 
-		if (!val || ((prot == PG_RW) &&
-			((val & PT_AP_MASK) != (user_addr(cur)
-				? KERN_RW_USER_RW : KERN_RW_USER_NO))))
+		ap = val & PT_AP_MASK;
+		if (!val)
 			return false;
+		if (user_addr(cur)) {
+			if (!(ap & KERN_RW_USER_RW))
+				return false;
+			if ((prot == PG_RW) && (ap != KERN_RW_USER_RW))
+				return false;
+		} else {
+			if (ap & KERN_RW_USER_RW)
+				return false;
+			if ((prot == PG_RW) && (ap != KERN_RW_USER_NO))
+				return false;
+		}
 	}
 
 	return true;
@@ -531,7 +530,7 @@ int access_user_ok(const void *addr, size_t size,
 	unsigned long flags = 0;
 	struct pt_struct *pt = current->proc->pt;
 
-	if (!access_ok(addr, size))
+	if (!user_range_ok(addr, size))
 		return false;
 
 	spin_lock_irqsave(&pt->lock, flags);
@@ -555,7 +554,7 @@ int access_kern_ok(const void *addr, size_t size,
 	unsigned long flags = 0;
 	struct pt_struct *pt = kpt();
 
-	if (access_ok(addr, size))
+	if (user_range_ok(addr, size))
 		return false;
 
 	spin_lock_irqsave(&pt->lock, flags);

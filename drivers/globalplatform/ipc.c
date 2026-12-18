@@ -14,6 +14,7 @@
 #include <ipc.h>
 #include <errno.h>
 #include <kmalloc.h>
+#include <uaccess.h>
 
 #include <tee_api_types.h>
 #include <tee_api_defines.h>
@@ -27,7 +28,7 @@ static DECLARE_MUTEX(ipc_mutex);
 struct ipc_shm {
 	size_t cnt;
 	off_t offset;
-	struct page **pages;
+	unsigned long *pages;
 	void *va;
 	struct process *proc;
 	struct list_head node;
@@ -69,14 +70,16 @@ static struct ipc_shm *ipc_shm_of(
 	return ret;
 }
 static void *ipc_shm_map(struct process *proc,
-	void *buffer, size_t size)
+	void *buffer, size_t size, int prot)
 {
 	void *shm_va = NULL;
-	struct page **ppages = NULL;
+	unsigned long *ppages = NULL;
 	long nr_pages = 0, ret = -1, i = 0;
 	off_t offset = (unsigned long)buffer & (~PAGE_MASK);
-	unsigned long start = (unsigned long)buffer & PAGE_MASK;
 	struct ipc_shm *shm = NULL;
+
+	if (size > (size_t)-1 - (size_t)offset - (PAGE_SIZE - 1))
+		return ERR_PTR(-EFAULT);
 
 	nr_pages = roundup(size + offset, PAGE_SIZE) >> PAGE_SHIFT;
 
@@ -84,11 +87,9 @@ static void *ipc_shm_map(struct process *proc,
 	if (!ppages)
 		return ERR_PTR(-ENOMEM);
 
-	ret = pin_user_pages(start, nr_pages, ppages);
-	if (ret != nr_pages) {
-		ret = -EFAULT;
+	ret = pin_user_pages(buffer, nr_pages, prot, true, ppages);
+	if (ret != 0)
 		goto out;
-	}
 
 	shm_va = vma_alloc(proc->vm, nr_pages << PAGE_SHIFT);
 	if (!shm_va) {
@@ -97,8 +98,8 @@ static void *ipc_shm_map(struct process *proc,
 	}
 
 	for (i = 0; i < nr_pages; i++) {
-		ret = page_map(ppages[i], proc->pt,
-				shm_va + (PAGE_SIZE * i), PG_RW);
+		ret = map(proc->pt, ppages[i], shm_va + (PAGE_SIZE * i),
+				PAGE_SIZE, prot);
 		if (ret != 0)
 			goto out;
 	}
@@ -128,7 +129,7 @@ static void *ipc_shm_map(struct process *proc,
 
 out:
 	while (--i >= 0)
-		page_unmap(ppages[i], proc->pt, shm_va + (PAGE_SIZE * i));
+		unmap(proc->pt, shm_va + (PAGE_SIZE * i), PAGE_SIZE);
 	vma_free(proc->vm, shm_va);
 	unpin_user_pages(ppages, nr_pages);
 	kfree(ppages);
@@ -154,7 +155,7 @@ static int ipc_shm_unmap(struct process *proc, void *buffer)
 
 	cnt = shm->cnt;
 	while (--cnt >= 0)
-		page_unmap(shm->pages[cnt], proc->pt, shm->va + (PAGE_SIZE * cnt));
+		unmap(proc->pt, shm->va + (PAGE_SIZE * cnt), PAGE_SIZE);
 
 	vma_free(proc->vm, shm->va);
 
@@ -219,7 +220,9 @@ static int ipc_param_get(TEE_Param *params,
 		case TEE_PARAM_TYPE_MEMREF_INOUT:
 			shm_va = ipc_shm_map(t->proc,
 						params[i].memref.buffer,
-						params[i].memref.size);
+						params[i].memref.size,
+						(type == TEE_PARAM_TYPE_MEMREF_INPUT) ?
+							PG_RO : PG_RW);
 			if (IS_ERR_PTR(shm_va)) {
 				ret = PTR_ERR(shm_va);
 				goto out;

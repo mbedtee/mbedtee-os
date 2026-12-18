@@ -28,6 +28,7 @@
 #include <thread.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
+#include <uaccess.h>
 #include <wait.h>
 
 #define EVENTFD_COUNTER_MAX (UINT64_MAX - 1ULL)
@@ -76,7 +77,9 @@ static ssize_t eventfd_file_read(struct file *filp, void *buf, size_t cnt)
 	wakeup(&ec->wq);
 	mutex_unlock(&ec->lock);
 
-	memcpy(buf, &val, sizeof(val));
+	if (copy_to_caller(buf, &val, sizeof(val)) != 0)
+		return -EFAULT;
+
 	return sizeof(val);
 }
 
@@ -92,7 +95,9 @@ static ssize_t eventfd_file_write(struct file *filp, const void *buf, size_t cnt
 	if (cnt < sizeof(val))
 		return -EINVAL;
 
-	memcpy(&val, buf, sizeof(val));
+	if (copy_from_caller(&val, buf, sizeof(val)) != 0)
+		return -EFAULT;
+
 	if (val == 0)
 		return -EINVAL;
 

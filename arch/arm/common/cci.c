@@ -29,7 +29,7 @@ static const struct of_device_id cci_slave_if = {
 
 static int cci_enable_slave(void *base)
 {
-	unsigned long phys = user_virt_to_phys_pt(kpt(), base);
+	unsigned long phys = user_virt_to_phys(kpt(), base);
 
 	if ((ioread32(base + CCI_SLAVE_PORT_CTRL) &
 		(CCI_SUPPORT_SNOOP_REQ | CCI_SUPPORT_DVM_REQ)) == 0) {

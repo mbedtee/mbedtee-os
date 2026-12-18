@@ -22,6 +22,7 @@
 #include <kthread.h>
 
 #include <mutex.h>
+#include <uaccess.h>
 #include <fs.h>
 #include <fatfs.h>
 
@@ -2147,7 +2148,11 @@ static ssize_t __fat_read(struct file *f, void *buf, size_t cnt)
 		}
 
 		rd_bytes = min((size_t)fs->cbytes - unalign, remain);
-		memcpy(dst + rd_off, win + unalign, rd_bytes);
+		if (copy_to_caller(dst + rd_off, win + unalign,
+			rd_bytes) != 0) {
+			err = -EFAULT;
+			goto out;
+		}
 
 		FMSG("clst %d unalign %d\n", (int)clst, (int)unalign);
 
@@ -2327,7 +2332,11 @@ static ssize_t __fat_write(struct file *f, const void *buf, size_t cnt,
 			goto out;
 		}
 
-		memcpy(win + unalign, src + wr_off, wr_bytes);
+		if (copy_from_caller(win + unalign, src + wr_off,
+			wr_bytes) != 0) {
+			err = -EFAULT;
+			goto out;
+		}
 
 		/* a new cluster goes out whole, any other just its sectors */
 		if (fresh) {

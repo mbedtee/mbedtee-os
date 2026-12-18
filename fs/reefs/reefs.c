@@ -22,6 +22,7 @@
 #include <list.h>
 #include <kmalloc.h>
 #include <string.h>
+#include <uaccess.h>
 
 #include <mbedtee_memcmp.h>
 #include <mbedcrypto.h>
@@ -1013,7 +1014,11 @@ static ssize_t reefs_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 			goto out;
 		}
 		rdbytes = min(cnt - offset, sizeof(block->payload) - residue);
-		memcpy(buf + offset, &block->payload[residue], rdbytes);
+		if (copy_to_caller(buf + offset, &block->payload[residue],
+			rdbytes) != 0) {
+			ret = (offset != 0) ? (ssize_t)offset : -EFAULT;
+			goto out;
+		}
 		offset += rdbytes;
 		*pos += rdbytes;
 	}
@@ -1183,7 +1188,11 @@ static ssize_t reefs_write_at(struct file *f, const void *buf, size_t cnt,
 				memset(block->payload, 0, sizeof(block->payload));
 		}
 
-		memcpy(&block->payload[residue], buf + offset, wrbytes);
+		if (copy_from_caller(&block->payload[residue], buf + offset,
+			wrbytes) != 0) {
+			ret = (offset != 0) ? (ssize_t)offset : -EFAULT;
+			goto out;
+		}
 
 		ret = reefs_write_block(fdesc, rpos, block);
 		if (ret < 0)

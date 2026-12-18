@@ -113,8 +113,6 @@ struct page *phys_to_page(unsigned long pa)
 			return pool->pages + (offset >> PAGE_SHIFT);
 	}
 
-	EMSG("pa %lx\n", pa);
-	assert(0);
 	return NULL;
 }
 

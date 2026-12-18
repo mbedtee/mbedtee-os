@@ -19,6 +19,7 @@
 #include <kmalloc.h>
 #include <interrupt.h>
 #include <delay.h>
+#include <uaccess.h>
 #include <sys/poll.h>
 #include <sys/mmap.h>
 
@@ -48,24 +49,54 @@ static void uart_putc(struct uart_port *p, char c)
 
 /*
  * Send cnt bytes, '\n' is expanded to "\r\n" for the console.
+ * The caller holds p->tx_lock.
  */
-static void uart_send(struct uart_port *p, const char *buf, size_t cnt)
+static void uart_send_locked(struct uart_port *p, const char *buf, size_t cnt)
 {
 	size_t i = 0;
-	unsigned long flags = 0;
-
-	if (cnt == 0)
-		return;
-
-	spin_lock_irqsave(&p->tx_lock, flags);
 
 	for (i = 0; i < cnt; i++) {
 		if (buf[i] == '\n')
 			uart_putc(p, '\r');
 		uart_putc(p, buf[i]);
 	}
+}
 
-	spin_unlock_irqrestore(&p->tx_lock, flags);
+static bool uart_tx_lock(struct uart_port *p, unsigned long *flags)
+{
+	int cpu = 0;
+
+	local_irq_save(*flags);
+	cpu = percpu_id();
+	if (atomic_read(&p->tx_owner) == cpu)
+		return false;
+
+	spin_lock(&p->tx_lock);
+	atomic_set(&p->tx_owner, cpu);
+	return true;
+}
+
+static void uart_tx_unlock(struct uart_port *p, unsigned long flags,
+	bool owned)
+{
+	if (owned) {
+		atomic_set(&p->tx_owner, -1);
+		spin_unlock(&p->tx_lock);
+	}
+	local_irq_restore(flags);
+}
+
+static void uart_send(struct uart_port *p, const char *buf, size_t cnt)
+{
+	unsigned long flags = 0;
+	bool owned = false;
+
+	if (cnt == 0)
+		return;
+
+	owned = uart_tx_lock(p, &flags);
+	uart_send_locked(p, buf, cnt);
+	uart_tx_unlock(p, flags, owned);
 }
 
 /*
@@ -90,6 +121,21 @@ static ssize_t uart_recv(struct uart_port *p, char *buf, size_t cnt)
 	spin_unlock_irqrestore(&p->rx_lock, flags);
 
 	return pos;
+}
+
+static ssize_t uart_read_chunk(void *ctx, void *buf, size_t len)
+{
+	struct uart_port *p = ctx;
+
+	return uart_recv(p, buf, len);
+}
+
+static ssize_t uart_write_chunk(void *ctx, void *buf, size_t len)
+{
+	struct uart_port *p = ctx;
+
+	uart_send_locked(p, buf, len);
+	return len;
 }
 
 ssize_t uart_rx_poll(struct uart_port *p)
@@ -249,7 +295,7 @@ static ssize_t uart_read(struct file *f,
 		if ((f->flags & O_NONBLOCK) && p->rd == p->wr)
 			return -EAGAIN;
 
-		n = uart_recv(p, buf, count);
+		n = xfer_to_caller(buf, count, uart_read_chunk, p);
 		if (n != 0)
 			return n;
 
@@ -262,6 +308,9 @@ static ssize_t uart_write(struct file *f,
 	const void *buf, size_t count)
 {
 	struct uart_port *p = f->priv;
+	unsigned long flags = 0;
+	bool owned = false;
+	ssize_t ret = 0;
 
 	if (!p)
 		return -ENODEV;
@@ -272,9 +321,11 @@ static ssize_t uart_write(struct file *f,
 	if (count == 0)
 		return 0;
 
-	uart_send(p, buf, count);
+	owned = uart_tx_lock(p, &flags);
+	ret = xfer_from_caller(buf, count, uart_write_chunk, p);
+	uart_tx_unlock(p, flags, owned);
 
-	return count;
+	return ret;
 }
 
 static int uart_poll(struct file *f, struct poll_table *wait)
@@ -498,6 +549,8 @@ void __init uart_early_init(void)
 			p = kzalloc(sizeof(struct uart_port));
 			if (!p)
 				continue;
+
+			atomic_set(&p->tx_owner, -1);
 
 			ret = uart_parse_dts(p, child);
 			if (ret != 0) {

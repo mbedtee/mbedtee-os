@@ -219,29 +219,37 @@ void unmap(struct pt_struct *pt, void *_va, unsigned long size)
 	}
 }
 
-unsigned long user_virt_to_phys(void *va)
-{
-	return user_virt_to_phys_pt(current->proc->pt, va);
-}
-
-unsigned long user_virt_to_phys_pt(struct pt_struct *pt, void *_va)
+int arch_page_phys(struct pt_struct *pt, unsigned long va, int prot,
+	unsigned long *pa)
 {
 	ptd_t *ptd = NULL;
 	pte_t *pte = NULL;
-	unsigned long pa = 0, va = (long)_va;
-	unsigned long flags = 0;
+	unsigned long val = 0;
 
-	local_irq_save(flags);
+	if (!pt || !pa || (va & ~PAGE_MASK))
+		return -EINVAL;
+
 	ptd = ptd_of(pt, va);
-	if (!ptd_null(ptd)) {
-		pte = pte_of(ptd, va);
-		pa = pte->val & (TLB_PFN_MASK << TLB_PFN_SHIFT);
-		if (pa)
-			pa = tlbpfn_to_phys(pa);
-	}
-	local_irq_restore(flags);
+	if (ptd_null(ptd))
+		return -EFAULT;
 
-	return pa ? (pa | (va &	(~PAGE_MASK))) : 0;
+	pte = pte_of(ptd, va);
+	val = pte->val;
+	if (!(val & TLB_VALID))
+		return -EFAULT;
+	if ((prot == PG_RW) && !(val & TLB_WRITEABLE))
+		return -EFAULT;
+
+	val &= (TLB_PFN_MASK << TLB_PFN_SHIFT);
+	if (!val)
+		return -EFAULT;
+
+	val = tlbpfn_to_phys(val) & PAGE_MASK;
+	if (!val)
+		return -EFAULT;
+
+	*pa = val;
+	return 0;
 }
 
 /*
@@ -255,19 +263,21 @@ static int arch_access_ok(struct pt_struct *pt,
 	size_t checked = 0;
 	unsigned long pteval = 0;
 	unsigned long va = (unsigned long)addr;
+	unsigned long cur = 0;
 
 	while (checked < size) {
-		ptd = ptd_of(pt, va + checked);
+		cur = va + checked;
+		ptd = ptd_of(pt, cur);
 		if (ptd_null(ptd))
 			return false;
 
-		pte = pte_of(ptd, va + checked);
+		pte = pte_of(ptd, cur);
 		pteval = pte->val;
-		if (!pteval || ((prot == PG_RW) &&
-			!(pteval & TLB_WRITEABLE)))
+		if (!pteval || !(pteval & TLB_VALID) ||
+			((prot == PG_RW) && !(pteval & TLB_WRITEABLE)))
 			return false;
 
-		checked += PAGE_SIZE;
+		checked += PAGE_SIZE - (cur & (PAGE_SIZE - 1));
 	}
 
 	return true;
@@ -285,7 +295,7 @@ int access_user_ok(const void *addr, size_t size,
 	unsigned long flags = 0;
 	struct pt_struct *pt = current->proc->pt;
 
-	if (!access_ok(addr, size))
+	if (!user_range_ok(addr, size))
 		return false;
 
 	spin_lock_irqsave(&pt->lock, flags);
@@ -312,7 +322,7 @@ int access_kern_ok(const void *addr, size_t size,
 	if (KSEG0_REGION(addr) || KSEG1_REGION(addr))
 		return true;
 
-	if (access_ok(addr, size))
+	if (user_range_ok(addr, size))
 		return false;
 
 	spin_lock_irqsave(&pt->lock, flags);

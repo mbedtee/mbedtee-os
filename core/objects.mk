@@ -26,4 +26,5 @@ core-$(CONFIG_VMALLOC) += vmalloc.o
 
 core-$(CONFIG_RAMFS) += ramfs.o
 
-core-$(CONFIG_USER) += pthread.o process_config.o process.o
+core-$(CONFIG_USER) += pthread.o process_config.o process.o uaccess.o \
+	page_user.o

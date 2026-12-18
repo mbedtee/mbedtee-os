@@ -16,6 +16,7 @@
 #include <kmalloc.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
+#include <uaccess.h>
 
 #include <ksignal.h>
 
@@ -65,7 +66,7 @@ static inline size_t pipe_free(const struct pipe_core *pc)
 	return PIPE_CAPACITY - pipe_used(pc);
 }
 
-static size_t pipe_read_locked(struct pipe_core *pc, void *dst, size_t cnt)
+static ssize_t pipe_read_locked(struct pipe_core *pc, void *dst, size_t cnt)
 {
 	size_t n = cnt;
 	size_t remain = 0;
@@ -77,11 +78,14 @@ static size_t pipe_read_locked(struct pipe_core *pc, void *dst, size_t cnt)
 
 	if (rd + n > PIPE_CAPACITY) {
 		remain = rd + n - PIPE_CAPACITY;
-		memcpy(dst, &pc->buf[rd], n - remain);
-		memcpy((uint8_t *)dst + (n - remain), &pc->buf[0], remain);
+		if (copy_to_caller(dst, &pc->buf[rd], n - remain) != 0 ||
+			copy_to_caller((uint8_t *)dst + (n - remain),
+				&pc->buf[0], remain) != 0)
+			return -EFAULT;
 		rd = remain;
 	} else {
-		memcpy(dst, &pc->buf[rd], n);
+		if (copy_to_caller(dst, &pc->buf[rd], n) != 0)
+			return -EFAULT;
 		rd += n;
 		if (rd == PIPE_CAPACITY)
 			rd = 0;
@@ -94,7 +98,8 @@ static size_t pipe_read_locked(struct pipe_core *pc, void *dst, size_t cnt)
 	return n;
 }
 
-static size_t pipe_write_locked(struct pipe_core *pc, const void *src, size_t cnt)
+static ssize_t pipe_write_locked(struct pipe_core *pc, const void *src,
+	size_t cnt)
 {
 	size_t n = cnt;
 	size_t remain = 0;
@@ -105,11 +110,15 @@ static size_t pipe_write_locked(struct pipe_core *pc, const void *src, size_t cn
 
 	if (wr + n > PIPE_CAPACITY) {
 		remain = wr + n - PIPE_CAPACITY;
-		memcpy(&pc->buf[wr], src, n - remain);
-		memcpy(&pc->buf[0], (const uint8_t *)src + (n - remain), remain);
+		if (copy_from_caller(&pc->buf[wr], src, n - remain) != 0 ||
+			copy_from_caller(&pc->buf[0],
+				(const uint8_t *)src + (n - remain),
+				remain) != 0)
+			return -EFAULT;
 		wr = remain;
 	} else {
-		memcpy(&pc->buf[wr], src, n);
+		if (copy_from_caller(&pc->buf[wr], src, n) != 0)
+			return -EFAULT;
 		wr += n;
 		if (wr == PIPE_CAPACITY)
 			wr = 0;
@@ -210,7 +219,10 @@ static ssize_t pipe_write(struct file *filp, const void *buf, size_t cnt)
 			}
 		}
 
-		pipe_write_locked(pc, buf, cnt);
+		ret = pipe_write_locked(pc, buf, cnt);
+		if (ret < 0)
+			goto out;
+
 		written = cnt;
 	} else {
 		while (written < cnt) {
@@ -235,8 +247,14 @@ static ssize_t pipe_write(struct file *filp, const void *buf, size_t cnt)
 				}
 			}
 
-			written += pipe_write_locked(pc, (const uint8_t *)buf + written,
+			ret = pipe_write_locked(pc, (const uint8_t *)buf + written,
 				cnt - written);
+			if (ret < 0) {
+				ret = (written != 0) ? (ssize_t)written : ret;
+				goto out;
+			}
+
+			written += ret;
 		}
 	}
 

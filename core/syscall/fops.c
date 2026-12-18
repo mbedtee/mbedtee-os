@@ -117,7 +117,7 @@ long do_syscall_close(int fd)
 
 long do_syscall_read(int fd, void *buf, size_t n)
 {
-	if (!access_ok(buf, n))
+	if (uaccess_check(buf, n, PG_RW) != 0)
 		return -EFAULT;
 
 	return sys_read(fd, buf, n);
@@ -125,7 +125,7 @@ long do_syscall_read(int fd, void *buf, size_t n)
 
 long do_syscall_write(int fd, const void *buf, size_t n)
 {
-	if (!access_ok(buf, n))
+	if (uaccess_check(buf, n, PG_RO) != 0)
 		return -EFAULT;
 
 	return sys_write(fd, buf, n);
@@ -133,7 +133,7 @@ long do_syscall_write(int fd, const void *buf, size_t n)
 
 long do_syscall_pread(int fd, void *buf, size_t n, off_t offset)
 {
-	if (!access_ok(buf, n))
+	if (uaccess_check(buf, n, PG_RW) != 0)
 		return -EFAULT;
 
 	return sys_pread(fd, buf, n, offset);
@@ -142,7 +142,7 @@ long do_syscall_pread(int fd, void *buf, size_t n, off_t offset)
 long do_syscall_pwrite(int fd, const void *buf, size_t n,
 	off_t offset)
 {
-	if (!access_ok(buf, n))
+	if (uaccess_check(buf, n, PG_RO) != 0)
 		return -EFAULT;
 
 	return sys_pwrite(fd, buf, n, offset);
@@ -309,8 +309,25 @@ long do_syscall_rmdir(const char *name)
 
 long do_syscall_readdir(int fd, void *buf, size_t cnt)
 {
-	if (!access_ok(buf, cnt))
+	struct dirent *kbuf = NULL;
+	size_t len = 0;
+	ssize_t ret = 0;
+
+	len = min(cnt, (size_t)PAGE_SIZE);
+	if (!user_range_ok(buf, cnt) ||
+		uaccess_check(buf, len, PG_RW) != 0)
 		return -EFAULT;
 
-	return sys_readdir(fd, buf, cnt);
+	kbuf = kmalloc(len ? len : 1);
+	if (!kbuf)
+		return -ENOMEM;
+
+	ret = sys_readdir(fd, kbuf, len);
+	if (ret > (ssize_t)len)
+		ret = -EIO;
+	else if ((ret > 0) && (copy_to_caller(buf, kbuf, ret) != 0))
+		ret = -EFAULT;
+
+	kfree(kbuf);
+	return ret;
 }

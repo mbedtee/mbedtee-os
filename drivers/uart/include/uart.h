@@ -13,6 +13,7 @@ extern "C" {
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <atomic.h>
 #include <interrupt.h>
 #include <workqueue.h>
 
@@ -28,6 +29,8 @@ struct uart_port {
 	unsigned char regshift;
 	unsigned char regiowidth;
 	struct spinlock tx_lock;
+	/* CPU id currently holding tx_lock, -1 when free */
+	struct atomic_num tx_owner;
 	struct spinlock rx_lock;
 	unsigned int rd, wr;
 	/* set by the core while the port is suspended: transmit is dropped */

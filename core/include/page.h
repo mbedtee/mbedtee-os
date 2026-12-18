@@ -38,6 +38,7 @@ extern "C" {
 #endif
 
 #include <mmu.h>
+#include <stdbool.h>
 #include <atomic.h>
 #include <debugfs.h>
 
@@ -96,6 +97,23 @@ void page_get(struct page *p);
  */
 void page_put(struct page *p);
 
+#if defined(CONFIG_USER)
+/*
+ * Pin the pages covering [@addr, @addr + @nr_pages * PAGE_SIZE).
+ * @addr is rounded down to a page boundary. With @fault_in, fault in a
+ * missing lazy VMA page before retrying; vm_fault() may sleep. Without
+ * @fault_in only present pages are pinned and the call does not sleep.
+ * On success stores one physical address per entry in @pages. Pool pages
+ * hold a page reference; a mapping from outside the page pools must stay
+ * mapped by its owner while pinned. On failure releases what it pinned
+ * and clears @pages.
+ */
+int pin_user_pages(const void *addr, size_t nr_pages, int prot,
+	bool fault_in, unsigned long *pages);
+
+void unpin_user_pages(unsigned long *pages, size_t nr_pages);
+#endif
+
 /*
  * allocate 'num' of contiguous pages, 'num' shall be power of 2
  * return the kernel virtual address
@@ -107,10 +125,6 @@ void *pages_alloc_continuous(unsigned long flags, unsigned long num);
  */
 void pages_free_continuous(void *va);
 
-int pin_user_pages(unsigned long start, int nr_pages, struct page **pages);
-
-void unpin_user_pages(struct page **pages, int nr_pages);
-
 size_t pages_sizeof(struct page *p);
 
 /*
@@ -119,7 +133,7 @@ size_t pages_sizeof(struct page *p);
 unsigned long page_to_phys(struct page *p);
 
 /*
- * physical address to page
+ * physical address to page, or NULL when no page pool covers it
  */
 struct page *phys_to_page(unsigned long pa);
 

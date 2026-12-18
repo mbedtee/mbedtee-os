@@ -82,30 +82,34 @@ static void process_cleanup_run(struct process *p)
 static int process_argv_info(char * const *argv,
 	unsigned long *arglens, int *argc)
 {
-	int i = 0, ret = -1, cnt = 0;
+	int i = 0, ret = 0, cnt = 0;
+	const char *arg = NULL;
+	bool user = user_addr(argv);
 
-	if (user_addr(argv)) {
-		if (!access_ok(argv, sizeof(char *)))
-			return -EFAULT;
+	if (user && !user_range_ok(argv, sizeof(char *)))
+		return -EFAULT;
 
-		while ((i < MAX_ARGV_NUM) && argv[i]) {
-			ret = strnlen_user(argv[i], MAX_ARGSTR_SIZE);
-			if (ret < 0)
-				return ret;
-
-			cnt += ret;
-			arglens[i++] = ret;
-
-			if (((uintptr_t)&argv[i] & ~PAGE_MASK) == 0 &&
-				!access_ok(&argv[i], sizeof(char *)))
+	while (i < MAX_ARGV_NUM) {
+		if (user) {
+			if (copy_from_user(&arg, &argv[i], sizeof(arg)) != 0)
 				return -EFAULT;
+		} else {
+			arg = argv[i];
 		}
-	} else {
-		while ((i < MAX_ARGV_NUM) && argv[i]) {
-			ret = strnlen(argv[i], MAX_ARGSTR_SIZE);
-			cnt += ret;
-			arglens[i++] = ret;
-		}
+
+		if (!arg)
+			break;
+
+		if (user)
+			ret = strnlen_user(arg, MAX_ARGSTR_SIZE);
+		else
+			ret = strnlen(arg, MAX_ARGSTR_SIZE);
+
+		if (ret < 0)
+			return ret;
+
+		cnt += ret;
+		arglens[i++] = ret;
 	}
 
 	*argc = i;
@@ -148,10 +152,21 @@ static int process_alloc_argv(struct process *proc,
 	struct argv *m = NULL;
 	void *uva = NULL;
 	unsigned long *arglens = NULL;
+	bool user = false;
+	char *first_arg = NULL;
 	int kmgrsize = 0;
 
-	if (!argv || !argv[0])
+	user = argv && user_addr(argv);
+	if (user) {
+		if (copy_from_user(&first_arg, argv, sizeof(first_arg)) != 0)
+			return -EFAULT;
+		if (!first_arg) {
+			argv = _argv;
+			user = false;
+		}
+	} else if (!argv || !argv[0]) {
 		argv = _argv;
+	}
 
 	dst = pages_alloc_continuous(PG_RW | PG_ZERO, 1);
 	if (!dst)
@@ -200,7 +215,14 @@ static int process_alloc_argv(struct process *proc,
 
 	for (i = 0; i < argc; i++) {
 		off = 0;
-		arg = argv[i];
+		if (user) {
+			if (copy_from_user(&arg, &argv[i], sizeof(arg)) != 0) {
+				ret = -EFAULT;
+				goto err;
+			}
+		} else {
+			arg = argv[i];
+		}
 		orilen = len = arglens[i] + 1;
 
 		while (len > 0) {
@@ -236,7 +258,7 @@ static int process_alloc_argv(struct process *proc,
 			}
 
 			nrbytes = min(len, (int)(PAGE_SIZE - (pos & ~PAGE_MASK)));
-			if (user_addr(argv)) {
+			if (user) {
 				if (copy_from_user(dst, arg + off, nrbytes)) {
 					ret = -EFAULT;
 					goto err;

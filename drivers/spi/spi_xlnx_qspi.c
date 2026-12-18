@@ -15,7 +15,6 @@
 #include <driver.h>
 #include <kmalloc.h>
 #include <kvma.h>
-#include <page.h>
 #include <init.h>
 #include <interrupt.h>
 #include <cache.h>
@@ -53,9 +52,6 @@
 #define XLNX_DMA_ADDR_MSB_MASK		0x1ffff
 /* a whole word per transfer, and a run long enough to be worth it */
 #define XLNX_DMA_MIN_LEN		8
-/* a transfer never spans more pages than this before falling back */
-#define XLNX_DMA_MAX_PAGES		4
-
 #define XLNX_SEL_GQSPI			0x1
 #define XLNX_ENABLE			0x1
 #define XLNX_IDR_ALL			0xfbe
@@ -457,31 +453,14 @@ static int xlnx_transfer_one(struct spi_controller *ctrl,
 }
 
 /*
- * Where the engine may write: one physically contiguous run. A linear-map
- * buffer is ready as it stands; a user buffer is pinned and taken when its
- * pages happen to be laid out that way.
+ * Where the engine may write: one physically contiguous run. MTD callers
+ * pass kernel buffers; the uaccess transfer helpers turn user memory into
+ * direct-map pages before it reaches the flash.
  */
-struct xlnx_dma_rx {
-	unsigned long pa;
-	struct page *pages[XLNX_DMA_MAX_PAGES];
-	unsigned int nr_pages;
-};
-
-static void xlnx_dma_release(struct xlnx_dma_rx *d)
-{
-	if (d->nr_pages != 0)
-		unpin_user_pages(d->pages, d->nr_pages);
-	d->nr_pages = 0;
-}
-
 static bool xlnx_dma_setup(const struct spi_flash_read *r,
-		struct xlnx_dma_rx *d)
+		unsigned long *pa)
 {
 	unsigned long va = (unsigned long)r->buf;
-	unsigned long start = 0, run = 0;
-	unsigned int i = 0, want = 0, pinned = 0;
-
-	d->nr_pages = 0;
 
 	if (r->len < XLNX_DMA_MIN_LEN)
 		return false;
@@ -489,47 +468,15 @@ static bool xlnx_dma_setup(const struct spi_flash_read *r,
 		return false;
 	if ((va & 3) != 0)
 		return false;
-
-	if (va >= USER_VA_TOP) {
-		/* vmalloc memory is scattered over the physical memory */
-		if (kvma_contains(r->buf))
-			return false;
-
-		d->pa = virt_to_phys(r->buf);
-		return true;
-	}
-
-	/* the buffer is in a user page table: pin what it covers */
-	start = va & PAGE_MASK;
-	want = ((va + r->len - 1) >> PAGE_SHIFT) - (va >> PAGE_SHIFT) + 1;
-	if (want > XLNX_DMA_MAX_PAGES)
+	if (va < USER_VA_TOP)
 		return false;
 
-	pinned = pin_user_pages(start, want, d->pages);
-	if (pinned != want)
-		goto err;
+	/* vmalloc memory is scattered over the physical memory */
+	if (kvma_contains(r->buf))
+		return false;
 
-	/* one run or nothing: the engine walks the addresses itself */
-	for (i = 0; i < want; i++) {
-		if (i == 0) {
-			run = page_to_phys(d->pages[0]);
-			continue;
-		}
-
-		if (page_to_phys(d->pages[i]) != (run + (i << PAGE_SHIFT)))
-			goto err;
-	}
-
-	d->nr_pages = want;
-	d->pa = run + (va & ~PAGE_MASK);
-
+	*pa = virt_to_phys(r->buf);
 	return true;
-
-err:
-	/* a short pin left the pages it did not reach untouched */
-	if (pinned != 0)
-		unpin_user_pages(d->pages, pinned);
-	return false;
 }
 
 static void xlnx_dma_arm(struct spi_xlnx *qspi, unsigned long pa, size_t len)
@@ -582,7 +529,7 @@ static int xlnx_flash_read_once(struct spi_xlnx *qspi,
 		size_t hlen, unsigned int base, bool want_dma, bool *used_dma)
 {
 	unsigned int mode = xlnx_nbits_mode(r->nbits);
-	struct xlnx_dma_rx dma;
+	unsigned long dma_pa = 0;
 	bool dma_used = false;
 	int ret = 0;
 
@@ -600,12 +547,12 @@ static int xlnx_flash_read_once(struct spi_xlnx *qspi,
 		r->len);
 
 	if (want_dma)
-		dma_used = xlnx_dma_setup(r, &dma);
+		dma_used = xlnx_dma_setup(r, &dma_pa);
 
 	if (dma_used) {
 		/* clean the range first: a dirty line evicted mid-write lands on it */
 		flush_cache(r->buf, r->len);
-		xlnx_dma_arm(qspi, dma.pa, r->len);
+		xlnx_dma_arm(qspi, dma_pa, r->len);
 		xlnx_start_dma(qspi);
 	} else {
 		xlnx_start(qspi);
@@ -634,10 +581,8 @@ static int xlnx_flash_read_once(struct spi_xlnx *qspi,
 	invalidate_cache(r->buf, r->len);
 
 out:
-	if (dma_used) {
+	if (dma_used)
 		xlnx_stop_dma(qspi);
-		xlnx_dma_release(&dma);
-	}
 
 	return ret;
 }

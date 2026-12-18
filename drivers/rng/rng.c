@@ -11,6 +11,7 @@
 #include <list.h>
 #include <sched.h>
 #include <trace.h>
+#include <uaccess.h>
 #include <driver.h>
 
 static struct {
@@ -52,6 +53,13 @@ static int rng_close(struct file *f)
 	return 0;
 }
 
+static ssize_t rng_read_chunk(void *ctx, void *buf, size_t len)
+{
+	const struct rng_struct *p = ctx;
+
+	return p->read(p, buf, len);
+}
+
 static ssize_t rng_read(struct file *f,
 	void *buf, size_t count)
 {
@@ -63,7 +71,7 @@ static ssize_t rng_read(struct file *f,
 	if (!buf)
 		return -EINVAL;
 
-	return p->read(p, buf, count);
+	return xfer_to_caller(buf, count, rng_read_chunk, (void *)p);
 }
 
 static int rng_suspend(struct device *dev)

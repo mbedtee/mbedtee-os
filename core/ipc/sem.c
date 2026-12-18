@@ -26,6 +26,7 @@
 #include <ksignal.h>
 #include <process.h>
 #include <semaphore.h>
+#include <uaccess.h>
 
 #define SEM_FS_MOUNT "/sema"
 
@@ -712,7 +713,9 @@ static ssize_t sem_read_file(struct file *f, void *buf, size_t cnt)
 	if (l >= cnt)
 		return -EMSGSIZE;
 
-	memcpy(buf, info, l + 1);
+	if (copy_to_caller(buf, info, l + 1) != 0)
+		return -EFAULT;
+
 	return l + 1;
 }
 

@@ -44,8 +44,10 @@ static int do_open_session(void *uid,
 
 	ret = ipc_session_open(&uuid, timeout, type, param);
 
-	if (type != TEE_PARAM_TYPE_NONE)
-		copy_to_user(p, &param, sizeof(param));
+	if (type != TEE_PARAM_TYPE_NONE) {
+		if (copy_to_user(p, &param, sizeof(param)) != 0)
+			return -EFAULT;
+	}
 
 	return ret;
 }
@@ -64,8 +66,10 @@ static int do_invoke_session(pid_t tid,
 
 	ret = ipc_session_invoke(tid, timeout, cmd, type, param);
 
-	if (type != TEE_PARAM_TYPE_NONE)
-		copy_to_user(p, &param, sizeof(param));
+	if (type != TEE_PARAM_TYPE_NONE) {
+		if (copy_to_user(p, &param, sizeof(param)) != 0)
+			return -EFAULT;
+	}
 
 	return ret;
 }

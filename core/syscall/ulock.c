@@ -19,11 +19,16 @@
 
 #include "ulock.h"
 
+struct ulock_wait {
+	struct atomic_num *l;
+	void *key;
+};
+
 static int __writer_locked(struct thread *curr,
-	uint32_t *ulock, pid_t *owner)
+	struct ulock_wait *uw, pid_t *owner)
 {
 	int val = 0, wrval = 0;
-	struct atomic_num *l = (struct atomic_num *)ulock;
+	struct atomic_num *l = uw->l;
 
 	do {
 		if (atomic_compare_set(l, &val, PTHREAD_LOCK_WRLOCK))
@@ -58,10 +63,10 @@ static int __writer_locked(struct thread *curr,
 	return false;
 }
 
-static int __reader_locked(uint32_t *ulock)
+static int __reader_locked(struct ulock_wait *uw)
 {
 	int val = 0, rdval = 0;
-	struct atomic_num *l = (struct atomic_num *)ulock;
+	struct atomic_num *l = uw->l;
 
 	while ((val & PTHREAD_LOCK_WRLOCK) == 0) {
 		rdval = (val + PTHREAD_LOCK_READER) | PTHREAD_LOCK_RDLOCK;
@@ -88,7 +93,7 @@ static int __reader_locked(uint32_t *ulock)
 }
 
 static int __wait_writer_lock(struct thread *t,
-	uint32_t *l, pid_t *owner, uint64_t usecs)
+	struct ulock_wait *uw, pid_t *owner, uint64_t usecs)
 {
 	int ret = 0;
 	long remain = 0;
@@ -100,11 +105,12 @@ static int __wait_writer_lock(struct thread *t,
 	 * if timeout == 0, then wait infinitely
 	 */
 	if (usecs == 0) {
-		ret = wait_event_priv_interruptible(wq, __writer_locked(t, l, owner), l);
+		ret = wait_event_priv_interruptible(wq,
+				__writer_locked(t, uw, owner), uw->key);
 		ret = (ret != -EINTR) ? 0 : ret;
 	} else {
 		remain = wait_event_timeout_priv_interruptible(wq,
-				__writer_locked(t, l, owner), usecs, l);
+				__writer_locked(t, uw, owner), usecs, uw->key);
 		ret = (remain > 0) ? 0 : (remain == 0) ? -ETIMEDOUT : remain;
 	}
 
@@ -116,7 +122,7 @@ static int __wait_writer_lock(struct thread *t,
 }
 
 static int __wait_reader_lock(struct thread *t,
-	uint32_t *l, uint64_t usecs)
+	struct ulock_wait *uw, uint64_t usecs)
 {
 	int ret = 0;
 	long remain = 0;
@@ -128,11 +134,12 @@ static int __wait_reader_lock(struct thread *t,
 	 * if timeout == 0, then wait infinitely
 	 */
 	if (usecs == 0) {
-		ret = wait_event_priv_interruptible(wq, __reader_locked(l), l);
+		ret = wait_event_priv_interruptible(wq,
+				__reader_locked(uw), uw->key);
 		ret = (ret != -EINTR) ? 0 : ret;
 	} else {
 		remain = wait_event_timeout_priv_interruptible(wq,
-				__reader_locked(l), usecs, l);
+				__reader_locked(uw), usecs, uw->key);
 		ret = (remain > 0) ? 0 : (remain == 0) ? -ETIMEDOUT : remain;
 	}
 
@@ -148,16 +155,26 @@ long do_syscall_wait_rdlock(struct thread_ctx *regs)
 {
 	uint32_t *ulock = (void *)regs->r[ARG_REG + 1];
 	long timeout = regs->r[ARG_REG + 2];
-
-	local_irq_disable();
+	struct ulock_wait uw = {0};
+	unsigned long pa = 0;
+	long ret = 0;
 
 	if ((long)ulock & (sizeof(uint32_t) - 1))
 		return -EFAULT;
 
-	if (!access_ok(ulock, sizeof(uint32_t)))
+	if (pin_user_pages(ulock, 1, PG_RW, true, &pa) != 0)
 		return -EFAULT;
 
-	return __wait_reader_lock(current, ulock, timeout);
+	uw.l = (struct atomic_num *)((char *)phys_to_virt(pa) +
+		((unsigned long)ulock & ~PAGE_MASK));
+	uw.key = ulock;
+
+	local_irq_disable();
+
+	ret = __wait_reader_lock(current, &uw, timeout);
+
+	unpin_user_pages(&pa, 1);
+	return ret;
 }
 
 /*
@@ -168,16 +185,26 @@ long do_syscall_wait_wrlock(struct thread_ctx *regs)
 	uint32_t *ulock = (void *)regs->r[ARG_REG + 1];
 	pid_t owner = regs->r[ARG_REG + 2];
 	long timeout = regs->r[ARG_REG + 3];
-
-	local_irq_disable();
+	struct ulock_wait uw = {0};
+	unsigned long pa = 0;
+	long ret = 0;
 
 	if ((long)ulock & (sizeof(uint32_t) - 1))
 		return -EFAULT;
 
-	if (!access_ok(ulock, sizeof(uint32_t)))
+	if (pin_user_pages(ulock, 1, PG_RW, true, &pa) != 0)
 		return -EFAULT;
 
-	return __wait_writer_lock(current, ulock, &owner, timeout);
+	uw.l = (struct atomic_num *)((char *)phys_to_virt(pa) +
+		((unsigned long)ulock & ~PAGE_MASK));
+	uw.key = ulock;
+
+	local_irq_disable();
+
+	ret = __wait_writer_lock(current, &uw, &owner, timeout);
+
+	unpin_user_pages(&pa, 1);
+	return ret;
 }
 
 long do_syscall_wake_lock(struct thread_ctx *regs)
@@ -191,7 +218,7 @@ long do_syscall_wake_lock(struct thread_ctx *regs)
 		return -EINVAL;
 
 	if (ulock) {
-		if (!access_ok(ulock, sizeof(uint32_t)))
+		if (!user_range_ok(ulock, sizeof(uint32_t)))
 			return -EFAULT;
 		__wakeup(&current->proc->wq, ulock);
 	}

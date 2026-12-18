@@ -319,14 +319,15 @@ out:
 	return NULL;
 }
 
-static void msgq_write_msg(struct msg *m,
+static int msgq_write_msg(struct msg *m,
 	const char *msg_ptr, size_t msg_len)
 {
 	size_t nrbytes = 0;
 	struct msg_block *mb = NULL;
 
 	nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*m));
-	memcpy(m + 1, msg_ptr, nrbytes);
+	if (copy_from_caller(m + 1, msg_ptr, nrbytes) != 0)
+		return -EFAULT;
 
 	mb = m->blks;
 	msg_len -= nrbytes;
@@ -334,12 +335,15 @@ static void msgq_write_msg(struct msg *m,
 
 	while (mb) {
 		nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*mb));
-		memcpy(mb + 1, msg_ptr, nrbytes);
+		if (copy_from_caller(mb + 1, msg_ptr, nrbytes) != 0)
+			return -EFAULT;
 
 		mb = mb->next;
 		msg_len -= nrbytes;
 		msg_ptr += nrbytes;
 	}
+
+	return 0;
 }
 
 static void msgq_insert_msg(struct msg *m,
@@ -441,7 +445,11 @@ int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
 
 	m->prio = msg_prio;
 	m->size = msg_len;
-	msgq_write_msg(m, msg_ptr, msg_len);
+	if (msgq_write_msg(m, msg_ptr, msg_len) != 0) {
+		msgq_free_msg(msgn->acct, m);
+		ret = -EFAULT;
+		goto outf;
+	}
 
 	tfs_lock_node(n);
 
@@ -521,14 +529,15 @@ static int mq_rd_wait(struct msgq_fnode *msgn,
 	return 0;
 }
 
-static void msgq_read_msg(struct msg *m,
+static int msgq_read_msg(struct msg *m,
 	char *msg_ptr, size_t msg_len)
 {
 	size_t nrbytes = 0;
 	struct msg_block *mb = NULL;
 
 	nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*m));
-	memcpy(msg_ptr, m + 1, nrbytes);
+	if (copy_to_caller(msg_ptr, m + 1, nrbytes) != 0)
+		return -EFAULT;
 
 	mb = m->blks;
 	msg_len -= nrbytes;
@@ -536,12 +545,15 @@ static void msgq_read_msg(struct msg *m,
 
 	while (mb) {
 		nrbytes = min(msg_len, (size_t)PAGE_SIZE - sizeof(*mb));
-		memcpy(msg_ptr, mb + 1, nrbytes);
+		if (copy_to_caller(msg_ptr, mb + 1, nrbytes) != 0)
+			return -EFAULT;
 
 		mb = mb->next;
 		msg_len -= nrbytes;
 		msg_ptr += nrbytes;
 	}
+
+	return 0;
 }
 
 ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr,
@@ -592,10 +604,13 @@ ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr,
 	tfs_update_time(&n->atime, NULL, &n->ctime);
 	tfs_unlock_node(n);
 
-	msgq_read_msg(m, msg_ptr, m->size);
-	ret = m->size;
-	if (msg_prio)
-		*msg_prio = m->prio;
+	if (msgq_read_msg(m, msg_ptr, m->size) != 0)
+		ret = -EFAULT;
+	else if (msg_prio &&
+		copy_to_caller(msg_prio, &m->prio, sizeof(m->prio)) != 0)
+		ret = -EFAULT;
+	else
+		ret = m->size;
 	msgq_free_msg(msgn->acct, m);
 	goto outw;
 
@@ -914,7 +929,8 @@ static ssize_t msgq_read(struct file *f, void *buf, size_t cnt)
 	if (l >= cnt)
 		return -EMSGSIZE;
 
-	strlcpy(buf, info, l + 1);
+	if (copy_to_caller(buf, info, l + 1) != 0)
+		return -EFAULT;
 
 	return l + 1;
 }

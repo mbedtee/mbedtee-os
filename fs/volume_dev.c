@@ -134,31 +134,56 @@ static size_t volume_node_len(const struct fs_volume *vol, off_t pos,
 	return cnt;
 }
 
+struct volume_xfer {
+	struct fs_volume *vol;
+	off_t pos;
+	bool write;
+};
+
+static ssize_t volume_xfer_chunk(void *ctx, void *buf, size_t len)
+{
+	struct volume_xfer *x = ctx;
+	int ret = 0;
+
+	if (x->write)
+		ret = fs_volume_write(x->vol, x->pos, buf, len);
+	else
+		ret = fs_volume_read(x->vol, x->pos, buf, len);
+
+	if (ret != 0)
+		return ret;
+
+	x->pos += len;
+	return (ssize_t)len;
+}
+
 /* one transfer through the volume, with the node's cache lock held */
 static ssize_t volume_node_xfer(struct file *f, void *buf, size_t cnt,
 		bool write)
 {
 	struct volume_open *o = f->priv;
+	struct volume_xfer x = {0};
 	size_t len = 0;
-	int ret = 0;
+	ssize_t ret = 0;
 
 	len = volume_node_len(&o->vol, f->pos, cnt);
 	if (len == 0)
 		return 0;
 
 	mutex_lock(&o->lock);
+	x.vol = &o->vol;
+	x.pos = f->pos;
+	x.write = write;
 	if (write)
-		ret = fs_volume_write(&o->vol, f->pos, buf, len);
+		ret = xfer_from_caller(buf, len, volume_xfer_chunk, &x);
 	else
-		ret = fs_volume_read(&o->vol, f->pos, buf, len);
+		ret = xfer_to_caller(buf, len, volume_xfer_chunk, &x);
 	mutex_unlock(&o->lock);
 
-	if (ret != 0)
-		return ret;
+	if (ret > 0)
+		f->pos += ret;
 
-	f->pos += len;
-
-	return len;
+	return ret;
 }
 
 static ssize_t volume_node_read(struct file *f, void *buf, size_t cnt)

@@ -2429,7 +2429,11 @@ static ssize_t rpmb_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 			}
 
 			/* Copy decrypted data to user buffer */
-			memcpy(buf + read_sz, plaintext + byte_off, copy_sz);
+			if (copy_to_caller(buf + read_sz,
+				plaintext + byte_off, copy_sz) != 0) {
+				ret = -EFAULT;
+				goto out;
+			}
 			read_sz += copy_sz;
 		}
 
@@ -2584,10 +2588,19 @@ static ssize_t rpmb_write_at(struct file *f, const void *buf, size_t cnt,
 				/* Block doesn't exist: zero-init */
 				memset(decrypted, 0, RPMB_BLOCK_PAYLOAD);
 			}
-			memcpy(decrypted + byte_off, (uint8_t *)buf + written_sz, copy_sz);
+			if (copy_from_caller(decrypted + byte_off,
+				(uint8_t *)buf + written_sz, copy_sz) != 0) {
+				ret = -EFAULT;
+				goto out;
+			}
 		} else {
 			/* Full block: direct copy */
-			memcpy(decrypted, (uint8_t *)buf + written_sz, RPMB_BLOCK_PAYLOAD);
+			if (copy_from_caller(decrypted,
+				(uint8_t *)buf + written_sz,
+				RPMB_BLOCK_PAYLOAD) != 0) {
+				ret = -EFAULT;
+				goto out;
+			}
 		}
 
 		/* Encrypt block into batch buffer */

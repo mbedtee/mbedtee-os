@@ -424,7 +424,7 @@ static long syscall_timer_settime(struct thread_ctx *regs)
 	if (copy_from_user(&v, (void *)args[2], sizeof(v)))
 		return -EFAULT;
 
-	if (args[3] && !access_ok(args[3], sizeof(ov)))
+	if (args[3] && uaccess_check((void *)args[3], sizeof(ov), PG_RW) != 0)
 		return -EFAULT;
 
 	ret = timer_settime(args[0], args[1], &v, args[3] ? &ov : NULL);
@@ -648,8 +648,10 @@ static long syscall_execve(struct thread_ctx *regs)
 	ret = strncpy_from_user(name, uname, sizeof(name));
 	if (ret < 0)
 		return ret;
+	if ((size_t)ret >= sizeof(name))
+		return -ENAMETOOLONG;
 
-	if (uargv && !access_ok(uargv, MAX_ARGV_NUM * sizeof(char *)))
+	if (uargv && uaccess_check(uargv, sizeof(char *), PG_RO) != 0)
 		return -EFAULT;
 
 	/*
@@ -992,9 +994,6 @@ static long syscall_mq_unlink(struct thread_ctx *regs)
 	const char *uname = (const char *)regs->r[ARG_REG + 1];
 	char name[FS_PATH_MAX + 1] = {0};
 
-	if (!uname)
-		return -EFAULT;
-
 	n = strncpy_from_user(name, uname, FS_PATH_MAX);
 	if (n < 0)
 		return n;
@@ -1010,17 +1009,25 @@ static long syscall_mq_unlink(struct thread_ctx *regs)
 static long syscall_mq_timedsend(struct thread_ctx *regs)
 {
 	long args[5] = {0}, ret = -1;
+	struct timespec ts = {0};
+	const struct timespec *abstime = NULL;
 
 	if (copy_from_user(&args,
 		(void *)regs->r[ARG_REG + 1],
 		sizeof(args)))
 		return -EFAULT;
 
-	if (!access_ok((void *)args[1], args[2]))
+	if (uaccess_check((void *)args[1], args[2], PG_RO) != 0)
 		return -EFAULT;
 
+	if (args[4]) {
+		if (copy_from_user(&ts, (void *)args[4], sizeof(ts)))
+			return -EFAULT;
+		abstime = &ts;
+	}
+
 	ret = mq_timedsend(args[0], (void *)args[1], args[2],
-				args[3], (void *)args[4]);
+				args[3], abstime);
 
 	return ret;
 }
@@ -1028,17 +1035,29 @@ static long syscall_mq_timedsend(struct thread_ctx *regs)
 static long syscall_mq_timedreceive(struct thread_ctx *regs)
 {
 	long args[5] = {0}, ret = -1;
+	struct timespec ts = {0};
+	const struct timespec *abstime = NULL;
 
 	if (copy_from_user(&args,
 		(void *)regs->r[ARG_REG + 1],
 		sizeof(args)))
 		return -EFAULT;
 
-	if (!access_ok((void *)args[1], args[2]))
+	if (uaccess_check((void *)args[1], args[2], PG_RW) != 0)
 		return -EFAULT;
 
+	if (args[3] && uaccess_check((void *)args[3],
+		sizeof(unsigned int), PG_RW) != 0)
+		return -EFAULT;
+
+	if (args[4]) {
+		if (copy_from_user(&ts, (void *)args[4], sizeof(ts)))
+			return -EFAULT;
+		abstime = &ts;
+	}
+
 	ret = mq_timedreceive(args[0], (void *)args[1], args[2],
-				(void *)args[3], (void *)args[4]);
+				(void *)args[3], abstime);
 
 	return ret;
 }
@@ -1123,8 +1142,6 @@ static long syscall_sem_unlink(struct thread_ctx *regs)
 
 	if (!IS_ENABLED(CONFIG_IPC_SEM))
 		return -ENOSYS;
-	if (!uname)
-		return -EFAULT;
 
 	n = strncpy_from_user(name, uname, SEM_NAME_MAX);
 	if (n < 0)
@@ -1209,7 +1226,7 @@ static long syscall_sigpending(struct thread_ctx *regs)
 	sigset_t *argu = (void *)regs->r[ARG_REG + 1];
 	sigset_t pending = 0;
 
-	if (!argu || copy_from_user(&pending, argu, sizeof(pending)))
+	if (copy_from_user(&pending, argu, sizeof(pending)))
 		return -EFAULT;
 
 	ret = sigpending(&pending);
@@ -1229,7 +1246,7 @@ static long syscall_sigtimedwait(struct thread_ctx *regs)
 	siginfo_t *info_u = (void *)regs->r[ARG_REG + 2], info;
 	struct timespec *ts_u = (void *)regs->r[ARG_REG + 3], ts;
 
-	if (!set_u || copy_from_user(&set, set_u, sizeof(set)))
+	if (copy_from_user(&set, set_u, sizeof(set)))
 		return -EFAULT;
 
 	if (ts_u && copy_from_user(&ts, ts_u, sizeof(ts)))
@@ -1251,7 +1268,7 @@ static long syscall_sigsuspend(struct thread_ctx *regs)
 {
 	sigset_t *set_u = (void *)regs->r[ARG_REG + 1], set;
 
-	if (!set_u || copy_from_user(&set, set_u, sizeof(set)))
+	if (copy_from_user(&set, set_u, sizeof(set)))
 		return -EFAULT;
 
 	return sigsuspend(&set);
@@ -1320,7 +1337,8 @@ static long syscall_epoll_wait(struct thread_ctx *regs)
 	if (args[2] <= 0 || args[2] > EPOLL_MAXEVENTS)
 		return -EINVAL;
 
-	if (!access_ok((void *)args[1], args[2] * sizeof(struct epoll_event)))
+	if (uaccess_check((void *)args[1],
+		args[2] * sizeof(struct epoll_event), PG_RW) != 0)
 		return -EFAULT;
 
 	return epoll_wait(args[0], (void *)args[1], args[2], args[3]);
@@ -1333,60 +1351,88 @@ static long syscall_get_funcname(struct thread_ctx *regs)
 	unsigned long *uoffset = (void *)regs->r[ARG_REG + 3], offset = -1;
 
 	name = (char *)elf_proc_funcname(current->proc, runaddr, &offset);
-	if (name) {
-		copy_to_user(uname, name, strlen(name) + 1);
-		copy_to_user(uoffset, &offset, sizeof(offset));
-		return 0;
-	} else {
+	if (!name)
 		return -ENOEXEC;
-	}
+
+	if (copy_to_user(uname, name, strlen(name) + 1) != 0)
+		return -EFAULT;
+
+	if (copy_to_user(uoffset, &offset, sizeof(offset)) != 0)
+		return -EFAULT;
+
+	return 0;
 }
 
 static long syscall_set_config(struct thread_ctx *regs)
 {
 	char *config = (char *)regs->r[ARG_REG + 1];
 	size_t size = regs->r[ARG_REG + 2];
+	char *kbuf = NULL;
+	long ret = 0;
 
 	if (!current->proc->c->privilege)
 		return -EACCES;
 
-	if (!access_ok(config, size))
-		return -EFAULT;
+	if (size >= PAGE_SIZE)
+		return -E2BIG;
 
-	return process_config_set(config, size, false);
+	kbuf = kmalloc(size + 1);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (copy_from_user(kbuf, config, size) != 0) {
+		kfree(kbuf);
+		return -EFAULT;
+	}
+
+	kbuf[size] = 0;
+	ret = process_config_set(kbuf, size, false);
+	kfree(kbuf);
+
+	return ret;
 }
 
 static long syscall_get_property(struct thread_ctx *regs)
 {
 	unsigned long hdl = regs->r[ARG_REG + 1];
 	void *nameoridx = (void *)regs->r[ARG_REG + 2];
-	struct property *p = (void *)regs->r[ARG_REG + 3];
+	struct property *up = (void *)regs->r[ARG_REG + 3];
+	struct property prop = {0};
 	char name[PROP_SIZE_MAX];
-
-	if (!access_ok(p, sizeof(*p)))
-		return -EFAULT;
+	long ret = 0, n = 0;
 
 	if ((unsigned long)nameoridx > PROP_NR_MAX) {
-		if (strncpy_from_user(name, nameoridx, PROP_SIZE_MAX) < 0)
+		n = strncpy_from_user(name, nameoridx, sizeof(name));
+		if (n < 0)
 			return -EFAULT;
+		if ((size_t)n >= sizeof(name))
+			return -ENAMETOOLONG;
 
-		return process_get_property(current->proc->c, hdl, name, p);
+		ret = process_get_property(current->proc->c, hdl, name,
+			&prop);
+	} else {
+		ret = process_get_property(current->proc->c, hdl, nameoridx,
+			&prop);
 	}
 
-	return process_get_property(current->proc->c, hdl, nameoridx, p);
+	if (ret != 0)
+		return ret;
+
+	if (copy_to_user(up, &prop, sizeof(prop)) != 0)
+		return -EFAULT;
+
+	return 0;
 }
 
 static long syscall_get_proc_info(struct thread_ctx *regs)
 {
 	struct proc_info *uinfo = (void *)regs->r[ARG_REG + 1];
+	struct proc_info info = {0};
 
-	if (!access_ok(uinfo, sizeof(*uinfo)))
-		return -EFAULT;
+	memcpy(&info.gp, &current->proc->gp, sizeof(info.gp));
+	memcpy(&info.unwind, &current->proc->unwind, sizeof(info.unwind));
 
-	if (copy_to_user(&uinfo->gp, &current->proc->gp, sizeof(uinfo->gp)))
-		return -EFAULT;
-
-	if (copy_to_user(&uinfo->unwind, &current->proc->unwind, sizeof(uinfo->unwind)))
+	if (copy_to_user(uinfo, &info, sizeof(info)) != 0)
 		return -EFAULT;
 
 	return 0;
