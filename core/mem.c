@@ -364,25 +364,24 @@ int mem_in_secure(unsigned long pa)
 }
 
 /*
- * PA full-cover or partly-overlap one of the OS' memory regions
+ * PA range overlaps one of the secure memory regions
  */
 int mem_overlap_secure(unsigned long pa, size_t size)
 {
 	struct mem_region *m = mems;
-	unsigned long end = pa + size - 1;
+	unsigned long end = 0;
 
 	if (size == 0)
 		return false;
 
-	if (end < pa)
+	if (!size_ok(pa, size - 1))
 		return true;
 
+	end = pa + size - 1;
+
 	while (m) {
-		if (pa < m->start &&
-			end >= m->start + m->size - 1)
-			return true;
-		if ((pa >= m->start && pa <= m->start + m->size - 1) !=
-			(end >= m->start && end <= m->start + m->size - 1))
+		if (pa <= m->start + m->size - 1 &&
+			end >= m->start)
 			return true;
 
 		m = m->next;

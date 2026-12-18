@@ -35,7 +35,7 @@ static inline long rpc_callee_handler(unsigned long remote)
 	/*
 	 * this remote PAGE must within REE memory
 	 */
-	if (mem_in_secure(remote) || (remote & 3)) {
+	if ((remote & 3) || mem_overlap_secure(remote, sizeof(*rpc))) {
 		EMSG("rpc remote error %lx\n", remote);
 		return -EFAULT;
 	}
@@ -80,7 +80,7 @@ static inline long rpc_callee_handler_yield(
 	long ret = -ENXIO;
 	struct rpc_cmd *rpc = NULL;
 
-	if (mem_in_secure(remote) || (remote & 3)) {
+	if ((remote & 3) || mem_overlap_secure(remote, sizeof(*rpc))) {
 		EMSG("rpc remote error %lx\n", remote);
 		return -EFAULT;
 	}

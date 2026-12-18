@@ -89,18 +89,12 @@ static struct rpc_work *rpc_work_alloc(unsigned long remote)
 	 * The remote address must be 4-byte aligned and must not
 	 * point into TEE secure memory.
 	 */
-	if (mem_in_secure(remote) || (remote & 3)) {
+	if ((remote & 3) || mem_overlap_secure(remote, RPC_CMD_MAX_SIZE)) {
 		EMSG("rpc remote error %lx\n", remote);
 		return ERR_PTR(-EFAULT);
 	}
 
 	r = phys_to_virt(remote);
-
-	/* Single-pass: validate the worst-case range once. */
-	if (mem_in_secure(remote + RPC_CMD_MAX_SIZE - 1)) {
-		EMSG("rpc remote range error %lx\n", remote);
-		return ERR_PTR(-EFAULT);
-	}
 
 	if (IS_ENABLED(CONFIG_MMU) &&
 	    !access_kern_ok((void *)r, RPC_CMD_MAX_SIZE, PG_RW)) {

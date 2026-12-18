@@ -101,6 +101,7 @@ int rpc_gpshm_register(struct rpc_memref *mr)
 {
 	int ret = -1, i = 0;
 	size_t pt_size = 0;
+	unsigned long pages_pa = 0;
 	uint64_t *rpages = NULL, *lpages = NULL;
 	struct rpc_gpshm *n = NULL;
 
@@ -108,10 +109,18 @@ int rpc_gpshm_register(struct rpc_memref *mr)
 		(USER_VM4REE_SIZE / 2 / PAGE_SIZE)))
 		return -EINVAL;
 
+	pages_pa = (unsigned long)mr->pages;
+
 	pt_size = (size_t)mr->cnt * sizeof(*lpages);
+	if (mem_overlap_secure(pages_pa, pt_size))
+		return -EACCES;
 
 	/* map the page table */
-	rpages = phys_to_virt(mr->pages);
+	rpages = phys_to_virt(pages_pa);
+	if (!access_kern_ok(rpages, pt_size, PG_RO)) {
+		EMSG("gpshm pages badaddr %lx\n", pages_pa);
+		return -EFAULT;
+	}
 
 	lpages = kmalloc(pt_size);
 	if (!lpages) {
