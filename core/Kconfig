@@ -115,7 +115,8 @@ config POLL
 	help
 		Enable the I/O multiplexing calls. select() and pselect() are
 		built on poll(), so one switch covers all three.
-		- Kernel: do_syscall_poll() and do_syscall_select().
+		- Kernel: poll(); syscall wrappers: do_syscall_poll() and
+		  do_syscall_select().
 		- Userspace: the poll, select and pselect wrappers.
 
 config EPOLL

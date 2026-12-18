@@ -3,8 +3,8 @@
  * Copyright (c) 2026 Xing Loong <xing.xl.loong@gmail.com>
  * select() / pselect() kernel implementation on top of poll().
  *
- * Handles fd_set copy_from_user / copy_to_user here (like
- * do_syscall_poll in poll.c), so syscall.c stays a thin wrapper.
+ * Handles the syscall-level poll/select wrappers and fd_set copies here, so
+ * syscall.c stays a thin wrapper.
  */
 
 #include <errno.h>
@@ -16,8 +16,23 @@
 
 #include "fops.h"
 
-/* Kernel-space poll() — defined in poll.c, uses memcpy. */
+/* Kernel-space poll() - defined in poll.c. */
 extern int poll(struct pollfd *fds, nfds_t nfds, int timemsecs);
+
+/* Prefault the user array: poll() copies it through the no-fault helpers. */
+long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
+{
+	if (nfds == 0)
+		return poll(ufds, nfds, timemsecs);
+
+	if (!ufds || nfds > PROCESS_FD_MAX)
+		return -EINVAL;
+
+	if (uaccess_check(ufds, nfds * sizeof(*ufds), PG_RW) != 0)
+		return -EFAULT;
+
+	return poll(ufds, nfds, timemsecs);
+}
 
 /*
  * do_syscall_select -- kernel select/pselect implementation.

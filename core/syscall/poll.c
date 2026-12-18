@@ -301,34 +301,6 @@ static int poll_wait_common(struct pollfd *fds, nfds_t nfds, int timemsecs)
 	return cnt;
 }
 
-#if defined(CONFIG_SYSCALL)
-/*
- * called from user space
- *
- * timemsecs:
- *    > 0 : wait timeout msecs
- *    = 0 : no blocking
- *    < 0 : infinite blocking
- */
-long do_syscall_poll(struct pollfd *ufds, nfds_t nfds, int timemsecs)
-{
-	/* no fds: a plain interruptible sleep, 0 on timeout (POSIX) */
-	if (nfds == 0)
-		return (msleep_interruptible(timemsecs) > 0) ? -EINTR : 0;
-
-	if (!ufds)
-		return -EINVAL;
-
-	if (nfds > PROCESS_FD_MAX)
-		return -EINVAL;
-
-	if (uaccess_check(ufds, nfds * sizeof(struct pollfd), PG_RW) != 0)
-		return -EFAULT;
-
-	return poll_wait_common(ufds, nfds, timemsecs);
-}
-#endif
-
 /*
  * called from kernel space
  *
