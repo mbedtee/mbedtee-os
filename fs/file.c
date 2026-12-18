@@ -380,13 +380,18 @@ static inline intptr_t fd_rbfind_cmp(
 	return (intptr_t)fd - rb_entry_of(ref, struct file_desc, node)->fd;
 }
 
+static inline bool fdesc_visible(const struct file_desc *d)
+{
+	return !(d->flags & (FD_CLOSED | FD_OPENING));
+}
+
 static struct file_desc *fdesc_find(
 	struct fdtab *fdt, int fd)
 {
 	struct file_desc *d = rb_entry(rb_find((void *)(intptr_t)fd,
 			fdt->fds, fd_rbfind_cmp), struct file_desc, node);
 
-	if (d && (d->flags & (FD_CLOSED | FD_OPENING)))
+	if (d && !fdesc_visible(d))
 		return NULL;
 
 	return d;
@@ -875,7 +880,7 @@ int fdesc_close_cloexec(struct process *proc)
 
 		spin_lock_irqsave(&fdt->lock, flags);
 		rb_for_each_entry_safe(d, n, fdt->fds, node) {
-			if (d->flags & FD_CLOEXEC) {
+			if (fdesc_visible(d) && (d->flags & FD_CLOEXEC)) {
 				d->refc++;
 				file_get(d->file);
 				fd = d->fd;
@@ -1049,10 +1054,14 @@ int sys_fcntl(int fd, int cmd, unsigned long arg)
 {
 	int ret = -EBADF;
 	struct file_desc *d = NULL;
+	struct fdtab *fdt = NULL;
+	unsigned long flags = 0;
 
 	d = fdesc_get(fd);
 	if (!d)
 		return -EBADF;
+
+	fdt = &d->proc->fdt;
 
 	switch (cmd) {
 	case F_GETFL:
@@ -1071,11 +1080,18 @@ int sys_fcntl(int fd, int cmd, unsigned long arg)
 		ret = fdesc_dup_min(d->proc, d->file, arg, true);
 		break;
 	case F_GETFD:
-		ret = d->flags;
-		break;
 	case F_SETFD:
-		d->flags = arg & FD_CLOEXEC;
-		ret = 0;
+		spin_lock_irqsave(&fdt->lock, flags);
+		if (!fdesc_visible(d)) {
+			ret = -EBADF;
+		} else if (cmd == F_GETFD) {
+			ret = d->flags & FD_CLOEXEC;
+		} else {
+			d->flags = (d->flags & ~FD_CLOEXEC) |
+				(arg & FD_CLOEXEC);
+			ret = 0;
+		}
+		spin_unlock_irqrestore(&fdt->lock, flags);
 		break;
 	default:
 		ret = -EINVAL;
