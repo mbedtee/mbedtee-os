@@ -44,6 +44,8 @@ static int shell_redir_parse(struct shell *sh, struct shell_redir *r);
 static int shell_redir_apply(struct shell *sh, struct shell_redir *r);
 static int shell_redir_close(struct shell_redir *r);
 
+static void shell_run_argv(struct shell *sh, char **argv, int argc);
+
 /*
  * Background job bookkeeping.
  *
@@ -785,6 +787,133 @@ static const char *shell_abspath(struct shell *sh, const char *path,
 	return buf;
 }
 
+struct shell_glob_out {
+	struct shell *sh;
+	char *argv[CMD_DFTARGV_NUM];
+	int argc;
+	size_t pos;
+};
+
+static bool shell_glob_has_magic(const char *s)
+{
+	return strchr(s, '*') || strchr(s, '?');
+}
+
+/*
+ * Expand one unquoted pathname pattern. Only the last path component may
+ * contain '*' or '?'; the directory spelling the user typed is preserved.
+ * The names live in the tail of sh->cmdline.
+ */
+static int shell_glob_arg(struct shell_glob_out *out, const char *arg)
+{
+	char path[SHELL_PATH_MAX];
+	char *dst = NULL;
+	const char *base = NULL, *dir = NULL;
+	struct dirent *d = NULL;
+	DIR *dp = NULL;
+	size_t len = 0, plen = 0;
+	int ret = 0;
+	bool dir_only = false;
+
+	shell_realpath(out->sh, arg, path, sizeof(path));
+	if (path[0] == '\0')
+		return 0;
+
+	base = shell_basename(path);
+	if (!shell_glob_has_magic(base))
+		return 0;
+
+	dir = shell_dirname(path);
+	dp = opendir(dir);
+	if (!dp)
+		return 0;
+
+	/* Keep the directory spelling the user typed in the matched names. */
+	len = strlen(arg);
+	while (len > 1 && arg[len - 1] == '/') {
+		dir_only = true;
+		len--;
+	}
+	plen = len;
+	while (plen > 0 && arg[plen - 1] != '/')
+		plen--;
+
+	while (!out->sh->stop_request && (d = readdir(dp)) != NULL) {
+		if (is_dotdir(d->d_name))
+			continue;
+		if (dir_only && d->d_type != DT_DIR)
+			continue;
+		if (d->d_name[0] == '.' && base[0] != '.')
+			continue;
+		if (!glob_match(base, d->d_name))
+			continue;
+
+		len = strlen(d->d_name);
+		if (out->argc >= CMD_DFTARGV_NUM - 1 ||
+		    out->pos + plen + len + 1 > sizeof(out->sh->cmdline)) {
+			ret = -E2BIG;
+			break;
+		}
+
+		dst = out->sh->cmdline + out->pos;
+		if (plen)
+			memcpy(dst, arg, plen);
+		memcpy(dst + plen, d->d_name, len + 1);
+		out->pos += plen + len + 1;
+		out->argv[out->argc] = dst;
+		out->argc++;
+	}
+
+	closedir(dp);
+	return ret;
+}
+
+/*
+ * Replace every unquoted argument that contains '*' or '?' with the
+ * matching names. A pattern with no match stays as it was written.
+ */
+static int shell_expand_argv(struct shell *sh, size_t pos)
+{
+	struct shell_glob_out out;
+	char *arg = NULL;
+	int i = 0, start = 0, ret = 0;
+	bool quoted = false;
+
+	out.sh = sh;
+	out.argc = 0;
+	out.pos = pos;
+
+	for (i = 0; i < sh->argc; i++) {
+		arg = sh->argv[i];
+		quoted = !!(sh->argv_quoted & (1u << i));
+		start = out.argc;
+
+		if (!quoted && i > 0 && shell_glob_has_magic(arg)) {
+			ret = shell_glob_arg(&out, arg);
+			if (ret < 0)
+				goto out;
+		}
+		if (out.argc != start)
+			continue;
+
+		if (out.argc >= CMD_DFTARGV_NUM - 1) {
+			ret = -E2BIG;
+			goto out;
+		}
+		out.argv[out.argc++] = arg;
+	}
+
+	for (i = 0; i < out.argc; i++)
+		sh->argv[i] = out.argv[i];
+	sh->argv[out.argc] = NULL;
+	sh->argc = out.argc;
+
+out:
+	if (ret == -E2BIG)
+		shmsg_err(sh, "too many arguments\n");
+	return ret;
+}
+
 static void read_debugfs(struct shell *sh, int fd)
 {
 	int ret = -1;
@@ -834,7 +963,7 @@ static void cmd_ps(struct shell *sh)
 		(opt && strcmp(opt, "w") == 0) ? "w" : NULL);
 }
 
-static void ls_fstat(struct shell *sh,
+static bool ls_fstat(struct shell *sh,
 	const char *path, bool firstfile)
 {
 	struct stat st;
@@ -847,7 +976,7 @@ static void ls_fstat(struct shell *sh,
 		fd = shell_open(path, O_RDONLY | O_DIRECTORY);
 		if (fd < 0) {
 			shmsg_err(sh, "ls: %s: error %d\n", path, fd);
-			return;
+			return false;
 		}
 	}
 
@@ -866,6 +995,7 @@ static void ls_fstat(struct shell *sh,
 		tm.tm_hour, tm.tm_min, tm.tm_sec, shell_basename(path));
 
 	shell_close(fd);
+	return true;
 }
 
 /* the listing is the long form already, so -l, -a and -1 ask for nothing */
@@ -890,9 +1020,10 @@ static void cmd_ls(struct shell *sh)
 	struct dirent *d = NULL;
 	char filepath[SHELL_PATH_MAX];
 	char abspath[SHELL_PATH_MAX];
-	const char *path;
+	const char *path = NULL;
 	bool firstfile = true;
 	int i = 1;
+	int end = 0;
 
 	while ((i < sh->argc) && ls_is_option(sh->argv[i]))
 		i++;
@@ -902,27 +1033,31 @@ static void cmd_ls(struct shell *sh)
 		return;
 	}
 
-	/* Use current directory if no argument given */
-	path = shell_abspath(sh, (i < sh->argc) ? sh->argv[i] : NULL,
-			abspath, sizeof(abspath));
+	/* No argument lists the current directory; argv[argc] is NULL. */
+	end = (i < sh->argc) ? sh->argc : sh->argc + 1;
+	for (; i < end && !sh->stop_request; i++) {
+		path = shell_abspath(sh, sh->argv[i], abspath,
+				sizeof(abspath));
 
-	dir = opendir(path);
-	if (!dir) {
-		ls_fstat(sh, path, firstfile);
-		return;
+		dir = opendir(path);
+		if (!dir) {
+			if (ls_fstat(sh, path, firstfile))
+				firstfile = false;
+			continue;
+		}
+
+		while ((d = readdir(dir)) != NULL) {
+			if (sh->stop_request)
+				break;
+			path_join(filepath, sizeof(filepath), path, d->d_name);
+			if (ls_fstat(sh, filepath, firstfile))
+				firstfile = false;
+		}
+
+		closedir(dir);
 	}
-
-	while ((!sh->stop_request) && (d = readdir(dir)) != NULL) {
-		path_join(filepath, sizeof(filepath), path, d->d_name);
-		ls_fstat(sh, filepath, firstfile);
-		firstfile = false;
-	}
-
-	closedir(dir);
 }
-static void rmdir_recursive_impl(struct shell *sh,
-	const char *dirpath, const char *pattern, bool recursion,
-	bool remove_self, int depth)
+static void rmdir_recursive(struct shell *sh, const char *dirpath, int depth)
 {
 	char *fpath = NULL;
 	DIR *dir = NULL;
@@ -948,22 +1083,14 @@ static void rmdir_recursive_impl(struct shell *sh,
 	}
 
 	while (!sh->stop_request && (d = readdir(dir)) != NULL) {
-		if (!glob_match(pattern, d->d_name))
+		if (is_dotdir(d->d_name))
 			continue;
 
 		path_join(fpath, SHELL_PATH_MAX, dirpath, d->d_name);
 
-		if (d->d_type == DT_DIR) {
-			if (recursion)
-				rmdir_recursive_impl(sh, fpath, "*", recursion,
-					true, depth + 1);
-			else {
-				ret = shell_rmdir(fpath);
-				if (ret != 0)
-					shmsg_err(sh, "rm: %s: error %d\n",
-						fpath, ret);
-			}
-		} else {
+		if (d->d_type == DT_DIR)
+			rmdir_recursive(sh, fpath, depth + 1);
+		else {
 			ret = shell_unlink(fpath);
 			if (ret != 0)
 				shmsg_err(sh, "rm: %s: error %d\n", fpath, ret);
@@ -972,60 +1099,40 @@ static void rmdir_recursive_impl(struct shell *sh,
 
 	closedir(dir);
 
-	if (remove_self && strcmp(pattern, "*") == 0) {
-		ret = shell_rmdir(dirpath);
-		if (ret != 0)
-			shmsg_err(sh, "rm: %s: error %d\n", dirpath, ret);
-	}
+	ret = shell_rmdir(dirpath);
+	if (ret != 0)
+		shmsg_err(sh, "rm: %s: error %d\n", dirpath, ret);
 
 	shell_free(fpath);
 }
 
-static void rmdir_recursive(struct shell *sh,
-	const char *dirpath, const char *pattern, bool recursion,
-	bool remove_self)
-{
-	rmdir_recursive_impl(sh, dirpath, pattern, recursion, remove_self, 0);
-}
-
-static void cmd_rmpath(struct shell *sh, const char *arg, bool recursion)
+static void cmd_rmpath(struct shell *sh, const char *arg, bool recursion,
+	bool force)
 {
 	char abspath[SHELL_PATH_MAX];
-	char dirbuf[SHELL_PATH_MAX];
-	char abs_dir[SHELL_PATH_MAX];
-	const char *path = NULL, *pattern = NULL;
-	char *dir = NULL;
+	const char *path = NULL;
 	struct stat st;
 	int ret = 0;
 
 	if (!arg || *arg == '\0')
 		return;
 
-	path = shell_abspath(sh, arg, abspath, sizeof(abspath));
-	pattern = shell_basename(path);
-
-	if (strchr(pattern, '*') || strchr(pattern, '?')) {
-		strlcpy(dirbuf, path, sizeof(dirbuf));
-		dir = shell_dirname(dirbuf);
-
-		if (*dir == '\0')
-			strlcpy(abs_dir, sh->cwd, sizeof(abs_dir));
-		else
-			strlcpy(abs_dir, dir, sizeof(abs_dir));
-
-		rmdir_recursive(sh, abs_dir, pattern, recursion, false);
+	if (strcmp(arg, ".") == 0 || strcmp(arg, "..") == 0) {
+		shmsg_err(sh, "rm: refusing to remove '.' or '..'\n");
 		return;
 	}
 
+	path = shell_abspath(sh, arg, abspath, sizeof(abspath));
 	ret = stat(path, &st);
 	if (ret != 0) {
-		shmsg_err(sh, "rm: cannot remove '%s'\n", arg);
+		if (!force)
+			shmsg_err(sh, "rm: cannot remove '%s'\n", arg);
 		return;
 	}
 
 	if (S_ISDIR(st.st_mode)) {
 		if (recursion)
-			rmdir_recursive(sh, path, "*", recursion, true);
+			rmdir_recursive(sh, path, 0);
 		else {
 			ret = shell_rmdir(path);
 			if (ret != 0)
@@ -1038,29 +1145,45 @@ static void cmd_rmpath(struct shell *sh, const char *arg, bool recursion)
 	}
 }
 
+static bool rm_opt(const char *arg, bool *recursion, bool *force)
+{
+	bool r = false, f = false;
+	const char *p = arg;
+
+	if (!p || (*p++ != '-') || (*p == '\0'))
+		return false;
+
+	for (; *p != '\0'; p++) {
+		if (*p == 'r')
+			r = true;
+		else if (*p == 'f')
+			f = true;
+		else
+			return false;
+	}
+	if (recursion)
+		*recursion |= r;
+	if (force)
+		*force |= f;
+
+	return true;
+}
+
 static void cmd_rm(struct shell *sh)
 {
-	int i;
-	bool recursion = false;
+	int i = 0;
+	bool recursion = false, force = false;
 
 	if (sh->argc < 2)
 		return;
 
-	/* First pass: check for -r flag */
-	for (i = 1; i < sh->argc; i++) {
-		if (strcmp(sh->argv[i], "-r") == 0 ||
-		    strcmp(sh->argv[i], "-rf") == 0) {
-			recursion = true;
-			break;
-		}
-	}
+	for (i = 1; i < sh->argc; i++)
+		rm_opt(sh->argv[i], &recursion, &force);
 
-	/* Second pass: remove files/directories */
 	for (i = 1; i < sh->argc; i++) {
-		if (strcmp(sh->argv[i], "-r") != 0 &&
-		    strcmp(sh->argv[i], "-rf") != 0) {
-			cmd_rmpath(sh, sh->argv[i], recursion);
-		}
+		if (rm_opt(sh->argv[i], NULL, NULL))
+			continue;
+		cmd_rmpath(sh, sh->argv[i], recursion, force);
 	}
 }
 
@@ -1428,6 +1551,11 @@ static void cmd_rmdir(struct shell *sh)
 	}
 
 	for (i = 1; i < sh->argc; i++) {
+		if (strcmp(sh->argv[i], ".") == 0 ||
+		    strcmp(sh->argv[i], "..") == 0) {
+			shmsg_err(sh, "rmdir: refusing to remove '.' or '..'\n");
+			continue;
+		}
 		path = shell_abspath(sh, sh->argv[i], abspath,
 				sizeof(abspath));
 
@@ -1478,55 +1606,55 @@ static void cmd_cd(struct shell *sh)
 	strlcpy(sh->cwd, abspath, sizeof(sh->cwd));
 }
 
-/* Copy file: cp <src> <dst> */
-static void cmd_cp(struct shell *sh)
+static const char *shell_dest_path(const char *src, const char *dst,
+	bool dst_is_dir, char *buf, size_t size)
+{
+	if (!dst_is_dir)
+		return dst;
+
+	path_join(buf, size, dst, shell_basename(src));
+	return buf;
+}
+
+/* Copy one file: dst_abs is the target path or directory. */
+static void cmd_cp_one(struct shell *sh, const char *src_arg,
+	const char *dst_abs, bool dst_is_dir)
 {
 	char srcpath[SHELL_PATH_MAX];
 	char dstpath[SHELL_PATH_MAX];
 	char backupbuf[256], *buf = NULL;
 	ssize_t bufsz = 4096;
-	const char *src, *dst;
+	struct stat src_st;
+	const char *src = NULL, *dst = NULL;
 	int srcfd = -1, dstfd = -1;
 	ssize_t rdbytes = 0, wrbytes = 0;
 	bool failed = false;
 
-	if (sh->argc < 3) {
-		shmsg_err(sh, "usage: cp <source> <dest>\n");
+	src = shell_abspath(sh, src_arg, srcpath, sizeof(srcpath));
+	if (stat(src, &src_st) == 0 && S_ISDIR(src_st.st_mode)) {
+		shmsg_err(sh, "cp: '%s' is a directory\n", src_arg);
 		return;
 	}
 
-	src = shell_abspath(sh, sh->argv[1], srcpath, sizeof(srcpath));
-	dst = shell_abspath(sh, sh->argv[2], dstpath, sizeof(dstpath));
-
-	/* If destination is a directory, append source filename */
-	{
-		struct stat dst_st;
-
-		if (stat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
-			char dir_tmp[SHELL_PATH_MAX];
-
-			strlcpy(dir_tmp, dst, sizeof(dir_tmp));
-			path_join(dstpath, sizeof(dstpath), dir_tmp,
-				shell_basename(src));
-		}
-	}
+	dst = shell_dest_path(src, dst_abs, dst_is_dir, dstpath,
+			sizeof(dstpath));
 
 	/* Same file: creat(O_TRUNC) below would destroy the source. */
 	if (strcmp(src, dst) == 0) {
 		shmsg_err(sh, "cp: '%s' and '%s' are the same file\n",
-			sh->argv[1], sh->argv[2]);
+			src_arg, dst);
 		return;
 	}
 
 	srcfd = shell_open(src, O_RDONLY);
 	if (srcfd < 0) {
-		shmsg_err(sh, "cp: cannot open '%s': %d\n", sh->argv[1], srcfd);
+		shmsg_err(sh, "cp: cannot open '%s': %d\n", src_arg, srcfd);
 		return;
 	}
 
 	dstfd = shell_creat(dst, 0666);
 	if (dstfd < 0) {
-		shmsg_err(sh, "cp: cannot create '%s': %d\n", sh->argv[2], dstfd);
+		shmsg_err(sh, "cp: cannot create '%s': %d\n", dst, dstfd);
 		goto out;
 	}
 
@@ -1565,6 +1693,49 @@ out:
 			shell_unlink(dst);
 		}
 	}
+}
+
+typedef void (*shell_file_op_t)(struct shell *sh, const char *src_arg,
+	const char *dst_abs, bool dst_is_dir);
+
+/* Run op for each source; a multi-source destination must be a directory. */
+static void shell_apply_files(struct shell *sh, shell_file_op_t op,
+	const char *name, const char *usage)
+{
+	char dstpath[SHELL_PATH_MAX];
+	struct stat dst_st;
+	const char *dst = NULL;
+	bool dst_is_dir = false;
+	int i = 0, last = 0;
+
+	if (sh->argc < 3) {
+		shmsg_err(sh, "%s", usage);
+		return;
+	}
+
+	last = sh->argc - 1;
+	dst = shell_abspath(sh, sh->argv[last], dstpath, sizeof(dstpath));
+	if (stat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode))
+		dst_is_dir = true;
+
+	if (last > 2 && !dst_is_dir) {
+		shmsg_err(sh, "%s: target '%s' is not a directory\n",
+			name, sh->argv[last]);
+		return;
+	}
+
+	for (i = 1; i < last; i++) {
+		if (sh->stop_request)
+			break;
+		op(sh, sh->argv[i], dst, dst_is_dir);
+	}
+}
+
+/* Copy files: cp <src>... <dst> */
+static void cmd_cp(struct shell *sh)
+{
+	shell_apply_files(sh, cmd_cp_one, "cp",
+		"usage: cp <source>... <dest>\n");
 }
 
 /* Ctrl+D on the tty = EOF for stdin readers; files/pipes give real EOF */
@@ -1995,13 +2166,10 @@ static void grep_recursive(struct shell *sh, const char *dirpath,
 static void cmd_grep(struct shell *sh)
 {
 	char filepath[SHELL_PATH_MAX];
-	char dirpath[SHELL_PATH_MAX], fpath[SHELL_PATH_MAX];
 	const char *path = NULL, *pattern = NULL;
-	const char *file_pattern = NULL, *pattern_part = NULL;
-	char *opt = NULL, *dir_part = NULL;
+	const char *file_pattern = NULL;
+	char *opt = NULL;
 	int i = 0, path_count = 0, fd = -1;
-	DIR *dir = NULL;
-	struct dirent *d = NULL;
 	bool recursive = false, show_linenum = true;
 	bool list_only = false, ignore_case = false, show_filename;
 	struct stat st;
@@ -2089,32 +2257,8 @@ static void cmd_grep(struct shell *sh)
 		/* Check if path is directory */
 		fd = shell_open(path, O_RDONLY);
 		if (fd < 0) {
-			/* Try as glob pattern in current directory */
-			if (strchr(sh->argv[i], '*') || strchr(sh->argv[i], '?')) {
-				/* It's a glob pattern - search matching files */
-				strlcpy(dirpath, path, sizeof(dirpath));
-				dir_part = shell_dirname(dirpath);
-				pattern_part = shell_basename(path);
-
-				if (*dir_part == '\0')
-					strlcpy(dirpath, sh->cwd, sizeof(dirpath));
-				else
-					strlcpy(dirpath, dir_part, sizeof(dirpath));
-
-				dir = opendir(dirpath);
-				if (dir) {
-					while (!sh->stop_request && (d = readdir(dir)) != NULL) {
-						if (glob_match(pattern_part, d->d_name)) {
-							path_join(fpath, sizeof(fpath), dirpath, d->d_name);
-							grep_file(sh, fpath, pattern, show_filename,
-								show_linenum, list_only, ignore_case);
-						}
-					}
-					closedir(dir);
-				}
-			} else {
-				shmsg_err(sh, "grep: %s: No such file or directory\n", sh->argv[i]);
-			}
+			shmsg_err(sh, "grep: %s: No such file or directory\n",
+				sh->argv[i]);
 			continue;
 		}
 
@@ -2138,20 +2282,133 @@ static void cmd_grep(struct shell *sh)
 	}
 }
 
+static void xargs_add_token(struct shell *sh, char **argv, int *argc,
+	int base_argc, char *argbuf, size_t *used, const char *tok,
+	size_t len)
+{
+	if (*argc >= CMD_DFTARGV_NUM - 1 || *used + len + 1 > CMD_MAX_LEN) {
+		if (*argc == base_argc) {
+			shmsg_err(sh, "xargs: argument list too long\n");
+			return;
+		}
+		shell_run_argv(sh, argv, *argc);
+		*argc = base_argc;
+		*used = 0;
+	}
+
+	memcpy(argbuf + *used, tok, len);
+	argbuf[*used + len] = '\0';
+	argv[*argc] = argbuf + *used;
+	*used += len + 1;
+	(*argc)++;
+}
+
+static void cmd_xargs(struct shell *sh)
+{
+	char readbuf[128];
+	struct pollfd pfd;
+	char *work = NULL, *token = NULL, *argbuf = NULL;
+	char *base[CMD_DFTARGV_NUM];
+	char *argv[CMD_DFTARGV_NUM];
+	size_t toklen = 0, used = 0;
+	int base_argc = 0, argc = 0, i = 0, pr = 0;
+	bool in_token = false, drop = false, saw_token = false, eof = false;
+	ssize_t rd = 0;
+	unsigned char c = 0;
+
+	work = shell_malloc(2 * CMD_MAX_LEN);
+	if (!work) {
+		shmsg_err(sh, "xargs: out of memory\n");
+		return;
+	}
+	token = work;
+	argbuf = work + CMD_MAX_LEN;
+
+	if (sh->argc > 1) {
+		base_argc = sh->argc - 1;
+		memcpy(base, &sh->argv[1], base_argc * sizeof(base[0]));
+	} else {
+		base_argc = 1;
+		base[0] = (char *)"echo";
+	}
+	memcpy(argv, base, base_argc * sizeof(argv[0]));
+	argc = base_argc;
+
+	pfd.fd = sh->io.stdin_fd;
+	pfd.events = POLLIN;
+	while (!sh->stop_request) {
+		pr = poll(&pfd, 1, 200);
+		if (pr < 0)
+			break;
+		if (pr == 0)
+			continue;
+
+		rd = shell_read(sh->io.stdin_fd, readbuf, sizeof(readbuf));
+		if (rd <= 0)
+			break;
+
+		for (i = 0; i < (int)rd; i++) {
+			c = (unsigned char)readbuf[i];
+			if (is_stdin_eof_byte(sh, sh->io.stdin_fd, c)) {
+				eof = true;
+				break;
+			}
+			if (isspace(c)) {
+				if (in_token && !drop) {
+					xargs_add_token(sh, argv, &argc,
+						base_argc, argbuf, &used,
+						token, toklen);
+					saw_token = true;
+				}
+				toklen = 0;
+				in_token = false;
+				drop = false;
+				continue;
+			}
+			if (drop)
+				continue;
+			if (toklen + 1 >= CMD_MAX_LEN) {
+				shmsg_err(sh, "xargs: argument too long\n");
+				drop = true;
+				continue;
+			}
+			token[toklen++] = (char)c;
+			in_token = true;
+		}
+		if (eof)
+			break;
+	}
+
+	if (in_token && !drop) {
+		xargs_add_token(sh, argv, &argc, base_argc, argbuf, &used,
+			token, toklen);
+		saw_token = true;
+	}
+	if (!sh->stop_request) {
+		if (argc > base_argc)
+			shell_run_argv(sh, argv, argc);
+		else if (!saw_token)
+			shell_run_argv(sh, argv, base_argc);
+	}
+
+	shell_free(work);
+}
+
 /* Find files: find <path> -name <pattern> */
 static void cmd_find_recursive(struct shell *sh, const char *dirpath,
-	const char *pattern, int depth)
+	const char *showpath, const char *pattern, int depth)
 {
-	char *fpath = NULL;
+	char *fpath = NULL, *spath = NULL;
 	DIR *dir = NULL;
 	struct dirent *d = NULL;
 
 	if (sh->stop_request || depth > MAX_RECURSION_DEPTH)
 		return;
 
-	fpath = shell_malloc(SHELL_PATH_MAX);
+	fpath = shell_malloc(2 * SHELL_PATH_MAX);
 	if (!fpath)
 		return;
+	spath = fpath + SHELL_PATH_MAX;
 
 	dir = opendir(dirpath);
 	if (!dir) {
@@ -2164,16 +2421,18 @@ static void cmd_find_recursive(struct shell *sh, const char *dirpath,
 			continue;
 
 		path_join(fpath, SHELL_PATH_MAX, dirpath, d->d_name);
+		path_join(spath, SHELL_PATH_MAX, showpath, d->d_name);
 
 		/* Check if name matches pattern (glob wildcards supported) */
 		if (!pattern || glob_match(pattern, d->d_name)) {
-			shmsg(sh, "%s\n", fpath);
+			shmsg(sh, "%s\n", spath);
 			shmsg_flush(sh);
 		}
 
 		/* Recurse into directories */
 		if (d->d_type == DT_DIR)
-			cmd_find_recursive(sh, fpath, pattern, depth + 1);
+			cmd_find_recursive(sh, fpath, spath, pattern,
+				depth + 1);
 	}
 
 	closedir(dir);
@@ -2185,22 +2444,40 @@ static void cmd_find(struct shell *sh)
 	char startpath[SHELL_PATH_MAX];
 	const char *path = NULL;
 	const char *pattern = NULL;
-	int i;
-
-	if (sh->argc < 2)
-		path = sh->cwd;
-	else
-		path = shell_abspath(sh, sh->argv[1], startpath, sizeof(startpath));
+	struct stat st;
+	int i = 0, found = 0;
 
 	/* Parse -name option */
-	for (i = 2; i < sh->argc - 1; i++) {
+	for (i = 1; i < sh->argc - 1; i++) {
 		if (strcmp(sh->argv[i], "-name") == 0) {
 			pattern = sh->argv[i + 1];
 			break;
 		}
 	}
 
-	cmd_find_recursive(sh, path, pattern, 0);
+	for (i = 1; i < sh->argc; i++) {
+		if (strcmp(sh->argv[i], "-name") == 0)
+			break;
+		found++;
+		path = shell_abspath(sh, sh->argv[i], startpath,
+				sizeof(startpath));
+		if (stat(path, &st) != 0)
+			continue;
+		if (!pattern ||
+		    glob_match(pattern, shell_basename(sh->argv[i]))) {
+			shmsg(sh, "%s\n", sh->argv[i]);
+			shmsg_flush(sh);
+		}
+		cmd_find_recursive(sh, path, sh->argv[i], pattern, 0);
+	}
+
+	if (found == 0) {
+		if (!pattern || glob_match(pattern, ".")) {
+			shmsg(sh, ".\n");
+			shmsg_flush(sh);
+		}
+		cmd_find_recursive(sh, sh->cwd, ".", pattern, 0);
+	}
 }
 
 /* Tee: read from stdin and write to file and stdout */
@@ -2754,34 +3031,18 @@ static int mv_copy_delete(struct shell *sh, const char *src, const char *dst)
 	return ret;
 }
 
-/* mv - move/rename file or directory */
-static void cmd_mv(struct shell *sh)
+/* Move one file: dst_abs is the target path or directory. */
+static void cmd_mv_one(struct shell *sh, const char *src_arg,
+	const char *dst_abs, bool dst_is_dir)
 {
 	char oldpath[SHELL_PATH_MAX];
 	char newpath[SHELL_PATH_MAX];
-	const char *src, *dst;
+	const char *src = NULL, *dst = NULL;
 	int ret = 0;
 
-	if (sh->argc < 3) {
-		shmsg_err(sh, "Usage: mv <source> <dest>\n");
-		return;
-	}
-
-	src = shell_abspath(sh, sh->argv[1], oldpath, sizeof(oldpath));
-	dst = shell_abspath(sh, sh->argv[2], newpath, sizeof(newpath));
-
-	/* If destination is a directory, move source into it */
-	{
-		struct stat dst_st;
-
-		if (stat(dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
-			char dir_tmp[SHELL_PATH_MAX];
-
-			strlcpy(dir_tmp, dst, sizeof(dir_tmp));
-			path_join(newpath, sizeof(newpath), dir_tmp,
-				shell_basename(src));
-		}
-	}
+	src = shell_abspath(sh, src_arg, oldpath, sizeof(oldpath));
+	dst = shell_dest_path(src, dst_abs, dst_is_dir, newpath,
+		sizeof(newpath));
 
 	/* Try rename first (atomic, same filesystem) */
 	ret = shell_rename(src, dst);
@@ -2791,7 +3052,14 @@ static void cmd_mv(struct shell *sh)
 	}
 
 	if (ret < 0)
-		shmsg_err(sh, "mv: cannot move '%s' to '%s'\n", sh->argv[1], sh->argv[2]);
+		shmsg_err(sh, "mv: cannot move '%s' to '%s'\n", src_arg, dst);
+}
+
+/* mv - move/rename files: mv <src>... <dst> */
+static void cmd_mv(struct shell *sh)
+{
+	shell_apply_files(sh, cmd_mv_one, "mv",
+		"Usage: mv <source>... <dest>\n");
 }
 
 static int cmd_runapp_argv(struct shell *sh, char *const argv[])
@@ -2903,6 +3171,8 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"grep", "Search pattern in files [-rinl] [--include=PATTERN]\n", cmd_grep,
 		CMD_READS_STDIN},
 	{"find", "Find files by name\n", cmd_find},
+	{"xargs", "Build and run a command from stdin arguments\n",
+		cmd_xargs, CMD_READS_STDIN},
 	{"stty", "Set terminal width: stty [cols N] | stty detect\n",
 		cmd_stty, CMD_OWNS_TTY},
 	{"history", "List command history\n", cmd_history},
@@ -3001,7 +3271,9 @@ static int cmd_parse_argv(struct shell *sh)
 	sh->argc = argc;
 	sh->argv[argc] = NULL;
 
-	return argc ? 0 : -EINVAL;
+	if (argc == 0)
+		return -EINVAL;
+	return 0;
 }
 
 static inline int hist_free_space(const struct shell_history *hist)
@@ -3134,6 +3406,39 @@ static cmd_handler cmd_handler_of(const char *cmd)
 	const struct shell_cmd *e = cmd_entry_of(cmd);
 
 	return e ? e->func : NULL;
+}
+
+static void shell_run_argv(struct shell *sh, char **argv, int argc)
+{
+	char *saved[CMD_DFTARGV_NUM];
+	cmd_handler fn = NULL;
+	int saved_argc = sh->argc;
+	unsigned int saved_quoted = sh->argv_quoted;
+	int ret = 0;
+
+	if (argc <= 0 || !argv[0])
+		return;
+
+	if (argc < CMD_DFTARGV_NUM)
+		argv[argc] = NULL;
+
+	memcpy(saved, sh->argv, sizeof(saved));
+
+	fn = cmd_handler_of(argv[0]);
+	if (fn) {
+		memcpy(sh->argv, argv, (argc + 1) * sizeof(sh->argv[0]));
+		sh->argc = argc;
+		sh->argv_quoted = 0;
+		fn(sh);
+	} else {
+		ret = cmd_runapp_argv(sh, argv);
+		if (ret < 0)
+			shell_print_exec_error(sh, argv[0], ret);
+	}
+
+	memcpy(sh->argv, saved, sizeof(saved));
+	sh->argc = saved_argc;
+	sh->argv_quoted = saved_quoted;
 }
 
 static void pipe_stage_close_fds(struct shell_pipe_stage *ctx)
@@ -3778,14 +4083,21 @@ static unsigned int cmdline_scan_meta(char *s, int *len)
 }
 
 /* Scan argv for redirections; 0 = found (argc shrinks), -1 = none,
- * -2 = syntax error (message printed) */
+ * -2 = parse error (message printed) */
 static int shell_redir_parse(struct shell *sh, struct shell_redir *r)
 {
 	int i = 0, j = 0, nops = 0;
 	unsigned int quoted_out = 0;
+	const char *last = NULL;
+	size_t max_end = 0;
 
 	r->nops = 0;
 	r->nfds = 0;
+
+	if (sh->argc > 0) {
+		last = sh->argv[sh->argc - 1];
+		max_end = (size_t)(last - sh->cmdline) + strlen(last) + 1;
+	}
 
 	for (i = 0; i < sh->argc; i++) {
 		const char *a = sh->argv[i];
@@ -3875,6 +4187,9 @@ plain_word:
 	sh->argv[j] = NULL;
 	sh->argv_quoted = quoted_out;
 	r->nops = nops;
+
+	if (shell_expand_argv(sh, max_end) < 0)
+		return -2;
 
 	return nops ? 0 : -1;
 }
