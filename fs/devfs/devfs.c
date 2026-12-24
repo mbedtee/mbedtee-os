@@ -348,8 +348,6 @@ static int devfs_getpath(struct file_path *p)
 
 static int devfs_open(struct file *f, mode_t mode, void *arg)
 {
-	int flags = f->flags;
-	bool isdir = false;
 	int ret = -1;
 	struct devfs_node *n = NULL;
 	struct device *dev = NULL;
@@ -363,8 +361,7 @@ static int devfs_open(struct file *f, mode_t mode, void *arg)
 	}
 
 	if (n->attr & DEVFS_ATTR_DEV) {
-		isdir = fspath_isdir(f->path);
-		if (isdir || (flags & O_DIRECTORY)) {
+		if (fs_opendir_requested(f)) {
 			ret = -ENOTDIR;
 			goto out;
 		}
@@ -382,17 +379,10 @@ static int devfs_open(struct file *f, mode_t mode, void *arg)
 			return ret;
 		lock_devfs(fs);
 	} else {
-		if (flags & (O_ACCMODE | O_CREAT)) {
-			ret = -EISDIR;
+		ret = fs_opendir_prepare(f);
+		if (ret != 0)
 			goto out;
-		}
 
-		if (flags & (O_TRUNC | O_APPEND)) {
-			ret = -EISDIR;
-			goto out;
-		}
-
-		f->flags |= O_DIRECTORY;
 		f->priv = n;
 		f->dev = NULL;
 		ret = 0;

@@ -23,6 +23,9 @@ extern "C" {
 
 #define TEE_TYPE_PRIVATE_KEY_FLAG (1 << 24)
 
+/* Object IDs cannot contain ':', so this name cannot collide with one. */
+#define PERSISTENT_TIME_PATH "/ts/:time"
+
 #define O_FLAG(x) (((x) & (TEE_DATA_FLAG_ACCESS_WRITE |	\
 	TEE_DATA_FLAG_ACCESS_WRITE_META)) ? O_RDWR : O_RDONLY)
 
@@ -50,6 +53,7 @@ struct tee_object {
 	char name[TEE_OBJECT_ID_MAX_LEN + 1];
 	uint16_t attr_nr;
 	int fd;
+	off_t data_off;
 	TEE_Attribute *attr;
 	TEE_ObjectInfo info;
 	struct list_head node;

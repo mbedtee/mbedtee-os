@@ -465,7 +465,7 @@ int mq_timedsend(mqd_t mqdes, const char *msg_ptr, size_t msg_len,
 	}
 
 	msgq_insert_msg(m, msgn);
-	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	fs_update_time(NULL, &n->mtime, &n->ctime);
 	ret = 0;
 
 	if (msgn->evpset && (msgn->attr.mq_curmsgs == 1) &&
@@ -601,7 +601,7 @@ ssize_t mq_timedreceive(mqd_t mqdes, char *msg_ptr,
 
 	list_del(&m->node);
 	msgn->attr.mq_curmsgs--;
-	tfs_update_time(&n->atime, NULL, &n->ctime);
+	fs_update_time(&n->atime, NULL, &n->ctime);
 	tfs_unlock_node(n);
 
 	if (msgq_read_msg(m, msg_ptr, m->size) != 0)
@@ -748,7 +748,7 @@ int mq_send_fd(mqd_t mqdes, int fd)
 	m->file = f;
 	m->owner_pid = current->proc->id;
 	list_add_tail(&m->node, &msgn->fds);
-	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	fs_update_time(NULL, &n->mtime, &n->ctime);
 	tfs_unlock_node(n);
 
 	wakeup(&msgn->wq_rd);
@@ -845,7 +845,7 @@ int mq_receive_fd(mqd_t mqdes, int *pfd)
 	list_del(&m->node);
 	file_put(m->file);
 	kfree(m);
-	tfs_update_time(&n->atime, NULL, &n->ctime);
+	fs_update_time(&n->atime, NULL, &n->ctime);
 
 	*pfd = dst->fd;
 	ret = 0;
@@ -892,7 +892,7 @@ int mq_setattr(mqd_t mqdes, const struct mq_attr *mqstat,
 		else
 			d->file->flags &= ~O_NONBLOCK;
 
-		tfs_update_time(&n->atime, NULL,
+		fs_update_time(&n->atime, NULL,
 			&n->ctime);
 
 		tfs_unlock_node(n);
@@ -922,7 +922,7 @@ static ssize_t msgq_read(struct file *f, void *buf, size_t cnt)
 	l = snprintf(info, sizeof(info), "MaxMsgs: %ld MaxMsgSize: %ld CurMsgs: %ld\n",
 		msgn->attr.mq_maxmsg, msgn->attr.mq_msgsize, msgn->attr.mq_curmsgs);
 
-	tfs_update_time(&n->atime, NULL, NULL);
+	fs_update_time(&n->atime, NULL, NULL);
 
 	tfs_unlock_node(n);
 

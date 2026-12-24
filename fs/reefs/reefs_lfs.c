@@ -4,8 +4,8 @@
  * REEFS backend on a local volume
  *
  * The files are littlefs files under the "tstore" partition: /ts/a/b is
- * /tstore/a/b, the encrypted bytes never leave the TEE, and this layer only
- * names the path - the VFS does the rest.
+ * /tstore/:reefs/a/b, the encrypted bytes never leave the TEE, and this
+ * layer only names the path - the VFS does the rest.
  *
  * A handle is a kernel-opened file, shared by every process that names the
  * path, because REEFS caches the inode. The locks are reefs.c's (mount,
@@ -26,9 +26,18 @@
 
 /* the volume the device tree labels "tstore", the TEE's own, not the REE's */
 #define REEFS_LFS_VOLUME	"/tstore"
+#define REEFS_LFS_ROOT		REEFS_LFS_VOLUME "/" REEFS_BACKEND_NAMESPACE
+
+#define REEFS_LFS_ATTR_HDR0		0x52
+#define REEFS_LFS_ATTR_HDR1		0x53
+#define REEFS_LFS_ZERO_CHUNK	4096
 
 struct reefs_file {
 	struct file *filp;
+	/* cached littlefs cursor and file size for cursor writes */
+	off_t wpos;
+	off_t wsize;
+	bool cursor_valid;
 };
 
 /*
@@ -41,6 +50,7 @@ static struct file_system *reefs_lfs_vol;
 static bool reefs_lfs_ready(void)
 {
 	struct file_system *fs = NULL;
+	int ret = 0;
 
 	if (reefs_lfs_vol)
 		return true;
@@ -51,6 +61,12 @@ static bool reefs_lfs_ready(void)
 
 	/* the volume itself, not a folder in the mount above it */
 	if (strcmp(fs->mnt.path, REEFS_LFS_VOLUME) != 0) {
+		fs_put(fs);
+		return false;
+	}
+
+	ret = sys_mkdir(REEFS_LFS_ROOT, 0700);
+	if ((ret != 0) && (ret != -EEXIST)) {
 		fs_put(fs);
 		return false;
 	}
@@ -68,13 +84,23 @@ static int reefs_lfs_kpath(const char *path, char **kpath)
 {
 	int n = 0;
 	char *buf = NULL;
-	size_t size = sizeof(REEFS_LFS_VOLUME) + strlen(path) + 1;
+	size_t size = 0;
+	const char *rel = path;
+
+	/* The VFS root of the backend is an empty path. */
+	if (!path || (path[0] != '\0' && path[0] != '/'))
+		return -EINVAL;
+
+	if (fspath_isroot(path))
+		rel = "";
+
+	size = sizeof(REEFS_LFS_ROOT) + strlen(rel) + 1;
 
 	buf = kmalloc(size);
 	if (!buf)
 		return -ENOMEM;
 
-	n = snprintf(buf, size, "%s/%s", REEFS_LFS_VOLUME, path);
+	n = snprintf(buf, size, "%s%s", REEFS_LFS_ROOT, rel);
 	if ((n < 0) || ((size_t)n >= size)) {
 		kfree(buf);
 		return -ENAMETOOLONG;
@@ -89,6 +115,7 @@ static int reefs_lfs_open(struct reefs_file **fp, const char *path, int flags)
 {
 	char *kpath = NULL;
 	struct reefs_file *f = NULL;
+	struct stat st;
 	int ret = 0;
 
 	ret = reefs_lfs_kpath(path, &kpath);
@@ -97,31 +124,37 @@ static int reefs_lfs_open(struct reefs_file **fp, const char *path, int flags)
 
 	f = kmalloc(sizeof(*f));
 	if (!f) {
-		kfree(kpath);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	ret = filp_open(&f->filp, kpath, flags, 0600);
+	if (ret != 0)
+		goto out;
 
-	kfree(kpath);
-
-	if (ret != 0) {
-		kfree(f);
-		return ret;
+	f->wpos = 0;
+	f->wsize = 0;
+	f->cursor_valid = false;
+	if (f->filp->fops->fstat &&
+	    (f->filp->fops->fstat(f->filp, &st) == 0)) {
+		f->wsize = st.st_size;
+		f->cursor_valid = true;
 	}
 
 	*fp = f;
 
-	return 0;
+out:
+	kfree(kpath);
+	if (ret != 0)
+		kfree(f);
+	return ret;
 }
 
 static int reefs_lfs_close(struct reefs_file *f)
 {
-	int ret = 0;
+	int ret = file_put(f->filp);
 
-	ret = file_put(f->filp);
 	kfree(f);
-
 	return ret;
 }
 
@@ -133,16 +166,42 @@ static ssize_t reefs_lfs_pread(struct reefs_file *f, void *buff,
 	ssize_t ret = 0;
 
 	while (done < len) {
-		ret = f->filp->fops->pread(f->filp, buf + done,
-			len - done, off + done);
+		ret = file_pread(f->filp, buf + done, len - done,
+			off + done);
 		if (ret <= 0)
 			break;
 
 		done += ret;
 	}
 
-	if ((done == 0) && (ret < 0))
+	if (ret < 0)
 		return ret;
+
+	return done;
+}
+
+/* @buff == NULL writes zero chunks at the current file cursor */
+static ssize_t reefs_lfs_write_cursor(struct file *filp, const void *buff,
+		size_t len)
+{
+	static const uint8_t zeros[REEFS_LFS_ZERO_CHUNK];
+	const char *buf = buff;
+	size_t done = 0;
+	size_t chunk = 0;
+	ssize_t ret = 0;
+
+	if (!buf)
+		buf = (const char *)zeros;
+
+	while (done < len) {
+		chunk = len - done;
+		if (!buff && (chunk > sizeof(zeros)))
+			chunk = sizeof(zeros);
+		ret = filp->fops->write(filp, buf + done, chunk);
+		if (ret <= 0)
+			return (ret < 0) ? ret : -EIO;
+		done += ret;
+	}
 
 	return done;
 }
@@ -154,24 +213,110 @@ static ssize_t reefs_lfs_pwrite(struct reefs_file *f, const void *buff,
 	size_t done = 0;
 	ssize_t ret = 0;
 
+	/* keep a fresh file's lfs handle writing across unused slot gaps */
+	if (f->cursor_valid && (f->wpos <= f->wsize) && (off >= f->wpos) &&
+	    ((off == f->wpos) || (f->wpos == f->wsize))) {
+		if (off > f->wpos) {
+			ret = reefs_lfs_write_cursor(f->filp, NULL,
+				off - f->wpos);
+			if (ret < 0)
+				goto invalid;
+			f->wpos += ret;
+		}
+
+		ret = reefs_lfs_write_cursor(f->filp, buf, len);
+		if (ret < 0)
+			goto invalid;
+		f->wpos += ret;
+		if (f->wpos > f->wsize)
+			f->wsize = f->wpos;
+
+		return ret;
+	}
+
 	while (done < len) {
-		ret = f->filp->fops->pwrite(f->filp, buf + done,
-			len - done, off + done);
+		ret = file_pwrite(f->filp, buf + done, len - done,
+			off + done);
 		if (ret <= 0)
 			break;
 
 		done += ret;
 	}
 
-	if ((done == 0) && (ret < 0))
+	if (ret < 0) {
+		f->cursor_valid = false;
 		return ret;
+	}
+
+	if (off + (off_t)done > f->wsize)
+		f->wsize = off + (off_t)done;
 
 	return done;
+
+invalid:
+	f->cursor_valid = false;
+	return ret;
 }
 
 static int reefs_lfs_ftruncate(struct reefs_file *f, off_t len)
 {
-	return f->filp->fops->ftruncate(f->filp, len);
+	int ret = f->filp->fops->ftruncate(f->filp, len);
+
+	if (ret != 0) {
+		f->cursor_valid = false;
+		return ret;
+	}
+
+	f->wsize = len;
+	f->cursor_valid = false;
+	if ((len == 0) && f->filp->fops->lseek &&
+	    (f->filp->fops->lseek(f->filp, 0, SEEK_SET) == 0)) {
+		f->wpos = 0;
+		f->cursor_valid = true;
+	}
+
+	return 0;
+}
+
+static const uint8_t reefs_lfs_hdr_attrs[REEFS_HDR_SLOTS] = {
+	REEFS_LFS_ATTR_HDR0,
+	REEFS_LFS_ATTR_HDR1,
+};
+
+static int reefs_lfs_hdr_attr(const struct reefs_file *f, uint32_t slot)
+{
+	if (!f || !f->filp || !f->filp->fops)
+		return -EOPNOTSUPP;
+	if (slot >= REEFS_HDR_SLOTS)
+		return -EINVAL;
+
+	return reefs_lfs_hdr_attrs[slot];
+}
+
+static ssize_t reefs_lfs_read_hdr(struct reefs_file *f, uint32_t slot,
+		void *buf, size_t len)
+{
+	int attr = reefs_lfs_hdr_attr(f, slot);
+
+	if (attr < 0)
+		return attr;
+	if (!f->filp->fops->getattr)
+		return -EOPNOTSUPP;
+
+	return f->filp->fops->getattr(f->filp, attr, buf, len);
+}
+
+static int reefs_lfs_write_hdr(struct reefs_file *f, uint32_t slot,
+		const void *buf, size_t len)
+{
+	int attr = reefs_lfs_hdr_attr(f, slot);
+
+	if (attr < 0)
+		return attr;
+	if (!f->filp->fops->setattr)
+		return -EOPNOTSUPP;
+
+	return f->filp->fops->setattr(f->filp, attr, buf, len);
 }
 
 /* the VFS fsync: littlefs commits the file and its metadata here */
@@ -189,9 +334,7 @@ static int reefs_lfs_opendir(struct reefs_file **fp, const char *path)
 static ssize_t reefs_lfs_readdir(struct reefs_file *f, struct dirent *d,
 		size_t cnt, off_t *pos)
 {
-	ssize_t ret = 0;
-
-	ret = f->filp->fops->readdir(f->filp, d, cnt);
+	ssize_t ret = f->filp->fops->readdir(f->filp, d, cnt);
 
 	/* the volume leaves the directory at the entry the batch stopped at */
 	if (ret > 0)
@@ -202,9 +345,7 @@ static ssize_t reefs_lfs_readdir(struct reefs_file *f, struct dirent *d,
 
 static int reefs_lfs_seekdir(struct reefs_file *f, off_t off)
 {
-	off_t ret = 0;
-
-	ret = f->filp->fops->lseek(f->filp, off, SEEK_SET);
+	off_t ret = f->filp->fops->lseek(f->filp, off, SEEK_SET);
 
 	return (ret < 0) ? ret : 0;
 }
@@ -234,17 +375,16 @@ static int reefs_lfs_rename(const char *oldpath, const char *newpath)
 	char *kold = NULL, *knew = NULL;
 	int ret = 0;
 
+	if (fspath_isroot(oldpath) || fspath_isroot(newpath))
+		return -EBUSY;
+
 	ret = reefs_lfs_kpath(oldpath, &kold);
 	if (ret != 0)
 		return ret;
 
 	ret = reefs_lfs_kpath(newpath, &knew);
-	if (ret != 0) {
-		kfree(kold);
-		return ret;
-	}
-
-	ret = sys_rename(kold, knew);
+	if (ret == 0)
+		ret = sys_rename(kold, knew);
 
 	kfree(knew);
 	kfree(kold);
@@ -271,6 +411,9 @@ static int reefs_lfs_rmdir(const char *path)
 	char *kpath = NULL;
 	int ret = 0;
 
+	if (fspath_isroot(path))
+		return -EBUSY;
+
 	ret = reefs_lfs_kpath(path, &kpath);
 	if (ret != 0)
 		return ret;
@@ -283,12 +426,15 @@ static int reefs_lfs_rmdir(const char *path)
 
 const struct reefs_backend_ops reefs_backend = {
 	.name = "lfs",
+	.data_offset = 0,
 	.ready = reefs_lfs_ready,
 	.open = reefs_lfs_open,
 	.close = reefs_lfs_close,
 	.pread = reefs_lfs_pread,
 	.pwrite = reefs_lfs_pwrite,
 	.ftruncate = reefs_lfs_ftruncate,
+	.read_hdr = reefs_lfs_read_hdr,
+	.write_hdr = reefs_lfs_write_hdr,
 	.fsync = reefs_lfs_fsync,
 	.opendir = reefs_lfs_opendir,
 	.closedir = reefs_lfs_close,

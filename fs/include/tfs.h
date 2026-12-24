@@ -136,8 +136,6 @@ static inline struct tfs *file2tfs(struct file *f)
 	return f->fs->priv;
 }
 
-#define tfs_update_time fs_update_time
-
 #ifdef __cplusplus
 }
 #endif

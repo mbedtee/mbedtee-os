@@ -13,8 +13,19 @@ extern "C" {
 #endif
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include <fs.h>
+
+/*
+ * First path component of backend-private objects. No process name can
+ * start with ':'.
+ */
+#define REEFS_BACKEND_NAMESPACE	":reefs"
+
+/* fixed header layout shared by both backends */
+#define REEFS_HDR_SIZE		192
+#define REEFS_HDR_SLOTS		2
 
 /*
  * The handle, opaque to REEFS: a local volume keeps a kernel file, the RPC
@@ -24,11 +35,15 @@ struct reefs_file;
 
 /*
  * Every path is the path of a file inside the REEFS mount, with the mount
- * point taken off: what the VFS hands a file system in the first place.
+ * point taken off: what the VFS hands a file system in the first place. The
+ * mount root is empty or "/"; a path below it starts with '/'.
  */
 struct reefs_backend_ops {
 	/* what the files sit on, for display only */
 	const char *name;
+
+	/* first payload byte in a backend file */
+	off_t data_offset;
 
 	/*
 	 * Can the store answer yet? The REE answers once its daemon runs, a
@@ -46,6 +61,12 @@ struct reefs_backend_ops {
 	ssize_t (*pwrite)(struct reefs_file *f, const void *buff, size_t len,
 			off_t off);
 	int (*ftruncate)(struct reefs_file *f, off_t len);
+
+	/* the two header slots: in the file for RPC, as attributes for LFS */
+	ssize_t (*read_hdr)(struct reefs_file *f, uint32_t slot, void *buf,
+			size_t len);
+	int (*write_hdr)(struct reefs_file *f, uint32_t slot, const void *buf,
+			size_t len);
 
 	int (*fsync)(struct reefs_file *f);
 
@@ -98,6 +119,18 @@ static inline ssize_t reefs_backend_pwrite(struct reefs_file *f,
 static inline int reefs_backend_ftruncate(struct reefs_file *f, off_t len)
 {
 	return reefs_backend.ftruncate(f, len);
+}
+
+static inline ssize_t reefs_backend_read_hdr(struct reefs_file *f,
+	uint32_t slot, void *buf, size_t len)
+{
+	return reefs_backend.read_hdr(f, slot, buf, len);
+}
+
+static inline int reefs_backend_write_hdr(struct reefs_file *f,
+	uint32_t slot, const void *buf, size_t len)
+{
+	return reefs_backend.write_hdr(f, slot, buf, len);
 }
 
 static inline int reefs_backend_fsync(struct reefs_file *f)

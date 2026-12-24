@@ -88,7 +88,7 @@ static int tfs_init_node(
 	strlcpy(n->name, name, namel);
 
 	dir->refc++;
-	tfs_update_time(&n->atime, &n->mtime, &n->ctime);
+	fs_update_time(&n->atime, &n->mtime, &n->ctime);
 	tfs_link_node(dir, n);
 
 	return 0;
@@ -217,6 +217,10 @@ int tfs_make_node(struct tfs *fs,
 					goto out;
 				}
 
+				ret = tfs_check(dir);
+				if (ret != 0)
+					goto out;
+
 				n = fs->alloc();
 				if (!n) {
 					ret = -ENOMEM;
@@ -231,6 +235,12 @@ int tfs_make_node(struct tfs *fs,
 
 				n->attr = make_dir ? TFS_ATTR_DIR : TFS_ATTR_ARC;
 				break;
+			}
+
+			if (n->attr & TFS_ATTR_DIR) {
+				ret = tfs_check(n);
+				if (ret != 0)
+					goto out;
 			}
 
 			dir = n;
@@ -394,7 +404,7 @@ int tfs_mount(struct file_system *pfs)
 	mutex_init(&fs->root->lock);
 	INIT_LIST_HEAD(&fs->root->node);
 	INIT_LIST_HEAD(&fs->root->nodes);
-	tfs_update_time(&fs->root->atime,
+	fs_update_time(&fs->root->atime,
 		&fs->root->mtime, &fs->root->ctime);
 
 	pfs->priv = fs;
@@ -528,6 +538,10 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		goto out;
 	}
 
+	ret = tfs_check(dir);
+	if (ret != 0)
+		goto out;
+
 	/*
 	 * POSIX: Cannot rename to a subdirectory of itself
 	 */
@@ -584,7 +598,7 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 	/* Allocate new name */
 	strlcpy(npath, newpath, sizeof(npath));
 	newname = basename(npath);
-	if (!*newname || strcmp(newname, "/") == 0) {
+	if (fspath_isroot(newname)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -614,7 +628,7 @@ static int __tfs_rename(struct tfs *fs, const char *oldpath,
 		dir->refc++;
 	}
 
-	tfs_update_time(NULL, NULL, &oldn->ctime);
+	fs_update_time(NULL, NULL, &oldn->ctime);
 
 	ret = 0;
 
@@ -632,7 +646,7 @@ out:
 static int __tfs_open_node(struct file *f, struct tfs_node *n)
 {
 	int flags = f->flags;
-	int want_dir = fspath_isdir(f->path);
+	bool want_dir = fs_opendir_requested(f);
 	int ret = 0;
 
 	/* O_CREAT | O_EXCL: the entry must not exist, but it does */
@@ -640,12 +654,10 @@ static int __tfs_open_node(struct file *f, struct tfs_node *n)
 		return -EEXIST;
 
 	if (n->attr & TFS_ATTR_DIR) {
-		/* a directory is never written, truncated or appended to */
-		if (flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND))
-			return -EISDIR;
-
-		f->flags |= O_DIRECTORY;
-	} else if (want_dir || (flags & O_DIRECTORY))
+		ret = fs_opendir_prepare(f);
+		if (ret != 0)
+			return ret;
+	} else if (want_dir)
 		return -ENOTDIR;
 
 	ret = tfs_check(n);

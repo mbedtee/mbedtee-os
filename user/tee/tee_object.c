@@ -6,11 +6,14 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/syslimits.h>
 
+#include <defs.h>
 #include <syscall.h>
 #include <dirent.h>
 #include <utrace.h>
@@ -22,6 +25,32 @@
 
 #define INVALID_STORAGEID(n)  ((n) != TEE_STORAGE_PRIVATE)
 #define PERSISTENT_OBJ_PATH "/ts/"
+#define PERSIST_OBJ_MAGIC	0x314A424Fu /* "OBJ1" */
+#define PERSIST_OBJ_HDR_LEN	24
+#define PERSIST_ATTR_LEN	16
+#define PERSIST_OBJ_MAX_ATTRS	16
+
+struct persist_obj_hdr {
+	uint32_t magic;
+	uint32_t object_type;
+	uint32_t object_size;
+	uint32_t max_object_size;
+	uint32_t object_usage;
+	uint32_t attr_nr;
+};
+
+/* 16 bytes on disk plus the payload offset computed while loading. */
+struct persist_attr {
+	uint32_t attribute_id;
+	uint32_t length;
+	uint32_t a;
+	uint32_t b;
+	off_t payload_off;
+};
+
+_Static_assert(sizeof(struct persist_obj_hdr) == PERSIST_OBJ_HDR_LEN,
+	"persist object header size");
+_Static_assert(PERSIST_ATTR_LEN == 16, "persist attribute record size");
 
 static TEE_Result __TEE_CheckObjectID(const void *objectID, size_t len)
 {
@@ -29,6 +58,9 @@ static TEE_Result __TEE_CheckObjectID(const void *objectID, size_t len)
 	size_t i = 0;
 
 	if (!objectID || len == 0)
+		return TEE_ERROR_BAD_PARAMETERS;
+	if ((len == 1 && id[0] == '.') ||
+	    (len == 2 && id[0] == '.' && id[1] == '.'))
 		return TEE_ERROR_BAD_PARAMETERS;
 
 	for (i = 0; i < len; i++) {
@@ -101,7 +133,7 @@ static const struct object_attr obj_attrs[] = {
 	{TEE_TYPE_AES,                128, 256,  64, 1, 1, attr_secret_value_id},
 	{TEE_TYPE_DES,                64,  64,   64, 1, 1, attr_secret_value_id},
 	{TEE_TYPE_DES3,               128, 192,  64, 1, 1, attr_secret_value_id},
-	{TEE_TYPE_GENERIC_SECRET,	  8,   8192, 8,  3, 1, attr_secret_value_id},
+	{TEE_TYPE_GENERIC_SECRET,	  8,   8192, 8,  1, 1, attr_secret_value_id},
 	{TEE_TYPE_RSA_PUBLIC_KEY,	  256, 8192, 1,  2, 2, attr_rsa_pub_id},
 	{TEE_TYPE_RSA_KEYPAIR,		  256, 8192, 1,  8, 3, attr_rsa_keypair_id},
 	{TEE_TYPE_DSA_PUBLIC_KEY,	  512, 3072, 64, 4, 4, attr_dsa_pub_id},
@@ -181,32 +213,38 @@ static struct tee_object *object_find(void *id, size_t id_len)
 	return ret;
 }
 
-static TEE_Result object_access_check(void *id,
-	size_t ilen, uint32_t nflags)
+#define PERSIST_ACCESS_MASK (TEE_DATA_FLAG_ACCESS_READ | \
+	TEE_DATA_FLAG_ACCESS_WRITE | TEE_DATA_FLAG_ACCESS_WRITE_META | \
+	TEE_DATA_FLAG_SHARE_READ | TEE_DATA_FLAG_SHARE_WRITE)
+
+static TEE_Result object_access_check(void *id, size_t ilen, uint32_t nflags)
 {
-	uint32_t oflags = 0;
 	struct tee_object *obj = NULL;
-	uint32_t rflag = TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_SHARE_READ;
-	uint32_t wflag = TEE_DATA_FLAG_ACCESS_WRITE | TEE_DATA_FLAG_SHARE_WRITE;
-	uint32_t mflag_r = rflag | TEE_DATA_FLAG_SHARE_WRITE;
-	uint32_t mflag_w = wflag | TEE_DATA_FLAG_SHARE_READ;
-	uint32_t mflag_rw = rflag | mflag_w;
+	uint32_t oflags = 0;
+	uint32_t flags = nflags & PERSIST_ACCESS_MASK;
 
-	obj = object_find(id, ilen);
-	if (!obj)
-		return TEE_SUCCESS;
+	list_for_each_entry(obj, &storages, node) {
+		if (memcmp(obj->name, id, ilen) != 0 ||
+		    strlen(obj->name) != ilen)
+			continue;
 
-	oflags = obj->info.handleFlags & 0xFFFF;
+		oflags = obj->info.handleFlags & PERSIST_ACCESS_MASK;
+		if ((oflags | flags) & TEE_DATA_FLAG_ACCESS_WRITE_META)
+			return TEE_ERROR_ACCESS_CONFLICT;
+		if ((oflags & (TEE_DATA_FLAG_SHARE_READ |
+				TEE_DATA_FLAG_SHARE_WRITE)) !=
+		    (flags & (TEE_DATA_FLAG_SHARE_READ |
+				TEE_DATA_FLAG_SHARE_WRITE)))
+			return TEE_ERROR_ACCESS_CONFLICT;
+		if (((oflags | flags) & TEE_DATA_FLAG_ACCESS_READ) &&
+		    !((oflags & flags) & TEE_DATA_FLAG_SHARE_READ))
+			return TEE_ERROR_ACCESS_CONFLICT;
+		if (((oflags | flags) & TEE_DATA_FLAG_ACCESS_WRITE) &&
+		    !((oflags & flags) & TEE_DATA_FLAG_SHARE_WRITE))
+			return TEE_ERROR_ACCESS_CONFLICT;
+	}
 
-	if (((oflags == rflag) && (nflags == rflag)) ||
-		((oflags == wflag) && (nflags == wflag)))
-		return TEE_SUCCESS;
-
-	if ((oflags == mflag_r || oflags == mflag_w || oflags == mflag_rw) &&
-		(nflags == mflag_r || nflags == mflag_w || nflags == mflag_rw))
-		return TEE_SUCCESS;
-
-	return TEE_ERROR_ACCESS_CONFLICT;
+	return TEE_SUCCESS;
 }
 
 /*
@@ -380,13 +418,13 @@ TEE_Result TEE_GetObjectBufferAttribute(
 	}
 
 	if (!(obj->info.handleFlags & TEE_HANDLE_FLAG_INITIALIZED)) {
-		EMSG("Object isn't initialized\n");
+		DMSG("Object isn't initialized\n");
 		ret = EINVAL;
 		goto out;
 	}
 
 	if (attributeID & TEE_ATTR_FLAG_VALUE) {
-		EMSG("not a buffer attributeID\n");
+		DMSG("not a buffer attributeID\n");
 		ret = EINVAL;
 		goto out;
 	}
@@ -398,14 +436,14 @@ TEE_Result TEE_GetObjectBufferAttribute(
 	}
 
 	if (i == obj->attr_nr) {
-		EMSG("attributeID 0x%x not found\n", attributeID);
+		DMSG("attributeID 0x%x not found\n", attributeID);
 		ret = TEE_ERROR_ITEM_NOT_FOUND;
 		goto out;
 	}
 
 	if (!(obj->attr[i].attributeID & TEE_ATTR_FLAG_PUBLIC)) {
 		if (!(obj->info.objectUsage & TEE_USAGE_EXTRACTABLE)) {
-			EMSG("objectUsage isn't extractable!\n");
+			DMSG("objectUsage isn't extractable!\n");
 			ret = EACCES;
 			goto out;
 		}
@@ -450,13 +488,13 @@ TEE_Result TEE_GetObjectValueAttribute(
 	}
 
 	if (!(obj->info.handleFlags & TEE_HANDLE_FLAG_INITIALIZED)) {
-		EMSG("Object isn't initialized\n");
+		DMSG("Object isn't initialized\n");
 		ret = EINVAL;
 		goto out;
 	}
 
 	if ((attributeID & TEE_ATTR_FLAG_VALUE) == 0) {
-		EMSG("not a value attributeID\n");
+		DMSG("not a value attributeID\n");
 		ret = EINVAL;
 		goto out;
 	}
@@ -468,14 +506,14 @@ TEE_Result TEE_GetObjectValueAttribute(
 	}
 
 	if (i == obj->attr_nr) {
-		EMSG("attributeID 0x%x not found\n", attributeID);
+		DMSG("attributeID 0x%x not found\n", attributeID);
 		ret = TEE_ERROR_ITEM_NOT_FOUND;
 		goto out;
 	}
 
 	if (!(obj->attr[i].attributeID & TEE_ATTR_FLAG_PUBLIC)) {
 		if (!(obj->info.objectUsage & TEE_USAGE_EXTRACTABLE)) {
-			EMSG("objectUsage isn't extractable!\n");
+			DMSG("objectUsage isn't extractable!\n");
 			ret = EACCES;
 			goto out;
 		}
@@ -498,10 +536,25 @@ out:
 	return ret;
 }
 
-static void __TEE_CloseObject(struct tee_object *obj)
+static void object_clear_attrs(struct tee_object *obj)
 {
+	TEE_Attribute *a = NULL;
 	uint32_t i = 0;
 
+	for (i = 0; i < obj->attr_nr; i++) {
+		a = &obj->attr[i];
+
+		if (!(a->attributeID & TEE_ATTR_FLAG_VALUE)) {
+			mbedcrypto_zeroize(a->content.ref.buffer,
+				a->content.ref.length);
+			TEE_Free(a->content.ref.buffer);
+		}
+		memset(a, 0, sizeof(*a));
+	}
+}
+
+static void __TEE_CloseObject(struct tee_object *obj)
+{
 	if (!obj)
 		return;
 
@@ -510,15 +563,7 @@ static void __TEE_CloseObject(struct tee_object *obj)
 		close(obj->fd);
 	}
 
-	for (i = 0; i < obj->attr_nr; i++) {
-		if (obj->attr[i].attributeID & TEE_ATTR_FLAG_VALUE)
-			continue;
-		/* Zeroize key material before freeing */
-		memset(obj->attr[i].content.ref.buffer, 0,
-			obj->attr[i].content.ref.length);
-		TEE_Free(obj->attr[i].content.ref.buffer);
-	}
-
+	object_clear_attrs(obj);
 	TEE_Free(obj->attr);
 	object_free(obj);
 }
@@ -593,22 +638,10 @@ void TEE_FreeTransientObject(TEE_ObjectHandle object)
 
 static void __TEE_ResetTransientObject(struct tee_object *obj)
 {
-	uint32_t i = 0;
-
 	if (!obj)
 		return;
 
-	for (i = 0; i < obj->attr_nr; i++) {
-		if (!(obj->attr[i].attributeID & TEE_ATTR_FLAG_VALUE)) {
-			/* Zeroize key material before freeing */
-			memset(obj->attr[i].content.ref.buffer, 0,
-				obj->attr[i].content.ref.length);
-			TEE_Free(obj->attr[i].content.ref.buffer);
-		}
-		obj->attr[i].content.value.a = 0;
-		obj->attr[i].content.value.b = 0;
-	}
-
+	object_clear_attrs(obj);
 	obj->info.objectUsage = 0xFFFFFFFF;
 	obj->info.handleFlags = 0x0;
 }
@@ -711,18 +744,6 @@ static inline uint32_t __TEE_Type2Usage(uint32_t objectType)
 	return ret | TEE_USAGE_EXTRACTABLE;
 }
 
-static void __TEE_CleanupObjectAttributes(struct tee_object *obj)
-{
-	uint32_t i;
-
-	for (i = 0; i < obj->attr_nr; i++) {
-		if (obj->attr[i].attributeID &&
-		    !(obj->attr[i].attributeID & TEE_ATTR_FLAG_VALUE))
-			TEE_Free(obj->attr[i].content.ref.buffer);
-		memset(&obj->attr[i], 0, sizeof(obj->attr[i]));
-	}
-}
-
 TEE_Result TEE_PopulateTransientObject(
 	TEE_ObjectHandle object, TEE_Attribute *attrs,
 	uint32_t attrCount)
@@ -772,7 +793,7 @@ TEE_Result TEE_PopulateTransientObject(
 			if (t->attr_ids[i] == attr_id) {
 				if (!(attr_id & TEE_ATTR_FLAG_VALUE)) {
 					if (objsize < attrs[src].content.ref.length * 8) {
-						EMSG("attr-objSize %d exceed maxObjectSize %d\n",
+						DMSG("attr-objSize %d exceed maxObjectSize %d\n",
 							attrs[src].content.ref.length * 8, objsize);
 						panic_code = TEE_PANIC_BAD_PARAMETERS;
 						ret = E2BIG;
@@ -780,7 +801,7 @@ TEE_Result TEE_PopulateTransientObject(
 					}
 				} else {
 					if (!attrs[src].content.value.a && !attrs[src].content.value.b) {
-						EMSG("value all zero\n");
+						DMSG("value all zero\n");
 						ret = TEE_ERROR_BAD_PARAMETERS;
 						goto out;
 					}
@@ -807,7 +828,7 @@ TEE_Result TEE_PopulateTransientObject(
 	if (populated < t->min_attr) {
 		panic_code = TEE_PANIC_BAD_PARAMETERS;
 		ret = ENOSR;
-		EMSG("lack of necessary attr\n");
+		DMSG("lack of necessary attr\n");
 		goto out;
 	}
 
@@ -842,7 +863,7 @@ TEE_Result TEE_PopulateTransientObject(
 		if ((populated != t->min_attr) && (populated != t->max_attr)) {
 			panic_code = TEE_PANIC_BAD_PARAMETERS;
 			ret = ENOSR;
-			EMSG("lack of necessary rsa attr\n");
+			DMSG("lack of necessary rsa attr\n");
 			goto out;
 		}
 	}
@@ -858,7 +879,7 @@ TEE_Result TEE_PopulateTransientObject(
 
 out:
 	if (obj)
-		__TEE_CleanupObjectAttributes(obj);
+		object_clear_attrs(obj);
 	object_unlock();
 	if (ret == TEE_ERROR_BAD_PARAMETERS)
 		return ret;
@@ -1000,7 +1021,7 @@ out:
 
 err:
 	if (dobj)
-		__TEE_CleanupObjectAttributes(dobj);
+		object_clear_attrs(dobj);
 	object_unlock();
 	return __TEE_PanicOrDie(ret, panic_code);
 }
@@ -1015,6 +1036,249 @@ static inline void object_prepare_path(char *path,
 	path[objectIDLen + len] = 0;
 }
 
+/* ':' prefixes internal names, which TEE object IDs cannot contain. */
+static inline void object_prepare_tmp_path(char *path)
+{
+	snprintf(path, NAME_MAX, "%s:tmp.%d", PERSISTENT_OBJ_PATH,
+		(int)gettid());
+}
+
+static void object_remove_persistent(struct tee_object *obj)
+{
+	char objpath[NAME_MAX];
+
+	object_prepare_path(objpath, obj->name, strlen(obj->name));
+	remove(objpath);
+}
+
+static int persist_rw(int fd, void *buf, size_t len, off_t off, bool write_op)
+{
+	char *p = buf;
+	size_t done = 0;
+	ssize_t n = 0;
+
+	if (len == 0)
+		return 0;
+	if (lseek(fd, off, SEEK_SET) < 0)
+		return -1;
+	while (done < len) {
+		if (write_op)
+			n = write(fd, p + done, len - done);
+		else
+			n = read(fd, p + done, len - done);
+		if (n <= 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		done += n;
+	}
+	return 0;
+}
+
+static uint64_t object_off_max(void)
+{
+	return ((uint64_t)1 << (sizeof(off_t) * 8 - 1)) - 1;
+}
+
+static TEE_Result persist_write_error(void)
+{
+	return (errno == ENOSPC) ? TEE_ERROR_STORAGE_NO_SPACE :
+		TEE_ERROR_STORAGE_NOT_AVAILABLE;
+}
+
+static TEE_Result persist_load_object(int fd, off_t file_size,
+	struct tee_object *obj, TEE_ObjectInfo *info)
+{
+	struct persist_obj_hdr hdr;
+	struct persist_attr loads[PERSIST_OBJ_MAX_ATTRS];
+	unsigned char hbuf[PERSIST_OBJ_HDR_LEN], abuf[PERSIST_ATTR_LEN];
+	const struct object_attr *t = NULL;
+	struct persist_attr *a = NULL;
+	TEE_Attribute *attr = NULL;
+	off_t off = PERSIST_OBJ_HDR_LEN;
+	uint32_t i = 0, j = 0, max_ref = 0;
+	TEE_Result ret = TEE_SUCCESS;
+
+	if (file_size < PERSIST_OBJ_HDR_LEN ||
+	    persist_rw(fd, hbuf, sizeof(hbuf), 0, false) < 0)
+		return TEE_ERROR_CORRUPT_OBJECT;
+
+	hdr.magic = load32h(hbuf);
+	hdr.object_type = load32h(hbuf + 4);
+	hdr.object_size = load32h(hbuf + 8);
+	hdr.max_object_size = load32h(hbuf + 12);
+	hdr.object_usage = load32h(hbuf + 16);
+	hdr.attr_nr = load32h(hbuf + 20);
+	if (hdr.magic != PERSIST_OBJ_MAGIC)
+		return TEE_ERROR_CORRUPT_OBJECT;
+
+	t = object_attr_of(hdr.object_type);
+	if (!t || hdr.attr_nr < t->min_attr ||
+	    hdr.attr_nr > t->max_attr ||
+	    hdr.attr_nr > PERSIST_OBJ_MAX_ATTRS ||
+	    hdr.object_size > hdr.max_object_size ||
+	    hdr.max_object_size < t->min_size ||
+	    hdr.max_object_size > t->max_size ||
+	    (hdr.max_object_size % t->quantum) != 0)
+		return TEE_ERROR_CORRUPT_OBJECT;
+
+	max_ref = (hdr.max_object_size + 7) / 8;
+	for (i = 0; i < hdr.attr_nr; i++) {
+		a = &loads[i];
+		if (file_size - off < PERSIST_ATTR_LEN ||
+		    persist_rw(fd, abuf, sizeof(abuf), off, false) < 0)
+			return TEE_ERROR_CORRUPT_OBJECT;
+		off += PERSIST_ATTR_LEN;
+		a->attribute_id = load32h(abuf);
+		a->length = load32h(abuf + 4);
+		a->a = load32h(abuf + 8);
+		a->b = load32h(abuf + 12);
+		if (a->attribute_id == 0)
+			return TEE_ERROR_CORRUPT_OBJECT;
+		for (j = 0; j < t->max_attr; j++) {
+			if (t->attr_ids[j] == a->attribute_id)
+				break;
+		}
+		if (j == t->max_attr)
+			return TEE_ERROR_CORRUPT_OBJECT;
+		for (j = 0; j < i; j++) {
+			if (loads[j].attribute_id == a->attribute_id)
+				return TEE_ERROR_CORRUPT_OBJECT;
+		}
+		if (a->attribute_id & TEE_ATTR_FLAG_VALUE) {
+			if (a->length != 0)
+				return TEE_ERROR_CORRUPT_OBJECT;
+			continue;
+		}
+		if (a->length == 0 || a->length > max_ref ||
+		    (uint64_t)off + a->length > (uint64_t)file_size)
+			return TEE_ERROR_CORRUPT_OBJECT;
+		a->payload_off = off;
+		off += a->length;
+	}
+
+	if (t->max_attr != 0 &&
+	    t->attr_ids[0] == TEE_ATTR_SECRET_VALUE &&
+	    (uint64_t)loads[0].length * 8 < hdr.object_size)
+		return TEE_ERROR_CORRUPT_OBJECT;
+
+	memset(info, 0, sizeof(*info));
+	info->objectType = hdr.object_type;
+	info->objectSize = hdr.object_size;
+	info->maxObjectSize = hdr.max_object_size;
+	info->objectUsage = hdr.object_usage;
+	if ((uint64_t)(file_size - off) > TEE_DATA_MAX_POSITION_LONG)
+		return TEE_ERROR_CORRUPT_OBJECT;
+	info->dataSize = file_size - off;
+	info->dataPosition = 0;
+	info->handleFlags = TEE_HANDLE_FLAG_PERSISTENT |
+		TEE_HANDLE_FLAG_INITIALIZED;
+	if (!obj)
+		return TEE_SUCCESS;
+
+	obj->data_off = off;
+	obj->info = *info;
+	if (hdr.attr_nr == 0)
+		return TEE_SUCCESS;
+
+	obj->attr = TEE_Malloc(sizeof(TEE_Attribute) * hdr.attr_nr,
+			TEE_MALLOC_FILL_ZERO);
+	if (!obj->attr)
+		return TEE_ERROR_OUT_OF_MEMORY;
+	obj->attr_nr = hdr.attr_nr;
+
+	for (i = 0; i < hdr.attr_nr; i++) {
+		attr = &obj->attr[i];
+		attr->attributeID = loads[i].attribute_id;
+		if (attr->attributeID & TEE_ATTR_FLAG_VALUE) {
+			attr->content.value.a = loads[i].a;
+			attr->content.value.b = loads[i].b;
+			continue;
+		}
+		attr->content.ref.length = loads[i].length;
+		if (loads[i].length == 0)
+			continue;
+		attr->content.ref.buffer = TEE_Malloc(loads[i].length, 0);
+		if (!attr->content.ref.buffer) {
+			ret = TEE_ERROR_OUT_OF_MEMORY;
+			break;
+		}
+		if (persist_rw(fd, attr->content.ref.buffer,
+				loads[i].length, loads[i].payload_off,
+				false) < 0) {
+			ret = TEE_ERROR_CORRUPT_OBJECT;
+			break;
+		}
+	}
+
+	if (ret == TEE_SUCCESS)
+		return ret;
+
+	object_clear_attrs(obj);
+	TEE_Free(obj->attr);
+	obj->attr = NULL;
+	obj->attr_nr = 0;
+	return ret;
+}
+
+static TEE_Result persist_store_object(struct tee_object *obj, int fd,
+	void *initialData, size_t initialDataLen)
+{
+	unsigned char hbuf[PERSIST_OBJ_HDR_LEN], abuf[PERSIST_ATTR_LEN];
+	TEE_Attribute *a = NULL;
+	uint32_t i = 0, count = 0, len = 0;
+	off_t off = PERSIST_OBJ_HDR_LEN;
+
+	for (i = 0; i < obj->attr_nr; i++) {
+		if (obj->attr[i].attributeID)
+			count++;
+	}
+
+	store32h(PERSIST_OBJ_MAGIC, hbuf);
+	store32h(obj->info.objectType, hbuf + 4);
+	store32h(obj->info.objectSize, hbuf + 8);
+	store32h(obj->info.maxObjectSize, hbuf + 12);
+	store32h(obj->info.objectUsage, hbuf + 16);
+	store32h(count, hbuf + 20);
+	if (persist_rw(fd, hbuf, sizeof(hbuf), 0, true) < 0)
+		return persist_write_error();
+
+	for (i = 0; i < obj->attr_nr; i++) {
+		a = &obj->attr[i];
+		if (!a->attributeID)
+			continue;
+		memset(abuf, 0, sizeof(abuf));
+		store32h(a->attributeID, abuf);
+		if (a->attributeID & TEE_ATTR_FLAG_VALUE) {
+			store32h(a->content.value.a, abuf + 8);
+			store32h(a->content.value.b, abuf + 12);
+			len = 0;
+		} else {
+			len = a->content.ref.length;
+			store32h(len, abuf + 4);
+		}
+		if (persist_rw(fd, abuf, sizeof(abuf), off, true) < 0)
+			return persist_write_error();
+		off += sizeof(abuf);
+		if (len) {
+			if (persist_rw(fd, a->content.ref.buffer, len, off,
+					true) < 0)
+				return persist_write_error();
+			off += len;
+		}
+	}
+
+	obj->data_off = off;
+	if (initialData && initialDataLen > 0) {
+		if (persist_rw(fd, initialData, initialDataLen, off,
+				true) < 0)
+			return persist_write_error();
+		obj->info.dataSize = initialDataLen;
+	}
+	return TEE_SUCCESS;
+}
+
 TEE_Result TEE_OpenPersistentObject(
 	uint32_t storageID, void *objectID, size_t objectIDLen,
 	uint32_t flags, TEE_ObjectHandle *object)
@@ -1024,6 +1288,10 @@ TEE_Result TEE_OpenPersistentObject(
 	char objpath[NAME_MAX];
 	struct tee_object *obj = NULL;
 	struct stat s;
+
+	if (!object)
+		TEE_Panic(EFAULT);
+	*object = TEE_HANDLE_NULL;
 
 	if (objectIDLen > TEE_OBJECT_ID_MAX_LEN)
 		return __TEE_PanicOrReturn(TEE_PANIC_BAD_PARAMETERS);
@@ -1036,9 +1304,6 @@ TEE_Result TEE_OpenPersistentObject(
 
 	if (INVALID_FLAG(flags))
 		TEE_Panic(EINVAL);
-
-	if (!object)
-		TEE_Panic(EFAULT);
 
 	object_lock();
 
@@ -1053,7 +1318,10 @@ TEE_Result TEE_OpenPersistentObject(
 	fd = open(objpath, O_FLAG(flags));
 	if (fd < 0) {
 		ret = TEE_ERROR_ITEM_NOT_FOUND;
-		EMSG("open %s failed errno %d\n", objpath, errno);
+		if (errno == ENOENT)
+			DMSG("open %s failed errno %d\n", objpath, errno);
+		else
+			EMSG("open %s failed errno %d\n", objpath, errno);
 		goto out;
 	}
 
@@ -1070,21 +1338,31 @@ TEE_Result TEE_OpenPersistentObject(
 
 	if (fstat(fd, &s) != 0) {
 		ret = TEE_ERROR_GENERIC;
-		object_free(obj);
-		goto out;
+		goto free_obj;
 	}
-	obj->info.dataSize = s.st_size;
 
-	obj->info.handleFlags = (TEE_HANDLE_FLAG_PERSISTENT |
-							TEE_HANDLE_FLAG_INITIALIZED | flags);
+	ret = persist_load_object(fd, s.st_size, obj, &obj->info);
+	if (ret != TEE_SUCCESS) {
+		if (ret == TEE_ERROR_CORRUPT_OBJECT)
+			remove(objpath);
+		goto free_obj;
+	}
+
+	obj->info.handleFlags = TEE_HANDLE_FLAG_PERSISTENT |
+		TEE_HANDLE_FLAG_INITIALIZED | (flags & PERSIST_ACCESS_MASK);
 	list_add_tail(&obj->node, &storages);
 	*object = (TEE_ObjectHandle)obj->tag.idx;
 
 	object_unlock();
 	return TEE_SUCCESS;
 
-out:
+free_obj:
 	close(fd);
+	fd = -1;
+	object_free(obj);
+out:
+	if (fd >= 0)
+		close(fd);
 	object_unlock();
 	return ret;
 }
@@ -1095,11 +1373,17 @@ TEE_Result TEE_CreatePersistentObject(
 	TEE_ObjectHandle attributes, void *initialData,
 	size_t initialDataLen, TEE_ObjectHandle *object)
 {
-	int fd = -1, wr_bytes = 0, i = 0;
+	int fd = -1, i = 0;
 	TEE_Result ret = TEE_ERROR_GENERIC;
 	char objpath[NAME_MAX];
+	char tmppath[NAME_MAX];
 	struct tee_object *obj = NULL;
 	struct tee_object *attr_obj = NULL;
+	bool overwrite = (flags & TEE_DATA_FLAG_OVERWRITE) != 0;
+
+	if (!object)
+		TEE_Panic(EFAULT);
+	*object = TEE_HANDLE_NULL;
 
 	if (objectIDLen > TEE_OBJECT_ID_MAX_LEN)
 		return __TEE_PanicOrReturn(TEE_PANIC_BAD_PARAMETERS);
@@ -1113,20 +1397,28 @@ TEE_Result TEE_CreatePersistentObject(
 	if (INVALID_FLAG(flags))
 		TEE_Panic(EINVAL);
 
-	if (!object)
-		TEE_Panic(EFAULT);
-
 	object_lock();
 
 	object_prepare_path(objpath, objectID, objectIDLen);
+	if (overwrite)
+		object_prepare_tmp_path(tmppath);
 
-	if (object_find(objectID, objectIDLen)) {
-		ret = TEE_ERROR_ACCESS_CONFLICT;
-		EMSG("%s exist\n", objpath);
+	if (initialDataLen > TEE_DATA_MAX_POSITION_LONG) {
+		ret = TEE_ERROR_OVERFLOW;
 		goto out;
 	}
 
-	fd = open(objpath, O_FLAG(flags) | O_CREAT | O_EXCL);
+	ret = object_access_check(objectID, objectIDLen, flags);
+	if (ret != TEE_SUCCESS)
+		goto out;
+
+	if (overwrite) {
+		/* A stale temp object is an interrupted create; not visible. */
+		remove(tmppath);
+		fd = open(tmppath, O_RDWR | O_CREAT | O_EXCL);
+	} else {
+		fd = open(objpath, O_RDWR | O_CREAT | O_EXCL);
+	}
 	if (fd < 0) {
 		if (errno == EEXIST)
 			ret = TEE_ERROR_ACCESS_CONFLICT;
@@ -1135,8 +1427,9 @@ TEE_Result TEE_CreatePersistentObject(
 		else if (errno == ENOMEM)
 			ret = TEE_ERROR_OUT_OF_MEMORY;
 		else
-			ret = TEE_ERROR_GENERIC;
-		EMSG("create %s failed (%d)\n", objpath, errno);
+			ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
+		EMSG("create %s failed (%d)\n",
+			overwrite ? tmppath : objpath, errno);
 		goto out;
 	}
 
@@ -1185,19 +1478,23 @@ TEE_Result TEE_CreatePersistentObject(
 		obj->info.objectType = TEE_TYPE_DATA;
 	}
 
-	if ((initialData) && (initialDataLen > 0)) {
-		wr_bytes = write(fd, initialData, initialDataLen);
-		if (wr_bytes != initialDataLen) {
-			ret = wr_bytes > 0 ? TEE_ERROR_STORAGE_NO_SPACE : errno;
-			goto out;
-		}
-		obj->info.dataSize = wr_bytes;
-		lseek(fd, 0, SEEK_SET);
+	ret = persist_store_object(obj, fd, initialData, initialDataLen);
+	if (ret != TEE_SUCCESS)
+		goto out;
+
+	if (fsync(fd) != 0) {
+		ret = persist_write_error();
+		goto out;
 	}
 
-	obj->info.handleFlags = (TEE_HANDLE_FLAG_PERSISTENT |
-							TEE_HANDLE_FLAG_INITIALIZED | flags);
+	/* Publish the complete object under its real name in one rename. */
+	if (overwrite && rename(tmppath, objpath) != 0) {
+		ret = persist_write_error();
+		goto out;
+	}
 
+	obj->info.handleFlags = TEE_HANDLE_FLAG_PERSISTENT |
+		TEE_HANDLE_FLAG_INITIALIZED | (flags & PERSIST_ACCESS_MASK);
 	*object = (TEE_ObjectHandle)obj->tag.idx;
 	list_add_tail(&obj->node, &storages);
 	object_unlock();
@@ -1206,8 +1503,12 @@ TEE_Result TEE_CreatePersistentObject(
 out:
 	if (fd >= 0) {
 		close(fd);
-		remove(objpath);
+		if (!overwrite)
+			remove(objpath);
+		fd = -1;
 	}
+	if (overwrite)
+		remove(tmppath);
 	__TEE_CloseObject(obj);
 	object_unlock();
 	if (ret != TEE_SUCCESS &&
@@ -1216,6 +1517,7 @@ out:
 		ret != TEE_ERROR_ACCESS_CONFLICT &&
 		ret != TEE_ERROR_STORAGE_NO_SPACE &&
 		ret != TEE_ERROR_CORRUPT_OBJECT &&
+		ret != TEE_ERROR_OVERFLOW &&
 		ret != TEE_ERROR_STORAGE_NOT_AVAILABLE)
 		TEE_Panic(ret);
 	return ret;
@@ -1257,7 +1559,7 @@ TEE_Result TEE_CloseAndDeletePersistentObject1(
 
 	if (remove(objpath) != 0) {
 		EMSG("remove %s failed %d\n", objpath, errno);
-		ret = errno;
+		ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
 		goto out;
 	}
 
@@ -1321,7 +1623,9 @@ TEE_Result TEE_RenamePersistentObject(
 	if (ret != 0) {
 		EMSG("rename %s -> %s failed errno %d\n",
 			oldpath, newpath, errno);
-		ret = TEE_ERROR_ACCESS_CONFLICT;
+		ret = (errno == ENOSPC || errno == ENOMEM || errno == EIO) ?
+			TEE_ERROR_STORAGE_NOT_AVAILABLE :
+			TEE_ERROR_ACCESS_CONFLICT;
 		goto out;
 	}
 
@@ -1344,7 +1648,7 @@ out:
 static void __TEE_ResetPersistentObjectEnumerator(
 	struct object_enumerator *p)
 {
-	if (p) {
+	if (p && p->dir) {
 		closedir(p->dir);
 		p->dir = NULL;
 	}
@@ -1405,6 +1709,12 @@ void TEE_FreePersistentObjectEnumerator(
 		TEE_Panic(EBADF);
 }
 
+static bool object_name_internal(const char *name)
+{
+	return (strcmp(name, ".") == 0) || (strcmp(name, "..") == 0) ||
+		(strchr(name, ':') != NULL);
+}
+
 TEE_Result TEE_StartPersistentObjectEnumerator(
 	TEE_ObjectEnumHandle objectEnumerator, uint32_t storageID)
 {
@@ -1435,11 +1745,15 @@ TEE_Result TEE_StartPersistentObjectEnumerator(
 		goto out;
 	}
 
-	dent = readdir(dir);
-	if (!dent) {
-		ret = TEE_ERROR_ITEM_NOT_FOUND;
-		closedir(dir);
-		goto out;
+	for (;;) {
+		dent = readdir(dir);
+		if (!dent) {
+			ret = TEE_ERROR_ITEM_NOT_FOUND;
+			closedir(dir);
+			goto out;
+		}
+		if (!object_name_internal(dent->d_name))
+			break;
 	}
 
 	rewinddir(dir);
@@ -1466,8 +1780,12 @@ TEE_Result TEE_GetNextPersistentObject(
 	struct dirent *dent = NULL;
 	struct tee_object *obj = NULL;
 	struct object_enumerator *p = NULL;
-	TEE_Result ret = TEE_ERROR_GENERIC;
+	TEE_Result ret = TEE_SUCCESS;
+	TEE_ObjectInfo info;
 	struct stat s;
+	char objpath[NAME_MAX];
+	size_t len = 0;
+	int fd = -1;
 
 	object_lock();
 
@@ -1487,43 +1805,71 @@ TEE_Result TEE_GetNextPersistentObject(
 		goto out;
 	}
 
-	dent = readdir(p->dir);
-	if (dent) {
-		size_t len = strlen(dent->d_name);
+	for (;;) {
+		dent = readdir(p->dir);
+		if (!dent) {
+			ret = TEE_ERROR_ITEM_NOT_FOUND;
+			goto out;
+		}
 
+		if (object_name_internal(dent->d_name))
+			continue;
+
+		len = strlen(dent->d_name);
 		if (len > TEE_OBJECT_ID_MAX_LEN) {
 			EMSG("filename %s too long\n", dent->d_name);
 			ret = TEE_ERROR_CORRUPT_OBJECT;
 			goto out;
 		}
 
+		object_prepare_path(objpath, dent->d_name, len);
+		if (stat(objpath, &s) != 0 || !S_ISREG(s.st_mode))
+			continue;
+
+		if (objectInfo) {
+			obj = object_find(dent->d_name, len);
+			if (obj) {
+				memcpy(objectInfo, &obj->info,
+					sizeof(TEE_ObjectInfo));
+			} else {
+				fd = open(objpath, O_RDONLY);
+				if (fd < 0) {
+					ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
+					goto out;
+				}
+				ret = persist_load_object(fd, s.st_size,
+						NULL, &info);
+				close(fd);
+				fd = -1;
+				if (ret == TEE_ERROR_CORRUPT_OBJECT) {
+					remove(objpath);
+					*objectIDLen = len;
+					memcpy(objectID, dent->d_name, len);
+					memset(objectInfo, 0,
+						sizeof(TEE_ObjectInfo));
+					goto out;
+				}
+				if (ret != TEE_SUCCESS)
+					goto out;
+				memcpy(objectInfo, &info,
+					sizeof(TEE_ObjectInfo));
+			}
+		}
+
 		*objectIDLen = len;
 		memcpy(objectID, dent->d_name, len);
-
-		IMSG("filename is %s\n", dent->d_name);
-		if (objectInfo) {
-			obj = object_find(objectID, *objectIDLen);
-			if (!obj) {
-				char objpath[NAME_MAX];
-
-				object_prepare_path(objpath,
-					dent->d_name, *objectIDLen);
-				if (stat(objpath, &s) == 0)
-					objectInfo->dataSize = s.st_size;
-			} else
-				memcpy(objectInfo, &obj->info, sizeof(TEE_ObjectInfo));
-		}
-	} else {
-		ret = TEE_ERROR_ITEM_NOT_FOUND;
+		ret = TEE_SUCCESS;
 		goto out;
 	}
 
-	ret = TEE_SUCCESS;
-
 out:
+	if (fd >= 0)
+		close(fd);
 	object_unlock();
 	if (ret != TEE_SUCCESS &&
-		ret != TEE_ERROR_ITEM_NOT_FOUND) {
+		ret != TEE_ERROR_ITEM_NOT_FOUND &&
+		ret != TEE_ERROR_CORRUPT_OBJECT &&
+		ret != TEE_ERROR_STORAGE_NOT_AVAILABLE) {
 		TEE_FreePersistentObjectEnumerator(objectEnumerator);
 		TEE_Panic(ret);
 	}
@@ -1534,6 +1880,8 @@ TEE_Result TEE_ReadObjectData(TEE_ObjectHandle object,
 	void *buffer, size_t size, uint32_t *count)
 {
 	ssize_t rd_bytes = 0;
+	size_t to_read = 0;
+	uint64_t off = 0;
 	struct tee_object *obj = NULL;
 	TEE_Result ret = TEE_ERROR_GENERIC;
 
@@ -1560,13 +1908,29 @@ TEE_Result TEE_ReadObjectData(TEE_ObjectHandle object,
 		goto out;
 	}
 
-	if (size == 0)
+	if (size == 0) {
 		*count = 0;
-	else {
+	} else if (obj->info.dataPosition >= obj->info.dataSize) {
+		*count = 0;
+	} else {
+		to_read = obj->info.dataSize - obj->info.dataPosition;
+		if (size > to_read)
+			size = to_read;
+		off = (uint64_t)obj->data_off + obj->info.dataPosition;
+		if (off > object_off_max() ||
+		    lseek(obj->fd, (off_t)off, SEEK_SET) < 0) {
+			EMSG("%s seek error %d\n", obj->name, errno);
+			ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
+			*count = 0;
+			goto out;
+		}
 		rd_bytes = read(obj->fd, buffer, size);
 		if (rd_bytes < 0) {
 			EMSG("%s read error %d\n", obj->name, errno);
-			ret = TEE_ERROR_CORRUPT_OBJECT;
+			if (errno == EBADMSG)
+				ret = TEE_ERROR_CORRUPT_OBJECT;
+			else
+				ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
 			*count = 0;
 			goto out;
 		}
@@ -1577,10 +1941,11 @@ TEE_Result TEE_ReadObjectData(TEE_ObjectHandle object,
 	ret = TEE_SUCCESS;
 
 out:
+	if (ret == TEE_ERROR_CORRUPT_OBJECT) {
+		object_remove_persistent(obj);
+		__TEE_CloseObject(obj);
+	}
 	object_unlock();
-
-	if (ret == TEE_ERROR_CORRUPT_OBJECT)
-		TEE_CloseObject(object);
 
 	if (ret != TEE_SUCCESS &&
 		ret != TEE_ERROR_CORRUPT_OBJECT &&
@@ -1592,7 +1957,12 @@ out:
 TEE_Result TEE_WriteObjectData(TEE_ObjectHandle object,
 	void *buffer, size_t size)
 {
-	ssize_t wr_bytes = 0;
+	char *backup = NULL;
+	size_t backup_len = 0;
+	uint64_t pos = 0, old_size = 0;
+	off_t old_data_off = 0;
+	bool corrupt = false;
+	int saved_errno = 0;
 	struct tee_object *obj = NULL;
 	TEE_Result ret = TEE_ERROR_GENERIC;
 
@@ -1617,29 +1987,77 @@ TEE_Result TEE_WriteObjectData(TEE_ObjectHandle object,
 		goto out;
 	}
 
-	if ((uint64_t)obj->info.dataPosition + size >
-		 TEE_DATA_MAX_POSITION) {
+	pos = obj->info.dataPosition;
+	old_size = obj->info.dataSize;
+	if (size > TEE_DATA_MAX_POSITION ||
+	    pos > TEE_DATA_MAX_POSITION - size) {
 		ret = TEE_ERROR_OVERFLOW;
 		goto out;
 	}
 
-	wr_bytes = write(obj->fd, buffer, size);
-	if (wr_bytes != size) {
-		ret = errno;
+	if (size == 0) {
+		ret = TEE_SUCCESS;
 		goto out;
 	}
 
-	obj->info.dataPosition += wr_bytes;
+	old_data_off = obj->data_off;
+	if ((uint64_t)old_data_off + pos > object_off_max() ||
+	    size > object_off_max() - (uint64_t)old_data_off - pos) {
+		ret = TEE_ERROR_OVERFLOW;
+		goto out;
+	}
+
+	if (pos < old_size) {
+		backup_len = size;
+		if (backup_len > old_size - pos)
+			backup_len = old_size - pos;
+		backup = TEE_Malloc(backup_len, 0);
+		if (!backup) {
+			ret = TEE_ERROR_OUT_OF_MEMORY;
+			goto out;
+		}
+		if (persist_rw(obj->fd, backup, backup_len,
+				old_data_off + pos, false) < 0) {
+			ret = TEE_ERROR_STORAGE_NOT_AVAILABLE;
+			goto out;
+		}
+	}
+
+	if (persist_rw(obj->fd, buffer, size, old_data_off + pos,
+			true) < 0) {
+		saved_errno = errno;
+		if (backup_len != 0 &&
+		    persist_rw(obj->fd, backup, backup_len,
+				old_data_off + pos, true) < 0)
+			corrupt = true;
+		if (ftruncate(obj->fd,
+				old_data_off + (off_t)old_size) != 0)
+			corrupt = true;
+		if (corrupt) {
+			ret = TEE_ERROR_CORRUPT_OBJECT;
+			object_remove_persistent(obj);
+		} else {
+			errno = saved_errno;
+			ret = persist_write_error();
+		}
+		goto out;
+	}
+
+	obj->info.dataPosition = pos + size;
 	if (obj->info.dataPosition > obj->info.dataSize)
 		obj->info.dataSize = obj->info.dataPosition;
-
 	ret = TEE_SUCCESS;
 
 out:
+	mbedcrypto_zeroize(backup, backup_len);
+	TEE_Free(backup);
+	if (corrupt)
+		__TEE_CloseObject(obj);
 	object_unlock();
 	if (ret != TEE_SUCCESS &&
 		ret != TEE_ERROR_STORAGE_NO_SPACE &&
 		ret != TEE_ERROR_OVERFLOW &&
+		ret != TEE_ERROR_OUT_OF_MEMORY &&
 		ret != TEE_ERROR_CORRUPT_OBJECT &&
 		ret != TEE_ERROR_STORAGE_NOT_AVAILABLE)
 		TEE_Panic(ret);
@@ -1670,9 +2088,15 @@ TEE_Result TEE_TruncateObjectData(
 		goto out;
 	}
 
-	ret = ftruncate(obj->fd, size);
+	if (size > TEE_DATA_MAX_POSITION ||
+	    (uint64_t)obj->data_off + size > object_off_max()) {
+		ret = TEE_ERROR_OVERFLOW;
+		goto out;
+	}
+
+	ret = ftruncate(obj->fd, obj->data_off + (off_t)size);
 	if (ret != 0) {
-		ret = errno;
+		ret = persist_write_error();
 		goto out;
 	}
 
@@ -1682,6 +2106,7 @@ TEE_Result TEE_TruncateObjectData(
 out:
 	object_unlock();
 	if (ret != TEE_SUCCESS &&
+		ret != TEE_ERROR_OVERFLOW &&
 		ret != TEE_ERROR_STORAGE_NO_SPACE &&
 		ret != TEE_ERROR_CORRUPT_OBJECT &&
 		ret != TEE_ERROR_STORAGE_NOT_AVAILABLE)
@@ -1692,7 +2117,6 @@ out:
 TEE_Result TEE_SeekObjectData(TEE_ObjectHandle object,
 	intmax_t offset, TEE_Whence whence)
 {
-	size_t pos = 0;
 	int64_t newpos = 0;
 	TEE_Result ret = TEE_ERROR_GENERIC;
 	struct tee_object *obj = NULL;
@@ -1710,38 +2134,34 @@ TEE_Result TEE_SeekObjectData(TEE_ObjectHandle object,
 		goto out;
 	}
 
-	pos = obj->info.dataPosition;
-
 	switch (whence) {
 	case TEE_DATA_SEEK_SET:
-		newpos = offset < 0 ? 0 : offset;
+		newpos = offset;
 		break;
 	case TEE_DATA_SEEK_CUR:
+		if (offset > (intmax_t)TEE_DATA_MAX_POSITION)
+			goto overflow;
 		newpos = (int64_t)obj->info.dataPosition + offset;
 		break;
 	case TEE_DATA_SEEK_END:
+		if (offset > (intmax_t)TEE_DATA_MAX_POSITION)
+			goto overflow;
 		newpos = (int64_t)obj->info.dataSize + offset;
 		break;
 	default:
 		goto out;
 	}
 
-	if (newpos > TEE_DATA_MAX_POSITION) {
-		ret = TEE_ERROR_OVERFLOW;
-		goto out;
-	}
-
+	if (newpos < 0)
+		newpos = 0;
+	if ((uint64_t)newpos > TEE_DATA_MAX_POSITION)
+		goto overflow;
 	obj->info.dataPosition = newpos;
-
-	ret = lseek(obj->fd, newpos, SEEK_SET);
-	if (ret < 0) {
-		obj->info.dataPosition = pos;
-		ret = errno;
-		goto out;
-	}
-
 	ret = TEE_SUCCESS;
+	goto out;
 
+overflow:
+	ret = TEE_ERROR_OVERFLOW;
 out:
 	object_unlock();
 	if (ret != TEE_SUCCESS &&

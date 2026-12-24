@@ -13,6 +13,7 @@ extern "C" {
 
 #include <atomic.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <limits.h>
@@ -120,6 +121,10 @@ struct file_operations {
 	ssize_t (*readdir)(struct file *filp, struct dirent *d, size_t cnt);
 	int (*mkdir)(struct file_system *fs, const char *path, mode_t mode);
 	int (*rmdir)(struct file_system *fs, const char *path);
+
+	/* optional typed metadata, for kernel backends only */
+	int (*getattr)(struct file *filp, uint8_t type, void *buf, size_t len);
+	int (*setattr)(struct file *filp, uint8_t type, const void *buf, size_t len);
 };
 
 #define NUMFD_PER_POOL (512)
@@ -228,6 +233,10 @@ ssize_t sys_pread(int fd, void *buf, size_t n, off_t offset);
 ssize_t sys_write(int fd, const void *buf, size_t n);
 
 ssize_t sys_pwrite(int fd, const void *buf, size_t n, off_t offset);
+
+/* positional read and write on an open file */
+ssize_t file_pread(struct file *f, void *buf, size_t n, off_t offset);
+ssize_t file_pwrite(struct file *f, const void *buf, size_t n, off_t offset);
 
 int sys_ioctl(int fd, int cmd, unsigned long arg);
 

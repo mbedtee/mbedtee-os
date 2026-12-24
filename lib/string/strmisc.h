@@ -30,10 +30,13 @@ char *strchrnul(const char *s, int c);
 void strncpy_trim(char *d, const char *s, size_t n);
 
 /*
- * in-place operation
- * trim the duplicated '/' and '\'
+ * in-place path normalization: trim spaces/tabs, convert '\' to '/',
+ * collapse separators, and reject "." and ".." components.
  */
-void strtrim_unused(char *s);
+int path_normalize(char *s);
+
+/* write @len bytes of @src as lowercase hex followed by a NUL */
+void bin_to_hex(char *dst, const unsigned char *src, size_t len);
 
 /*
  * check if 's2' is a token of 's1' with delimiter

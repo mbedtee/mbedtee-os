@@ -69,7 +69,15 @@ struct mtd_info {
 	uint32_t writesize;
 	uint32_t erasesize;	/* smallest erase block, power of two */
 	uint64_t size;		/* bytes in this device or partition */
+
+	/* a writer owns its address range; readers may share it */
+	int writers;
+	int readers;
 };
+
+/* A writer excludes overlapping users; readers may join. */
+int mtd_open(struct mtd_info *mtd, bool write);
+void mtd_close(struct mtd_info *mtd, bool write);
 
 /*
  * Publish @mtd and, when @dn is given, what the node says about it and the

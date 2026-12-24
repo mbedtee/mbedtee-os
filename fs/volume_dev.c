@@ -4,8 +4,9 @@
  * Storage as device nodes
  *
  * A node forwards to a volume, so dd can dump or restore a medium without a
- * file system. A NOR write is not an erase: erase first, never write a
- * mounted flash, and leave this off in production.
+ * file system. A NOR write is not an erase: erase first; mtd_open() refuses
+ * a writer while an overlapping mount holds the flash. Leave this off in
+ * production.
  *
  *	dd if=/dev/tstore of=/backup bs=4096 count=1
  */
@@ -16,7 +17,6 @@
 #include <kmalloc.h>
 #include <list.h>
 #include <mutex.h>
-#include <power.h>
 #include <stdio.h>
 #include <string.h>
 #include <trace.h>
@@ -44,16 +44,6 @@ struct volume_node {
 	char name[STORAGE_NAME_MAX];
 	char path[STORAGE_DEV_PATH_MAX];
 };
-
-static int volume_node_bdev(struct fs_volume *vol, const char *name, bool write)
-{
-	return fs_volume_bdev(vol, name, write);
-}
-
-static int volume_node_mtd(struct fs_volume *vol, const char *name, bool write)
-{
-	return fs_volume_mtd(vol, name, write);
-}
 
 static int volume_node_open(struct file *f, mode_t mode, void *arg)
 {
@@ -154,7 +144,7 @@ static ssize_t volume_xfer_chunk(void *ctx, void *buf, size_t len)
 		return ret;
 
 	x->pos += len;
-	return (ssize_t)len;
+	return len;
 }
 
 /* one transfer through the volume, with the node's cache lock held */
@@ -313,8 +303,8 @@ static int volume_node_ioctl(struct file *f, int cmd, unsigned long arg)
 	}
 }
 
-/* live in the sleepable suspend phase; a close waits for this walk */
-static int volume_dev_suspend(void *data)
+/* flush every open raw node */
+int volume_dev_sync(void)
 {
 	struct volume_open *o = NULL;
 	int ret = 0, err = 0;
@@ -332,7 +322,6 @@ static int volume_dev_suspend(void *data)
 
 	return ret;
 }
-DECLARE_POWER_SLEEP(volume_dev, volume_dev_suspend, NULL, NULL);
 
 static const struct file_operations volume_node_fops = {
 	.open = volume_node_open,
@@ -379,10 +368,10 @@ static int volume_node_add(const char *name,
 
 int volume_dev_add_bdev(const char *name)
 {
-	return volume_node_add(name, volume_node_bdev);
+	return volume_node_add(name, fs_volume_bdev);
 }
 
 int volume_dev_add_mtd(const char *name)
 {
-	return volume_node_add(name, volume_node_mtd);
+	return volume_node_add(name, fs_volume_mtd);
 }

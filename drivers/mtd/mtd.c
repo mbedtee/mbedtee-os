@@ -30,6 +30,51 @@ static struct mtd_info *mtd_master_of(struct mtd_info *mtd)
 	return mtd->master ? mtd->master : mtd;
 }
 
+static bool mtd_ranges_overlap(struct mtd_info *a, struct mtd_info *b)
+{
+	return (mtd_master_of(a) == mtd_master_of(b)) &&
+		(a->offset < b->offset + b->size) &&
+		(b->offset < a->offset + a->size);
+}
+
+int mtd_open(struct mtd_info *mtd, bool write)
+{
+	struct mtd_info *curr = NULL;
+
+	if (!mtd)
+		return -EINVAL;
+
+	mutex_lock(&mtd_list_lock);
+	if (write) {
+		list_for_each_entry(curr, &mtd_list, node) {
+			if (mtd_ranges_overlap(curr, mtd) &&
+			    (curr->writers || curr->readers)) {
+				mutex_unlock(&mtd_list_lock);
+				return -EBUSY;
+			}
+		}
+		mtd->writers++;
+	} else {
+		mtd->readers++;
+	}
+	mutex_unlock(&mtd_list_lock);
+
+	return 0;
+}
+
+void mtd_close(struct mtd_info *mtd, bool write)
+{
+	if (!mtd)
+		return;
+
+	mutex_lock(&mtd_list_lock);
+	if (write && mtd->writers > 0)
+		mtd->writers--;
+	else if (!write && mtd->readers > 0)
+		mtd->readers--;
+	mutex_unlock(&mtd_list_lock);
+}
+
 /* 1 all protected, 2 part of it, 0 none, or a negative errno */
 static int mtd_locked(struct mtd_info *mtd, uint64_t from, size_t len)
 {
@@ -70,6 +115,9 @@ static int mtd_publish(struct mtd_info *mtd, bool locked)
 
 	if (mtd->writesize == 0)
 		mtd->writesize = 1;
+
+	mtd->writers = 0;
+	mtd->readers = 0;
 
 	/*
 	 * A partition is addressed through its master's lock; only a whole

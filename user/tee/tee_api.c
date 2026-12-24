@@ -477,7 +477,7 @@ static TEE_Result __TEE_TAPersistentTime(
 		struct timespec ta;
 	} pt;
 
-	fp = fopen("/ts/time", (flag == O_RDONLY) ? "r" : "w+");
+	fp = fopen(PERSISTENT_TIME_PATH, (flag == O_RDONLY) ? "r" : "w+");
 	if (!fp)
 		return TEE_ERROR_TIME_NOT_SET;
 

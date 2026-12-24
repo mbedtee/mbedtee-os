@@ -79,8 +79,8 @@ static inline int fs_volume_take_err(struct fs_volume *vol, int fallback)
 
 /*
  * The constructors fill in a volume the caller owns; fs_volume_destroy()
- * undoes any of them. @write asks for the writer/reader slot on a disk, or
- * for a writable flash; a volume nobody asked to write refuses writes.
+ * undoes any of them. @write asks for the writer/reader slot on a disk or
+ * flash; a volume nobody asked to write refuses writes.
  */
 int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size, bool write);
 int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write);

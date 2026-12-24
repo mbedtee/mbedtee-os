@@ -47,6 +47,11 @@ ssize_t _write_r(struct _reent *ptr, int fd,
 {
 	ssize_t wr_bytes = 0;
 
+	if (cnt == 0) {
+		ptr->_errno = 0;
+		return 0;
+	}
+
 	wr_bytes = syscall3(SYSCALL_WRITE, fd, buf, cnt);
 
 	ptr->_errno = syscall_errno(wr_bytes);
@@ -87,6 +92,11 @@ ssize_t _read_r(struct _reent *ptr, int fd,
 ssize_t pwrite(int fd, const void *buf, size_t cnt, off_t offset)
 {
 	ssize_t ret = 0;
+
+	if (cnt == 0) {
+		_REENT->_errno = 0;
+		return 0;
+	}
 
 	ret = syscall4(SYSCALL_PWRITE, fd, buf, cnt, offset);
 
@@ -381,6 +391,13 @@ __weak_symbol int fsync(int fd)
 
 	errno = syscall_errno(ret);
 	return syscall_retval(ret);
+}
+
+__weak_symbol void sync(void)
+{
+	long ret = syscall0(SYSCALL_SYNC);
+
+	_REENT->_errno = syscall_errno(ret);
 }
 
 __weak_symbol int statfs(const char *path, struct statfs *st)

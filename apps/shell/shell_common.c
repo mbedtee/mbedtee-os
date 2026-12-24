@@ -553,7 +553,7 @@ static __printf(2, 3) void shmsg_err(struct shell *sh, const char *fmt, ...)
 	va_list ap;
 	char buf[256];
 	int len = 0, avail = 0;
-	static const char prefix[] = "sherr -> ";
+	static const char prefix[] = "shell -> ";
 	int off = sizeof(prefix) - 1;
 
 	/* Keep ordering with buffered stdout, e.g. when 2>&1 shares the file. */
@@ -3146,6 +3146,14 @@ static void cmd_umount(struct shell *sh)
 		shmsg_err(sh, "umount: %s: error %d\n", path, ret);
 }
 
+static void cmd_sync(struct shell *sh)
+{
+	int ret = shell_sync();
+
+	if (ret != 0)
+		shmsg_err(sh, "sync: error %d\n", ret);
+}
+
 static void cmd_help(struct shell *sh);
 
 static const struct shell_cmd cmd_handlers[] = {
@@ -3167,6 +3175,7 @@ static const struct shell_cmd cmd_handlers[] = {
 	{"rmdir", "Remove an empty directory\n", cmd_rmdir},
 	{"umount", "Take down the mount at a path: umount <mount point>\n",
 		cmd_umount},
+	{"sync", "Flush all file systems and storage caches\n", cmd_sync},
 	{"echo", "Echo text to output\n", cmd_echo},
 	{"grep", "Search pattern in files [-rinl] [--include=PATTERN]\n", cmd_grep,
 		CMD_READS_STDIN},

@@ -175,6 +175,12 @@ int shell_umount(const char *path)
 	return ret < 0 ? -errno : ret;
 }
 
+int shell_sync(void)
+{
+	sync();
+	return errno ? -errno : 0;
+}
+
 int shell_rename(const char *oldpath, const char *newpath)
 {
 	int ret = rename(oldpath, newpath);

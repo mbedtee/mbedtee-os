@@ -8,7 +8,9 @@
 #include <fatfs.h>
 #include <thread.h>
 #include <debugfs.h>
+#include <strmisc.h>
 #include <kmalloc.h>
+#include <volume_dev.h>
 
 static SPIN_LOCK(__fslock);
 static LIST_HEAD(__fslist);
@@ -82,7 +84,7 @@ static int fs_mount_point(struct file_system *fs, bool *made)
 	int ret = 0;
 
 	/* the root is the tree every other path is resolved through */
-	if (strcmp(fs->mnt.path, "/") == 0)
+	if (fspath_isroot(fs->mnt.path))
 		return 0;
 
 	ret = sys_mkdir(fs->mnt.path, 0700);
@@ -194,6 +196,35 @@ out:
 	return ret;
 }
 
+int fs_mount_alloc(const struct file_system *tmpl, char *path,
+	const char *dev, bool ro)
+{
+	struct file_system *fs = NULL;
+	int ret = 0;
+
+	if (!tmpl || !path)
+		return -EINVAL;
+
+	fs = kmalloc(sizeof(*fs));
+	if (!fs)
+		return -ENOMEM;
+
+	*fs = *tmpl;
+	fs->mnt.path = path;
+	fs->mnt.dev = dev;
+	fs->flags |= FS_MNT_ALLOC;
+	if (ro)
+		fs->flags |= FS_RO;
+
+	ret = fs_mount(fs);
+	if (ret != 0) {
+		kfree(fs);
+		return ret;
+	}
+
+	return 0;
+}
+
 /*
  * Take down what fs_mount() built: flush, umount, volume, point, memory.
  */
@@ -265,13 +296,10 @@ static int fs_detach_locked(struct file_system *fs)
 static size_t fs_path_match(const char *path, const char *mnt)
 {
 	size_t mnt_len = strlen(mnt);
-	size_t cmp_len = mnt_len;
+	size_t cmp_len = fspath_mount_len(path, mnt);
 
 	/* a relative path skips the mount point's leading '/' */
-	if ((path[0] != '/') && (mnt_len > 0) && (mnt[0] == '/')) {
-		mnt++;
-		cmp_len--;
-	}
+	mnt += mnt_len - cmp_len;
 
 	if (cmp_len == 0)
 		return 0;
@@ -373,6 +401,24 @@ void fs_put(struct file_system *fs)
 	}
 }
 
+struct file_system *fs_get_writable(const char *path)
+{
+	struct file_system *fs = NULL;
+	int ret = 0;
+
+	fs = fs_get(path);
+	if (!fs)
+		return ERR_PTR(-ENOENT);
+
+	ret = fs_chk_writable(fs);
+	if (ret != 0) {
+		fs_put(fs);
+		return ERR_PTR(ret);
+	}
+
+	return fs;
+}
+
 int fs_umount(struct file_system *fs)
 {
 	unsigned long flags = 0;
@@ -382,7 +428,7 @@ int fs_umount(struct file_system *fs)
 		return -EINVAL;
 
 	/* every other path is resolved through the root, so it never goes */
-	if (strcmp(fs->mnt.path, "/") == 0)
+	if (fspath_isroot(fs->mnt.path))
 		return -EBUSY;
 
 	/* the unmount is one table change, like the mount it undoes */
@@ -412,6 +458,7 @@ int fs_getpath(struct file_path *p)
 	size_t prefix_len = 0;
 	size_t alloc_len = 0;
 	const char *suffix = NULL;
+	int ret = 0;
 
 	FMSG("getpath %s\n", p->path);
 
@@ -427,9 +474,7 @@ int fs_getpath(struct file_path *p)
 	 * Calculate suffix: the path relative to the mount point.
 	 * For "/ts/file" on mount "/ts", suffix is "/file".
 	 */
-	suffix = p->path + mnt_len;
-	if (p->path[0] != '/' && mnt_len > 0)
-		suffix--;
+	suffix = fspath_of(fs, p->path);
 
 	/* Calculate allocation size conservatively */
 	alloc_len = strlen(p->path) + prefix_len + mnt_len + 4;
@@ -463,6 +508,12 @@ int fs_getpath(struct file_path *p)
 	}
 	strlcpy(ptr, suffix, end - ptr);
 
+	ret = path_normalize(dst);
+	if (ret != 0) {
+		kfree(dst);
+		return ret;
+	}
+
 	FMSG("path %s\n\n", dst);
 	p->path = dst;
 	return 0;
@@ -477,26 +528,48 @@ void fs_putpath(struct file_path *p)
  * Last mounted first, like the device walk that follows. A FS with a cache
  * flushes it and the volume under its own lock; one without leaves the
  * volume to the framework; one with no volume at all commits through its
- * own flush.
+ * own flush. Open raw storage windows hold separate volumes, so they follow.
  */
-void fs_suspend(void)
+static int fs_flush_mounts(void)
 {
 	struct file_system *fs = NULL;
-	int ret = 0;
+	int ret = 0, err = 0;
 
 	mutex_lock(&__fsmount_lock);
 
 	list_for_each_entry_reverse(fs, &__fslist, node) {
 		if (fs->flush)
-			ret = fs->flush(fs);
+			err = fs->flush(fs);
 		else
-			ret = fs_volume_sync(&fs->mnt.vol);
+			err = fs_volume_sync(&fs->mnt.vol);
 
-		if (ret != 0)
-			EMSG("%s: flush failed, %d\n", fs->mnt.path, ret);
+		if (err != 0) {
+			EMSG("%s: flush failed, %d\n", fs->mnt.path, err);
+			if (ret == 0)
+				ret = err;
+		}
 	}
 
 	mutex_unlock(&__fsmount_lock);
+
+	err = volume_dev_sync();
+	if (err != 0) {
+		EMSG("volume_dev: flush failed, %d\n", err);
+		if (ret == 0)
+			ret = err;
+	}
+
+	return ret;
+}
+
+int fs_sync(void)
+{
+	return fs_flush_mounts();
+}
+
+void fs_suspend(void)
+{
+	fs_flush_mounts();
 }
 
 #define FS_DEBUGFS_MAX	16

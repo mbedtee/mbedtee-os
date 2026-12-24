@@ -23,6 +23,13 @@ extern "C" {
 #define MBEDTEE_SUPP_MAX		 10
 
 /*
+ * Private RPC result codes for POSIX errors GP cannot express. The
+ * supplicant returns the same values (mbedtee_msg_supplicant.h).
+ */
+#define MBEDTEE_RPC_ERR_NOT_A_DIRECTORY	0xFFFFF001
+#define MBEDTEE_RPC_ERR_IS_A_DIRECTORY	0xFFFFF002
+
+/*
  * Common supplicant command header embedded as the first member of both
  * reefs_cmd and rpmb_cmd.  This guarantees ret and op are always at a
  * well-known offset regardless of the full payload layout.
@@ -43,6 +50,10 @@ static inline int mbedtee_rpc_gp_to_errno(int ret)
 		return ret;
 
 	switch ((uint32_t)ret) {
+	case MBEDTEE_RPC_ERR_NOT_A_DIRECTORY:
+		return -ENOTDIR;
+	case MBEDTEE_RPC_ERR_IS_A_DIRECTORY:
+		return -EISDIR;
 	case TEE_ERROR_ACCESS_DENIED:
 		return -EACCES;
 	case TEE_ERROR_CANCEL:

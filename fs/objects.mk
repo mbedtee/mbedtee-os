@@ -10,13 +10,14 @@ fs-$(CONFIG_FATFS_DISK) += fatfs/fatfs_disk.o
 fs-$(CONFIG_DEVFS) += devfs/devfs.o
 fs-$(CONFIG_RAMFS) += ramfs/ramfs.o
 fs-$(CONFIG_REEFS) += reefs/reefs.o
+fs-$(CONFIG_RPC) += reefs/reefs_rpc_file.o
 fs-$(CONFIG_REEFS_BACKEND_RPC) += reefs/reefs_rpc.o
 fs-$(CONFIG_REEFS_BACKEND_LFS) += reefs/reefs_lfs.o
 fs-$(CONFIG_REEFS_ANTIROLLBACK_RPMB) += reefs/reefs_rpmb.o
 fs-$(CONFIG_RPMBFS) += rpmbfs/rpmbfs.o
 
-# the TA images come out of the REE
-ifeq ($(CONFIG_REEFS_BACKEND_RPC),y)
+# the TA images come out of the REE over RPC
+ifeq ($(CONFIG_RPC)$(CONFIG_REE),yy)
 fs-$(CONFIG_RAMFS) += ramfs/ramfs_ta.o
 endif
 

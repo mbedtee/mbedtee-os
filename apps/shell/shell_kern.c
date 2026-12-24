@@ -171,6 +171,11 @@ int shell_umount(const char *path)
 	return sys_umount(path);
 }
 
+int shell_sync(void)
+{
+	return fs_sync();
+}
+
 int shell_rename(const char *oldpath, const char *newpath)
 {
 	return sys_rename(oldpath, newpath);

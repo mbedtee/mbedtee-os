@@ -5,6 +5,7 @@
  */
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -84,39 +85,59 @@ void strncpy_trim(char *d, const char *s, size_t n)
 		*--p2 = '\0';
 }
 
-/*
- * in-place operation
- * trim the duplicated '/' and '\'
- * trim the leading / trailing space and tab
- */
-void strtrim_unused(char *s)
+int path_normalize(char *s)
 {
-	char *p1 = s, *p2 = s, c = 0;
+	char *src = s;
+	char *dst = s;
+	char *start = NULL;
+	size_t len = 0;
 
-	if (!s || *s == '\0')
-		return;
+	if (!s)
+		return -EINVAL;
 
-	while (*p1 == ' ' || *p1 == '\t')
-		p1++;
+	while (*src == ' ' || *src == '\t')
+		src++;
 
-	while ((c = *p1) != '\0') {
-		if (c == '\\')
-			c = '/';
+	len = strlen(src);
+	while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t'))
+		len--;
+	src[len] = '\0';
 
-		if (c == '/' && (*(p1 + 1) == '/' ||
-			*(p1 + 1) == '\\')) {
-			p1++;
-		} else {
-			*p2++ = c;
-			p1++;
+	while (*src != '\0') {
+		if (*src == '/' || *src == '\\') {
+			while (*src == '/' || *src == '\\')
+				src++;
+			if (dst == s || dst[-1] != '/')
+				*dst++ = '/';
+			continue;
 		}
+
+		start = src;
+		while (*src != '\0' && *src != '/' && *src != '\\')
+			src++;
+		len = src - start;
+		if ((len == 1 && start[0] == '.') ||
+		    (len == 2 && start[0] == '.' && start[1] == '.'))
+			return -EINVAL;
+		while (start < src)
+			*dst++ = *start++;
 	}
 
-	*p2 = '\0';
+	*dst = '\0';
 
-	/* Trim trailing spaces safely */
-	while (p2 > s && (*(p2 - 1) == ' ' || *(p2 - 1) == '\t'))
-		*--p2 = '\0';
+	return 0;
+}
+
+void bin_to_hex(char *dst, const unsigned char *src, size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t i = 0;
+
+	for (i = 0; i < len; i++) {
+		dst[i * 2] = hex[src[i] >> 4];
+		dst[i * 2 + 1] = hex[src[i] & 0xf];
+	}
+	dst[len * 2] = '\0';
 }
 
 /*

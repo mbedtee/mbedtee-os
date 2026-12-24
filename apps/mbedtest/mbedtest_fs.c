@@ -5,7 +5,7 @@
  * mbedtest_fs.c -- File-system and shmfs/mmap tests.
  *
  * Tests defined here (entry point: fs_test):
- *   fs_basic_rw_test, fs_pread_pwrite_test,
+ *   fs_basic_rw_test, fs_pread_pwrite_test, fs_path_component_test,
  *   fs_rename_to_existing, fs_rename_to_dir, fs_rename_test,
  *   fs_rename_prefix_test, fs_rename_case_test, fs_rename_self_test,
  *   fs_rename_exdev_test, fs_dir_error_test, fs_basic_test,
@@ -804,6 +804,7 @@ static int fs_rename_self_test(const char *rootdir)
 	ret = test_read_full(fd, buf, len);
 	CHECK(ret == len, errno, "read after self rename ret=%d", ret);
 	CHECK(memcmp(buf, marker, len) == 0, EBADMSG, "bytes lost %s", name);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
 
 	/*
 	 * The same rename with the file still open: both descriptors must keep
@@ -944,6 +945,10 @@ static int fs_dir_error_test(const char *rootdir)
 	fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0666);
 	CHECK(fd >= 0, errno, "open %s", file);
 	test_close_fd(&fd);
+
+	fd = open(moved, O_RDONLY | O_DIRECTORY);
+	CHECK(fd < 0 && errno == ENOENT, errno,
+		"open missing dir %s", moved);
 
 	/* a directory with an entry in it does not go away */
 	ret = rmdir(full);
@@ -1440,11 +1445,8 @@ static int fs_timestamp_test(const char *rootdir)
 	ret = fstat(fd, &st1);
 	CHECK(ret == 0, errno);
 
-	/* littlefs has no on-disk timestamps, so there is nothing to age */
-	if (st1.st_mtime == 0) {
-		TDBG("%s: no file timestamps, skipping\n", rootdir);
-		goto out;
-	}
+	CHECK(st1.st_mtime != 0, EBADMSG);
+	CHECK(st1.st_ctime != 0, EBADMSG);
 
 	CHECK(test_close_fd(&fd) == 0, errno);
 
@@ -1452,6 +1454,8 @@ static int fs_timestamp_test(const char *rootdir)
 	CHECK(ret == 0, errno);
 	ret = lstat(dirname, &dst1);
 	CHECK(ret == 0, errno);
+	CHECK(dst1.st_mtime != 0, EBADMSG);
+	CHECK(dst1.st_ctime != 0, EBADMSG);
 
 	/* cross a second, so an open-time timestamp cannot pass by accident */
 	sleep(1);
@@ -1560,6 +1564,24 @@ static int fs_trunc_append_seek_test(const char *rootdir)
 	ret = test_read_full(fd, buf, 3);
 	CHECK(ret == 3, errno);
 	CHECK(memcmp(buf, "AAZ", 3) == 0, EBADMSG);
+	test_close_fd(&fd);
+
+	/* a file created with O_APPEND must still accept later appends */
+	test_unlink(name);
+	fd = open(name, O_RDWR | O_CREAT | O_APPEND, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+	ret = test_write_full(fd, "AB", 2);
+	CHECK(ret == 2, errno);
+	ret = test_write_full(fd, "C", 1);
+	CHECK(ret == 1, errno);
+	CHECK(test_close_fd(&fd) == 0, errno, "close %s", name);
+
+	fd = open(name, O_RDONLY, 0666);
+	CHECK(fd >= 0, errno, "open %s", name);
+	memset(buf, 0, sizeof(buf));
+	ret = test_read_full(fd, buf, 3);
+	CHECK(ret == 3, errno);
+	CHECK(memcmp(buf, "ABC", 3) == 0, EBADMSG);
 
 out:
 	test_close_fd(&fd);
@@ -2073,7 +2095,9 @@ static void fs_enospc_test(const char *rootdir, size_t budget_cap)
 		(long long)st.st_size, (long long)(sz_before / 2));
 
 out:
-	test_close_fd(&fd);
+	ret = test_close_fd(&fd);
+	CHECK((ret == 0) || ((ret < 0) && (errno == ENOSPC)),
+		errno, "close after ENOSPC ret=%d", ret);
 	pthread_cleanup_pop(1);
 	TEST_END();
 }
@@ -2601,7 +2625,7 @@ out:
  */
 static int fs_sync_test(const char *rootdir)
 {
-	int fd = -1, rd = -1;
+	int fd = -1, rd = -1, dfd = -1;
 	char name[FS_BUFFER_SIZE];
 	char wbuf[512], rbuf[512];
 	ssize_t ret = 0;
@@ -2630,7 +2654,15 @@ static int fs_sync_test(const char *rootdir)
 	CHECK(ret == (ssize_t)sizeof(rbuf), errno, "read %zd", ret);
 	CHECK(memcmp(wbuf, rbuf, sizeof(wbuf)) == 0, EBADMSG);
 
+	/* a directory fd must accept fsync too */
+	dfd = open(rootdir, O_RDONLY | O_DIRECTORY);
+	CHECK(dfd >= 0, errno, "open dir %s", rootdir);
+	ret = fsync(dfd);
+	CHECK(ret == 0, errno, "fsync dir %s %zd", rootdir, ret);
+	test_close_fd(&dfd);
+
 out:
+	test_close_fd(&dfd);
 	test_close_fd(&rd);
 	test_close_fd(&fd);
 	pthread_cleanup_pop(1);
@@ -2678,6 +2710,50 @@ out:
 }
 
 /*
+ * The VFS rejects "." and ".." path components before a file system sees
+ * the path, so a component can never escape a per-process mount prefix.
+ * A normal name that merely contains dots must still work.
+ */
+static int fs_path_component_test(const char *rootdir)
+{
+	char dotdot[FS_BUFFER_SIZE];
+	char dot[FS_BUFFER_SIZE];
+	char normal[FS_BUFFER_SIZE];
+	int fd = -1;
+
+	snprintf(dotdot, sizeof(dotdot), "%s/../fs_dotdot_%d_%x",
+		rootdir, gettid(), test_rand());
+	snprintf(dot, sizeof(dot), "%s/./fs_dot_%d_%x",
+		rootdir, gettid(), test_rand());
+	snprintf(normal, sizeof(normal), "%s/fs.dot.ok_%d_%x",
+		rootdir, gettid(), test_rand());
+
+	fd = open(dotdot, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd < 0 && errno == EINVAL, errno,
+		"open with .. unexpectedly succeeded: %s", dotdot);
+
+	fd = open(dot, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd < 0 && errno == EINVAL, errno,
+		"open with . unexpectedly succeeded: %s", dot);
+
+	snprintf(dotdot, sizeof(dotdot), "%s/.. ", rootdir);
+	fd = open(dotdot, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd < 0 && errno == EINVAL, errno,
+		"open with trimmed .. unexpectedly succeeded: %s", dotdot);
+
+	test_unlink(normal);
+	fd = open(normal, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd >= 0, errno, "open normal dotted name %s", normal);
+	CHECK(test_close_fd(&fd) == 0, errno);
+	test_unlink(normal);
+
+out:
+	test_close_fd(&fd);
+	test_unlink(normal);
+	return TEST_ERRNO();
+}
+
+/*
  * fs_test_mnt: filesystem test coordinator -- runs all sub-tests
  * for a given mount point
  */
@@ -2693,6 +2769,10 @@ static void fs_test_mnt(const char *rootdir)
 	/* Basic filesystem operations test */
 	ret = fs_basic_test(rootdir, blksize);
 	CHECK(ret == 0, ret, "fs_basic_test");
+
+	/* VFS path component validation */
+	ret = fs_path_component_test(rootdir);
+	CHECK(ret == 0, ret, "fs_path_component_test");
 
 	/* fsync test */
 	ret = fs_sync_test(rootdir);

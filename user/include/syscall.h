@@ -125,6 +125,7 @@
 
 #define SYSCALL_MOUNT                   95
 #define SYSCALL_UMOUNT                  96
+#define SYSCALL_SYNC                    97
 
 #if !defined(__ASSEMBLY__)
 

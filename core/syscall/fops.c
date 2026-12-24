@@ -18,22 +18,15 @@
 
 #include "fops.h"
 
-/*
- * allocate the entry path inside the parent FS (src is kernel buffer)
- */
-int alloc_kpath(const char *src, struct file_path *p)
+/* validate @buf and build the FS path p from it */
+static int alloc_path_buf(char *buf, struct file_path *p)
 {
-	int ret = -EACCES;
 	struct file_system *fs = NULL;
-	char buf[FS_PATH_MAX];
-	size_t n = 0;
+	int ret = 0;
 
-	/* Copy from a kernel string and validate length. */
-	n = strlcpy(buf, src, FS_PATH_MAX);
-	if (n >= FS_PATH_MAX)
-		return -ENAMETOOLONG;
-
-	strtrim_unused(buf);
+	ret = path_normalize(buf);
+	if (ret != 0)
+		return ret;
 
 	fs = fs_get(buf);
 	if (!fs)
@@ -52,13 +45,28 @@ int alloc_kpath(const char *src, struct file_path *p)
 }
 
 /*
+ * allocate the entry path inside the parent FS (src is kernel buffer)
+ */
+int alloc_kpath(const char *src, struct file_path *p)
+{
+	char buf[FS_PATH_MAX];
+	size_t n = 0;
+
+	/* Copy from a kernel string and validate length. */
+	n = strlcpy(buf, src, FS_PATH_MAX);
+	if (n >= FS_PATH_MAX)
+		return -ENAMETOOLONG;
+
+	return alloc_path_buf(buf, p);
+}
+
+/*
  * allocate the entry path inside the parent FS  (src is user buffer)
  */
 int alloc_path(const char *src, struct file_path *p)
 {
-	int ret = -EACCES;
-	struct file_system *fs = NULL;
 	char buf[FS_PATH_MAX];
+	int ret = 0;
 
 	ret = strncpy_from_user(buf, src, FS_PATH_MAX);
 	if (ret < 0)
@@ -67,23 +75,7 @@ int alloc_path(const char *src, struct file_path *p)
 	if (ret == FS_PATH_MAX)
 		return -ENAMETOOLONG;
 
-	strtrim_unused(buf);
-
-	fs = fs_get(buf);
-	if (!fs)
-		return -ENOENT;
-
-	p->fs = fs;
-	p->path = buf;
-
-	ret = fs->getpath(p);
-	if (ret != 0) {
-		p->path = NULL;
-		/* no free_path() follows a failure, drop the reference here */
-		fs_put(fs);
-	}
-
-	return ret;
+	return alloc_path_buf(buf, p);
 }
 
 void free_path(struct file_path *p)

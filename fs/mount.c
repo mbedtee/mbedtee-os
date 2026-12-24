@@ -89,10 +89,11 @@ static int mount_point_trim(char *path)
 	if (path[0] != '/')
 		return -EINVAL;
 
-	strtrim_unused(path);
+	if (path_normalize(path) != 0)
+		return -EINVAL;
 
-	for (n = strlen(path); (n > 1) && (path[n - 1] == '/'); n--)
-		path[n - 1] = '\0';
+	n = fspath_trimmed_len(path);
+	path[n] = '\0';
 
 	return 0;
 }
@@ -106,7 +107,6 @@ static int mount_point_trim(char *path)
 int sys_mount(const char *fstype, const char *dev, const char *path)
 {
 	const struct file_system *tmpl = NULL;
-	struct file_system *fs = NULL;
 	char *buf = NULL;
 	size_t off = 0, len = 0;
 	int ret = 0;
@@ -129,8 +129,7 @@ int sys_mount(const char *fstype, const char *dev, const char *path)
 	len = strlen(path) + strlen(dev) + 2;
 
 	buf = kmalloc(len);
-	fs = kmalloc(sizeof(*fs));
-	if (!buf || !fs) {
+	if (!buf) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -147,18 +146,11 @@ int sys_mount(const char *fstype, const char *dev, const char *path)
 	if (ret != 0)
 		goto out;
 
-	/* the copy a mount makes of a template, plus where it goes */
-	*fs = *tmpl;
-	fs->mnt.path = buf;
-	fs->mnt.dev = buf + off;
-	fs->flags |= FS_MNT_ALLOC;
-
-	ret = fs_mount(fs);
+	ret = fs_mount_alloc(tmpl, buf, buf + off, false);
 	if (ret == 0)
 		return 0;
 out:
 	kfree(buf);
-	kfree(fs);
 
 	return ret;
 }

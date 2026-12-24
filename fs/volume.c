@@ -27,6 +27,20 @@ static inline bool vol_in_range(const struct fs_volume *vol, uint64_t off,
 	return (off <= vol->capacity) && (len <= vol->capacity - off);
 }
 
+static void volume_init(struct fs_volume *vol,
+	const struct fs_volume_ops *ops, void *ctx, uint64_t capacity,
+	uint32_t erasesize, uint32_t blksize, bool writable)
+{
+	memset(vol, 0, sizeof(*vol));
+
+	vol->ops = ops;
+	vol->ctx = ctx;
+	vol->capacity = capacity;
+	vol->erasesize = erasesize;
+	vol->blksize = blksize;
+	vol->writable = writable;
+}
+
 /* ---- a plain image in RAM ----------------------------------------- */
 
 static int ram_vol_read(struct fs_volume *vol, uint64_t off, void *buf,
@@ -56,14 +70,7 @@ int fs_volume_ram(struct fs_volume *vol, void *addr, size_t size, bool write)
 	if (!vol || !addr || !size)
 		return -EINVAL;
 
-	memset(vol, 0, sizeof(*vol));
-
-	vol->ops = &ram_volume_ops;
-	vol->ctx = addr;
-	vol->capacity = size;
-	vol->erasesize = 0;
-	vol->blksize = 1;
-	vol->writable = write;
+	volume_init(vol, &ram_volume_ops, addr, size, 0, 1, write);
 
 	return 0;
 }
@@ -272,16 +279,9 @@ int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write)
 	bvol->bd = bd;
 	bvol->holds_reader = !write;
 
-	/* nothing of the previous volume may survive, @vol belongs to us */
-	memset(vol, 0, sizeof(*vol));
-
-	vol->ops = &blk_volume_ops;
-	vol->ctx = bvol;
-	vol->capacity = capacity;
-	vol->erasesize = 0;
-	vol->blksize = bd->blk_size;
 	/* a device that announced read-only stays one for a write open */
-	vol->writable = write && !bd->read_only;
+	volume_init(vol, &blk_volume_ops, bvol, capacity, 0, bd->blk_size,
+		write && !bd->read_only);
 
 	return 0;
 }
@@ -303,7 +303,6 @@ int fs_volume_bdev(struct fs_volume *vol, const char *name, bool write)
 static int fs_volume_mount_storage(const struct file_system *tmpl,
 		const char *name, bool ro)
 {
-	struct file_system *fs = NULL;
 	char *dir = NULL;
 	size_t len = 0;
 	int ret = 0;
@@ -311,30 +310,16 @@ static int fs_volume_mount_storage(const struct file_system *tmpl,
 	/* the mount point is the storage name with a '/' in front of it */
 	len = strlen(name) + 2;
 	dir = kmalloc(len);
-	fs = kmalloc(sizeof(*fs));
-	if (!dir || !fs) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!dir)
+		return -ENOMEM;
 
 	snprintf(dir, len, "/%s", name);
 
-	/* the copy brings the callbacks and the flags, the rest is here */
-	*fs = *tmpl;
-	fs->mnt.path = dir;
-	fs->mnt.dev = name;
-	fs->flags |= FS_MNT_ALLOC;
-	if (ro)
-		fs->flags |= FS_RO;
-
-	ret = fs_mount(fs);
+	ret = fs_mount_alloc(tmpl, dir, name, ro);
 	if (ret == 0)
 		return 0;
 
-out:
-	kfree(fs);
 	kfree(dir);
-
 	return ret;
 }
 #endif /* CONFIG_BLK || CONFIG_MTD */
@@ -447,17 +432,25 @@ static int mtd_vol_sync(struct fs_volume *vol)
 	return mtd_sync(vol->ctx);
 }
 
+static void mtd_vol_destroy(struct fs_volume *vol)
+{
+	mtd_close(vol->ctx, vol->writable);
+}
+
 static const struct fs_volume_ops mtd_volume_ops = {
 	.read = mtd_vol_read,
 	.write = mtd_vol_write,
 	.erase = mtd_vol_erase,
 	.is_locked = mtd_vol_is_locked,
 	.sync = mtd_vol_sync,
+	.destroy = mtd_vol_destroy,
 };
 
 int fs_volume_mtd(struct fs_volume *vol, const char *name, bool write)
 {
 	struct mtd_info *mtd = NULL;
+	bool writable = false;
+	int ret = 0;
 
 	if (!vol || !name)
 		return -EINVAL;
@@ -466,18 +459,13 @@ int fs_volume_mtd(struct fs_volume *vol, const char *name, bool write)
 	if (!mtd)
 		return -ENODEV;
 
-	memset(vol, 0, sizeof(*vol));
+	writable = write && (mtd->flags & MTD_WRITEABLE);
+	ret = mtd_open(mtd, writable);
+	if (ret != 0)
+		return ret;
 
-	/*
-	 * An MTD device lives for good, so the volume borrows it: there is
-	 * nothing to allocate and nothing to release.
-	 */
-	vol->ops = &mtd_volume_ops;
-	vol->ctx = mtd;
-	vol->capacity = mtd->size;
-	vol->erasesize = mtd->erasesize;
-	vol->blksize = mtd->writesize;
-	vol->writable = write && (mtd->flags & MTD_WRITEABLE);
+	volume_init(vol, &mtd_volume_ops, mtd, mtd->size, mtd->erasesize,
+		mtd->writesize, writable);
 
 	return 0;
 }

@@ -1460,6 +1460,11 @@ static long syscall_umount(struct thread_ctx *regs)
 	return do_syscall_umount((const char *)regs->r[ARG_REG + 1]);
 }
 
+static long syscall_sync(struct thread_ctx *regs)
+{
+	return fs_sync();
+}
+
 static long syscall_stat(struct thread_ctx *regs)
 {
 	return do_syscall_stat((const char *)regs->r[ARG_REG + 1],
@@ -1608,6 +1613,7 @@ static const syscall_fn syscall_routines[] = {
 
 	syscall_mount,				/* SYSCALL_MOUNT */
 	syscall_umount,				/* SYSCALL_UMOUNT */
+	syscall_sync,				/* SYSCALL_SYNC */
 };
 
 /*

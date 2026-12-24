@@ -277,6 +277,7 @@ struct d_info {
 	int fn_start;		/* offset of the first entry the name owns */
 
 	int offset;		/* byte offset of the walk in the directory */
+	int chain_steps;	/* cluster transitions in this directory walk */
 
 	char sfn[FAT_MAX_SFN + 1];	/* short name, space padded */
 	char lfn[FAT_MAX_LFN + 1];	/* long name, NUL terminated */

@@ -140,14 +140,38 @@ static inline int fs_chk_writable(struct file_system *fs)
 	return (fs->flags & FS_RO) ? -EROFS : 0;
 }
 
+/* mount-path bytes to skip: a relative path skips its leading '/' */
+static inline size_t fspath_mount_len(const char *path, const char *mnt)
+{
+	size_t len = strlen(mnt);
+
+	if ((*path != '/') && (len > 0) && (mnt[0] == '/'))
+		len--;
+	return len;
+}
+
 /* the path as the FS sees it, with the mount point taken off */
 static inline const char *fspath_of(
 	struct file_system *fs, const char *path)
 {
-	if (*path != '/')
-		path--;
+	return path + fspath_mount_len(path, fs->mnt.path);
+}
 
-	return path + strlen(fs->mnt.path);
+/* "" or "/": the file system root itself */
+static inline bool fspath_isroot(const char *path)
+{
+	return !path || (path[0] == '\0') ||
+		((path[0] == '/') && (path[1] == '\0'));
+}
+
+/* path length without the trailing slash: "/a/" -> 2 */
+static inline size_t fspath_trimmed_len(const char *path)
+{
+	size_t len = strlen(path);
+
+	if ((len > 1) && (path[len - 1] == '/'))
+		len--;
+	return len;
 }
 
 /* a path that ends with '/', or is empty, names a directory */
@@ -156,6 +180,29 @@ static inline int fspath_isdir(const char *path)
 	int l = strnlen(path, FS_PATH_MAX);
 
 	return !l || (path[l - 1] == '/');
+}
+
+/* validate a directory's open flags and mark the descriptor O_DIRECTORY */
+static inline int fs_opendir_prepare(struct file *f)
+{
+	if (f->flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND))
+		return -EISDIR;
+
+	f->flags |= O_DIRECTORY;
+
+	return 0;
+}
+
+/* a trailing slash or O_DIRECTORY asks the open for a directory */
+static inline bool fs_opendir_requested(const struct file *f)
+{
+	return fspath_isdir(f->path) || (f->flags & O_DIRECTORY);
+}
+
+/* blocks of @blksize bytes that hold @size bytes: ceil(size / blksize) */
+static inline uint64_t fs_nrblocks(uint64_t size, uint32_t blksize)
+{
+	return (size / blksize) + ((size % blksize) != 0);
 }
 
 /* the directory part of @path, cut in place; "/" when there is none */
@@ -214,13 +261,20 @@ static inline ssize_t fs_format_dirent(
 	return reclen;
 }
 
-/* set every timestamp given to the current time */
-static inline void fs_update_time(time_t *atime,
-	time_t *mtime, time_t *ctime)
+/* current wall-clock time in epoch seconds */
+static inline time_t fs_now(void)
 {
 	time_t tsec = 0;
 
 	get_systime(&tsec, NULL);
+	return tsec;
+}
+
+/* set every timestamp given to the current time */
+static inline void fs_update_time(time_t *atime,
+	time_t *mtime, time_t *ctime)
+{
+	time_t tsec = fs_now();
 
 	if (atime)
 		*atime = tsec;
@@ -241,6 +295,13 @@ void free_path(struct file_path *p);
 int fs_mount(struct file_system *fs);
 
 /*
+ * Mount a heap copy of @tmpl at @path; @path stays owned by the mount and is
+ * freed with it. On failure the caller keeps @path.
+ */
+int fs_mount_alloc(const struct file_system *tmpl, char *path,
+	const char *dev, bool ro);
+
+/*
  * Take @fs down: hooks, volume, point and memory. The caller holds the only
  * reference and the call consumes it; -EBUSY changes nothing.
  */
@@ -253,11 +314,20 @@ void fs_type_register(const struct file_system *tmpl);
 int fs_getpath(struct file_path *path);
 void fs_putpath(struct file_path *path);
 
+/* flush every mount and open raw storage window; return the first error */
+int fs_sync(void);
+
 /* push every mount out for a system suspend; the table cannot change */
 void fs_suspend(void);
 
 /* reference counter will be increased / decreased */
 struct file_system *fs_get(const char *path);
+
+/*
+ * The mount @path belongs to, held for the caller, when it allows changes:
+ * ERR_PTR(-ENOENT) when there is none, ERR_PTR(-EROFS) when read-only.
+ */
+struct file_system *fs_get_writable(const char *path);
 
 /* the mount at exactly @path, unlike fs_get() which takes the deepest */
 struct file_system *fs_get_exact(const char *path);

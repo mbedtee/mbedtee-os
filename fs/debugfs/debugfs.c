@@ -309,7 +309,7 @@ out:
 	if (ret < 0)
 		debugfs_buf_free(d);
 	else
-		tfs_update_time(&n->atime, NULL, NULL);
+		fs_update_time(&n->atime, NULL, NULL);
 
 	tfs_unlock_node(n);
 	return ret;
@@ -341,7 +341,7 @@ static ssize_t debugfs_write(struct file *f, const void *buf, size_t cnt)
 
 	ret = dn->fops->write(d, kbuf, cnt);
 
-	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	fs_update_time(NULL, &n->mtime, &n->ctime);
 
 	tfs_unlock_node(n);
 

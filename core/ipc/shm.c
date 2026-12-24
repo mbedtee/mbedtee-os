@@ -9,6 +9,7 @@
 #include <vma.h>
 #include <trace.h>
 #include <init.h>
+#include <thread.h>
 #include <uaccess.h>
 #include <strmisc.h>
 #include <kmalloc.h>
@@ -62,7 +63,7 @@ static void shm_trunc_on_open(struct file *f)
 
 	tfs_lock_node(n);
 	shm_trunc_node(shm_fnode_of(n));
-	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	fs_update_time(NULL, &n->mtime, &n->ctime);
 	tfs_unlock_node(n);
 }
 
@@ -175,7 +176,7 @@ static ssize_t shm_read_at(struct file *f, void *buf, size_t cnt, off_t *pos)
 
 out:
 	if (rd_off > 0)
-		tfs_update_time(&n->atime, NULL, NULL);
+		fs_update_time(&n->atime, NULL, NULL);
 	tfs_unlock_node(n);
 	return rd_off;
 }
@@ -309,7 +310,7 @@ out:
 		if (fn->filesize < (*pos))
 			fn->filesize = (*pos);
 
-		tfs_update_time(NULL, &n->mtime, &n->ctime);
+		fs_update_time(NULL, &n->mtime, &n->ctime);
 	}
 
 	/* the file keeps the pages its size names, whatever got as far */
@@ -485,7 +486,7 @@ static int shm_ftruncate(struct file *f, off_t length)
 		fn->filesize = length;
 	}
 
-	tfs_update_time(NULL, &n->mtime, &n->ctime);
+	fs_update_time(NULL, &n->mtime, &n->ctime);
 	ret = 0;
 
 out:

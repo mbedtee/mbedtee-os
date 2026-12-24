@@ -5,17 +5,17 @@
  *
  * Design: Each REEFS file's header is mirrored to RPMB.
  *
- * On file open: compare REE header version with RPMB version
+ * On file open: compare identity and the whole header with the RPMB baseline
  * On file write: update both REE and RPMB headers
  * On file delete: remove RPMB mirror
  *
  * This provides hardware-backed anti-rollback protection:
  * - RPMB writes are protected by hardware write counter
- * - Attacker cannot replace REE file with older version
- *   because RPMB still has the newer version recorded
+ * - Attacker cannot replace the REE file with an older or different header
+ *   because the RPMB baseline still holds the authenticated one
  *
  * Recovery: If REE header is corrupted, RPMB header can be
- * used to recover the file's encryption key/iv.
+ * used to recover the file's encryption key.
  */
 
 #ifndef _REEFS_RPMB_H
@@ -27,29 +27,34 @@ extern "C" {
 
 #include <stdint.h>
 
+#define REEFS_HDR_MAGIC		0x31465352u	/* "RFS1" */
+
 /*
- * REEFS file header structure
- * Shared between reefs.c and reefs_rpmb.c
+ * REEFS header, authenticated as one GCM record. file_id binds data blocks;
+ * path_hash binds the current path; root authenticates the block table.
  */
 struct reefs_hdr {
-	/* total-payloads-len */
+	uint32_t magic;
+	uint32_t block_table_slot;
 	uint64_t length;
-	/* current file version for anti-rollback */
 	uint64_t version;
-
-	uint64_t atime; /* time of last access */
-	uint64_t mtime; /* time of last modification */
-	uint64_t ctime; /* time of last status change */
-
+	uint64_t atime;
+	uint64_t mtime;
+	uint64_t ctime;
 	/* GCM aad (APP uuid) */
-	unsigned char aad[16];
-
-	/* GCM tag of key-iv */
+	unsigned char uuid[16];
+	/* immutable identity of this file */
+	unsigned char file_id[16];
+	/* SHA-256 of the REEFS path inside the mount */
+	unsigned char path_hash[32];
+	/* unique nonce for this header encryption */
+	unsigned char nonce[16];
+	/* SHA-256 root over the block table entries (nonce and block slot) */
+	unsigned char root[32];
+	/* GCM tag of the authenticated fields and key */
 	unsigned char tag[16];
-	/* key for payload */
+	/* file key, encrypted in place */
 	unsigned char key[16];
-	/* iv for payload */
-	unsigned char iv[16];
 };
 
 #if defined(CONFIG_REEFS_ANTIROLLBACK_RPMB)
@@ -59,6 +64,9 @@ struct reefs_hdr {
  * Called during REEFS mount
  */
 int reefs_rpmb_init(void);
+
+/* Return 0 when the RPMB filesystem is mounted at /rpmb. */
+int reefs_rpmb_ready(void);
 
 /*
  * Store header to RPMB after successful write
@@ -94,6 +102,7 @@ int reefs_rpmb_rename(const char *oldpath, const char *newpath);
 #else /* !CONFIG_REEFS_ANTIROLLBACK_RPMB */
 
 static inline int reefs_rpmb_init(void) { return 0; }
+static inline int reefs_rpmb_ready(void) { return 0; }
 static inline int reefs_rpmb_store_hdr(const char *p, const struct reefs_hdr *h)
 { return 0; }
 static inline int reefs_rpmb_load_hdr(const char *p, struct reefs_hdr *h)

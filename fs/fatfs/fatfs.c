@@ -903,7 +903,7 @@ static void dir_clst_trim(struct fatfs *fs,
 	struct ldirenty *ldir = NULL;
 	uint8_t *win = NULL;
 	int num = fs->cbytes / sizeof(struct ldirenty), n = 0;
-	int prev = dir_clst, clst = 0, next = 0;
+	int prev = dir_clst, clst = 0, next = 0, steps = 0;
 	off_t off = rounddown(name_off, fs->cbytes);
 	struct f_inode *inode = NULL;
 
@@ -923,15 +923,22 @@ static void dir_clst_trim(struct fatfs *fs,
 	}
 
 	while (off > fs->cbytes) {
+		if (steps++ >= fs->nr_fatent)
+			return;
 		prev = fatent_get(fs, prev);
 		off -= fs->cbytes;
 	}
 
+	if (steps++ >= fs->nr_fatent)
+		return;
 	clst = fatent_get(fs, prev);
 	if (invalid_clst(clst))
 		return;
 
 	while (!invalid_clst(clst)) {
+		if (steps++ >= fs->nr_fatent)
+			break;
+
 		win = clst_win_get(fs, clst);
 		if (!win)
 			break;
@@ -1170,6 +1177,8 @@ static struct ldirenty *dirent_next(struct d_info *di, bool grow)
 		 * cluster of the volume has no sector after it.
 		 */
 		if (di->clst != 0 && ((off & (fs->cbytes - 1)) == 0)) {
+			if (di->chain_steps++ >= fs->nr_fatent)
+				return NULL;
 			clst = fatent_get(fs, di->clst);
 			if (invalid_clst(clst)) {
 				if (!grow)
@@ -1241,8 +1250,11 @@ static struct ldirenty *dirent_seek(struct d_info *di, off_t offset)
 	if ((clst == 0) && invalid_rootdir(off))
 		return NULL;
 
+	di->chain_steps = 0;
 	if (off != 0 && clst != 0) {
 		while (off >= fs->cbytes) {
+			if (di->chain_steps++ >= fs->nr_fatent)
+				return NULL;
 			clst = fatent_get(fs, clst);
 			if (invalid_clst(clst))
 				return NULL;
@@ -1414,6 +1426,12 @@ static int follow_path_exclusion(struct d_info *di,
 static inline int follow_path(struct d_info *di, const char *p)
 {
 	return follow_path_exclusion(di, p, NULL);
+}
+
+static void d_info_init(struct d_info *di, struct fatfs *fs)
+{
+	memset(di, 0, sizeof(*di));
+	di->fs = fs;
 }
 
 /*
@@ -1590,10 +1608,9 @@ static int dirent_remove(struct d_info *di)
 /* the current time as FAT keeps it: a date word, a time word */
 static void fat_update_time(uint16_t *date, uint16_t *time)
 {
-	time_t now = 0;
+	time_t now = fs_now();
 	struct tm tm;
 
-	get_systime(&now, NULL);
 	time2date(now, &tm);
 
 	/* the year counts from 1980 and the month from one */
@@ -1996,11 +2013,9 @@ static int file_open(struct file *f,
 		return -EEXIST;
 
 	if (dir->attr & ATTR_DIR) {
-		/* a directory is opened as it is: no write, no truncate */
-		if (flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND))
-			return -EISDIR;
-
-		f->flags |= O_DIRECTORY;
+		ret = fs_opendir_prepare(f);
+		if (ret != 0)
+			return ret;
 	} else if (di->directory || (flags & O_DIRECTORY))
 		return -ENOTDIR;
 
@@ -2039,12 +2054,11 @@ static int fat_open(struct file *f, mode_t mode, void *arg)
 	if (!fi)
 		return -ENOMEM;
 
-	memset(di, 0, sizeof(struct d_info));
+	d_info_init(di, fs);
 
 	INIT_LIST_HEAD(&fi->node);
 
 	lock_fatfs(fs);
-	di->fs = fs;
 	ret = follow_path(di, f->path);
 
 	if (di->abort || (ret == -ENAMETOOLONG))
@@ -2556,9 +2570,7 @@ static int fat_fstat(struct file *f, struct stat *st)
 		st->st_blocks = 1;
 	} else {
 		st->st_mode = S_IFREG;
-		st->st_blocks = dir->filesize / fs->ssize;
-		if (dir->filesize % fs->ssize)
-			st->st_blocks++;
+		st->st_blocks = fs_nrblocks(dir->filesize, fs->ssize);
 	}
 
 	st->st_atime = fat_to_time(dir->adate, 0);
@@ -2641,10 +2653,8 @@ static int fat_rename(struct file_system *pfs,
 	struct d_info _di, _ndi;
 	struct d_info *di = &_di, *ndi = &_ndi;
 
-	memset(di, 0, sizeof(struct d_info));
-	memset(ndi, 0, sizeof(struct d_info));
-	di->fs = pfs->priv;
-	ndi->fs = di->fs;
+	d_info_init(di, pfs->priv);
+	d_info_init(ndi, pfs->priv);
 
 	lock_fatfs(di->fs);
 	ret = follow_path(di, oldpath);
@@ -2701,8 +2711,7 @@ static int fat_rename(struct file_system *pfs,
 
 		/* removing the target may have moved di's offset */
 		if (di->sclst == ndi->sclst) {
-			memset(di, 0, sizeof(struct d_info));
-			di->fs = ndi->fs;
+			d_info_init(di, ndi->fs);
 			ret = follow_path(di, oldpath);
 			if (ret != 0)
 				goto out;
@@ -2753,9 +2762,7 @@ static int fat_unlink(struct file_system *pfs, const char *path)
 	int ret = 0;
 	struct d_info _di, *di = &_di;
 
-	memset(di, 0, sizeof(struct d_info));
-
-	di->fs = pfs->priv;
+	d_info_init(di, pfs->priv);
 
 	lock_fatfs(di->fs);
 
@@ -2790,8 +2797,7 @@ static ssize_t fat_readdir(struct file *f, struct dirent *d, size_t count)
 	struct fatfs *fs = file2fatfs(f);
 
 	lock_fatfs(fs);
-	memset(di, 0, sizeof(struct d_info));
-	di->fs = fs;
+	d_info_init(di, fs);
 	di->sclst = fi->inode->sclst;
 	di->offset = fi->offset;
 
@@ -2827,9 +2833,7 @@ static int fat_mkdir(struct file_system *pfs, const char *path, mode_t mode)
 	int ret = -1;
 	struct d_info _di, *di = &_di;
 
-	memset(di, 0, sizeof(struct d_info));
-
-	di->fs = pfs->priv;
+	d_info_init(di, pfs->priv);
 
 	lock_fatfs(di->fs);
 
@@ -2861,9 +2865,7 @@ static int fat_rmdir(struct file_system *pfs, const char *path)
 	int ret = -1;
 	struct d_info _di, *di = &_di;
 
-	memset(di, 0, sizeof(struct d_info));
-
-	di->fs = pfs->priv;
+	d_info_init(di, pfs->priv);
 
 	lock_fatfs(di->fs);
 

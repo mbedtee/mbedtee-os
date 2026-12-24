@@ -8,37 +8,83 @@
 #include <file.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <trace.h>
 #include <string.h>
+#include <strmisc.h>
+
+#include <mbedcrypto/sha256.h>
+#include <mbedtee_memcmp.h>
+
+#include <reefs_backend.h>
 
 #include "reefs_rpmb.h"
 
 #if defined(CONFIG_REEFS_ANTIROLLBACK_RPMB)
 
-#define RPMB_PATH_MAX FS_PATH_MAX
+/* RPMBFS keeps a 168-byte filename buffer, including the terminator. */
+#define REEFS_RPMB_FILENAME_MAX 167
+#define REEFS_RPMB_PREFIX	REEFS_BACKEND_NAMESPACE "/"
+#define RPMB_PATH_MAX (sizeof("/rpmb/") + REEFS_RPMB_FILENAME_MAX)
 
-/*
- * Build RPMB mirror path from REEFS path
- * REEFS file: /ts/TA/file
- * RPMB mirror: /rpmb/TA/file.reefs.hdr (stores reefs_hdr)
- *
- * RPMB FS uses flat namespace with '/' in filename,
- * so no need to create parent directories.
- */
+static int reefs_rpmb_check_mount(void)
+{
+	struct file_system *fs = fs_get_exact("/rpmb");
+
+	if (!fs)
+		return -ENODEV;
+	fs_put(fs);
+	return 0;
+}
+
+int reefs_rpmb_ready(void)
+{
+	return reefs_rpmb_check_mount();
+}
+
+/* Use a SHA-256 name when the REEFS path cannot fit RPMBFS's filename limit. */
 static int reefs_rpmb_path(char *out, size_t outlen, const char *reefs_path)
 {
+	const char *rel = reefs_path;
+	unsigned char digest[32];
+	char hex[65];
 	int ret = 0;
+	size_t rel_len = 0;
 
-	while (*reefs_path == '/')
-		reefs_path++;
+	if (*rel == '/')
+		rel++;
+	rel_len = strlen(rel);
+	if (rel_len > 0 && rel[rel_len - 1] == '/')
+		rel_len--;
 
-	ret = snprintf(out, outlen, "/rpmb/%s.reefs.hdr", reefs_path);
+	if (sizeof(REEFS_RPMB_PREFIX) - 1 + rel_len <= REEFS_RPMB_FILENAME_MAX) {
+		ret = snprintf(out, outlen, "/rpmb/" REEFS_RPMB_PREFIX "%.*s",
+				(int)rel_len, rel);
+		if (ret < 0 || (size_t)ret >= outlen)
+			return -ENAMETOOLONG;
+		DMSG("reefs_rpmb_path %s\n", out);
+		return 0;
+	}
+
+	mbedcrypto_sha256_digest((const uint8_t *)rel, rel_len, digest, 0);
+	bin_to_hex(hex, digest, sizeof(digest));
+
+	ret = snprintf(out, outlen, "/rpmb/" REEFS_RPMB_PREFIX "%s", hex);
 	if (ret < 0 || (size_t)ret >= outlen)
 		return -ENAMETOOLONG;
 
 	DMSG("reefs_rpmb_path %s\n", out);
-
 	return 0;
+}
+
+static int reefs_rpmb_target(const char *path, char *out, size_t outlen)
+{
+	int ret = reefs_rpmb_check_mount();
+
+	if (ret != 0)
+		return ret;
+
+	return reefs_rpmb_path(out, outlen, path);
 }
 
 /*
@@ -61,8 +107,8 @@ int reefs_rpmb_load_hdr(const char *path, struct reefs_hdr *hdr)
 	int fd = 0, ret = 0;
 	ssize_t n = 0;
 
-	ret = reefs_rpmb_path(rpmb_path, sizeof(rpmb_path), path);
-	if (ret < 0)
+	ret = reefs_rpmb_target(path, rpmb_path, sizeof(rpmb_path));
+	if (ret != 0)
 		return ret;
 
 	fd = sys_open(rpmb_path, O_RDONLY);
@@ -119,8 +165,8 @@ int reefs_rpmb_store_hdr(const char *path, const struct reefs_hdr *hdr)
 	char rpmb_path[RPMB_PATH_MAX];
 	int ret = 0;
 
-	ret = reefs_rpmb_path(rpmb_path, sizeof(rpmb_path), path);
-	if (ret < 0)
+	ret = reefs_rpmb_target(path, rpmb_path, sizeof(rpmb_path));
+	if (ret != 0)
 		return ret;
 
 	return reefs_rpmb_write_hdr(rpmb_path, hdr);
@@ -137,41 +183,41 @@ int reefs_rpmb_verify_hdr(const char *path, const struct reefs_hdr *hdr)
 	int fd = 0, ret = 0;
 	ssize_t n = 0;
 
-	ret = reefs_rpmb_path(rpmb_path, sizeof(rpmb_path), path);
-	if (ret < 0)
+	ret = reefs_rpmb_target(path, rpmb_path, sizeof(rpmb_path));
+	if (ret != 0)
 		return ret;
 
 	fd = sys_open(rpmb_path, O_RDONLY);
 	if (fd < 0) {
 		if (fd == -ENOENT) {
-			/*
-			 * No RPMB record exists - this is a new file or
-			 * first access after enabling RPMB protection.
-			 * Store current header as baseline.
-			 */
-			return reefs_rpmb_write_hdr(rpmb_path, hdr);
+			EMSG("REEFS RPMB mirror missing for %s\n", path);
+			return -ENOENT;
 		}
 		return fd;
 	}
 
 	n = sys_read(fd, &rpmb_hdr, sizeof(rpmb_hdr));
-
 	sys_close(fd);
-
 	if (n < 0) {
 		EMSG("RPMB read error for %s: %zd\n", rpmb_path, n);
-		return n;
+		ret = n;
+		goto out;
 	}
 
 	if (n != sizeof(rpmb_hdr)) {
-		/*
-		 * Short read: the RPMB record is corrupted, a partial write
-		 * from a previous non-atomic failure. Writing the header again
-		 * from the REE copy re-establishes it.
-		 */
-		EMSG("RPMB record corrupted for %s (read %zd != %zu),"
-			" rebuilding\n", rpmb_path, n, sizeof(rpmb_hdr));
-		return reefs_rpmb_write_hdr(rpmb_path, hdr);
+		EMSG("RPMB record corrupted for %s (read %zd != %zu)\n",
+			rpmb_path, n, sizeof(rpmb_hdr));
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	if (mbedtee_memcmp(hdr->file_id, rpmb_hdr.file_id,
+			sizeof(hdr->file_id)) != 0 ||
+	    mbedtee_memcmp(hdr->path_hash, rpmb_hdr.path_hash,
+			sizeof(hdr->path_hash)) != 0) {
+		EMSG("REEFS RPMB identity mismatch for %s\n", path);
+		ret = -EBADMSG;
+		goto out;
 	}
 
 	/* Anti-rollback check: REE version must not be less than RPMB version */
@@ -179,22 +225,28 @@ int reefs_rpmb_verify_hdr(const char *path, const struct reefs_hdr *hdr)
 		EMSG("REEFS rollback detected: %s version %llu < RPMB %llu\n",
 			path, (unsigned long long)hdr->version,
 			(unsigned long long)rpmb_hdr.version);
-		return -EBADMSG;
+		ret = -EBADMSG;
+		goto out;
 	}
 
-	/*
-	 * If REE version is greater, update RPMB record.
-	 * This handles the case where file was legitimately updated
-	 * but RPMB wasn't synced (e.g., crash recovery).
-	 */
-	if (hdr->version > rpmb_hdr.version) {
-		DMSG("REEFS version advanced: %s version %llu > RPMB %llu, syncing\n",
-			path, (unsigned long long)hdr->version,
-			(unsigned long long)rpmb_hdr.version);
-		return reefs_rpmb_write_hdr(rpmb_path, hdr);
+	/* Same version: every authenticated field must match. */
+	if (hdr->version == rpmb_hdr.version) {
+		if (mbedtee_memcmp(hdr, &rpmb_hdr, sizeof(*hdr)) != 0) {
+			EMSG("REEFS RPMB header mismatch for %s\n", path);
+			ret = -EBADMSG;
+		}
+		goto out;
 	}
 
-	return 0;
+	/* A newer authenticated header whose mirror missed a crash. */
+	DMSG("REEFS version advanced: %s version %llu > RPMB %llu, syncing\n",
+		path, (unsigned long long)hdr->version,
+		(unsigned long long)rpmb_hdr.version);
+	ret = reefs_rpmb_write_hdr(rpmb_path, hdr);
+
+out:
+	mbedcrypto_zeroize(&rpmb_hdr, sizeof(rpmb_hdr));
+	return ret;
 }
 
 /*
@@ -205,8 +257,8 @@ int reefs_rpmb_unlink(const char *path)
 	int ret = 0;
 	char rpmb_path[RPMB_PATH_MAX];
 
-	ret = reefs_rpmb_path(rpmb_path, sizeof(rpmb_path), path);
-	if (ret < 0)
+	ret = reefs_rpmb_target(path, rpmb_path, sizeof(rpmb_path));
+	if (ret != 0)
 		return ret;
 
 	ret = sys_unlink(rpmb_path);
@@ -227,12 +279,12 @@ int reefs_rpmb_rename(const char *oldpath, const char *newpath)
 	char old_rpmb[RPMB_PATH_MAX];
 	char new_rpmb[RPMB_PATH_MAX];
 
-	ret = reefs_rpmb_path(old_rpmb, sizeof(old_rpmb), oldpath);
-	if (ret < 0)
+	ret = reefs_rpmb_target(oldpath, old_rpmb, sizeof(old_rpmb));
+	if (ret != 0)
 		return ret;
 
-	ret = reefs_rpmb_path(new_rpmb, sizeof(new_rpmb), newpath);
-	if (ret < 0)
+	ret = reefs_rpmb_target(newpath, new_rpmb, sizeof(new_rpmb));
+	if (ret != 0)
 		return ret;
 
 	ret = sys_rename(old_rpmb, new_rpmb);

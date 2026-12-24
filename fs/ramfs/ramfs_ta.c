@@ -14,7 +14,7 @@
 #include <reefs_rpc.h>
 
 #define RAMFS_TA_DIR	"/user"
-#define REEFS_TA_IMAGE	"/ta.ramfs"
+#define REEFS_TA_IMAGE	"/" REEFS_TA_IMAGE_NAME
 
 /* the REE side comes up after the TEE: probe its image until it answers */
 #define RAMFS_TA_FIRST_US	(1000 * 1000)

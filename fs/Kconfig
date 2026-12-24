@@ -159,6 +159,11 @@ config LITTLEFS
 		files can be read and listed, and every change is refused. A
 		blank one is never formatted.
 
+		A TA write stops with ENOSPC while 1/20 of the volume, at
+		least 8 blocks, is still free; a kernel or privileged write
+		stops with 8 blocks free. Deletes and renames can then still
+		commit.
+
 config LITTLEFS_FORMAT
 	bool "Create littlefs when the partition is blank"
 	depends on LITTLEFS
@@ -275,6 +280,17 @@ config RPMBFS
 	help
 		Say Y here to enable support for the RPMB FS
 		for the Secure Storage.
+
+config RPMB_FS_PROVISION_KEY
+	bool "Program the RPMB authentication key at mount"
+	depends on RPMBFS
+	default n
+	help
+		Say Y here only in a controlled factory setup. At mount the
+		TEE sends the HUK-derived RPMB key to the REE supplicant,
+		which passes it to the eMMC controller. The key crosses the
+		untrusted REE during provisioning, so leave this disabled in
+		products and provision the key before the REE is trusted.
 
 config RPMB_FS_MAX_FILES
 	int "Maximum number of files in RPMB"

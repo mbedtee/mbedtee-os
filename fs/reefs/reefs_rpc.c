@@ -4,22 +4,19 @@
  * REEFS RPC layer
  */
 
-#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
 #include <errno.h>
-#include <sys/syslimits.h>
 
 #include <fs.h>
 #include <defs.h>
 #include <kmalloc.h>
-#include <page.h>
 #include <rpc.h>
 #include <rpc/reefs.h>
-#include <trace.h>
-#include <reefs_rpc.h>
 #include <reefs_backend.h>
+
+#include "reefs_rpc_priv.h"
 
 /*
  * The daemon's descriptor: meaningless here, only handed back to the REE.
@@ -51,83 +48,46 @@ static int reefs_flags_to_rpc(int flags)
 	return rpc_flags;
 }
 
-static int reefs_rpc_call(struct reefs_cmd *cmd, size_t size)
-{
-	int ret = -1;
-
-	ret = rpc_call_sync(MBEDTEE_RPC_REEFS, cmd, size);
-	if (ret != 0)
-		return ret;
-
-	return mbedtee_rpc_gp_to_errno(cmd->hdr.ret);
-}
-
-/*
- * Run one command whose argument is a path: it travels as a NUL-terminated
- * string right behind the header. @flags carries what the operation makes of
- * it: the open flags or the mkdir mode.
- */
-static int reefs_rpc_path_call(int op, int flags, const char *path)
-{
-	size_t pathl = strnlen(path, FS_PATH_MAX - 1) + 1;
-	size_t length = pathl + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-	int ret = -1;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = op;
-	cmd->flags = flags;
-	strlcpy(cmd->data, path, pathl);
-
-	ret = reefs_rpc_call(cmd, length);
-
-	rpc_shm_free(cmd);
-	return ret;
-}
-
-/* a handle of the daemon, told to go away */
-static int reefs_rpc_fd_call(int op, int fd)
-{
-	struct reefs_cmd cmd = {0};
-
-	cmd.hdr.op = op;
-	cmd.fd = fd;
-
-	return reefs_rpc_call(&cmd, sizeof(cmd));
-}
-
-static int reefs_rpc_open(struct reefs_file **fp, const char *path, int flags)
+/* take one daemon fd as a handle */
+static int reefs_rpc_open_handle(struct reefs_file **fp, const char *path,
+	int open_op, int rpc_flags)
 {
 	struct reefs_file *f = NULL;
-	int ret = 0;
-
-	ret = reefs_rpc_path_call(REEFS_OPEN, reefs_flags_to_rpc(flags), path);
-	if (ret < 0)
-		return ret;
+	int fd = 0;
 
 	f = kmalloc(sizeof(*f));
-	if (!f) {
-		reefs_rpc_fd_call(REEFS_CLOSE, ret);
+	if (!f)
 		return -ENOMEM;
+
+	fd = reefs_rpc_path_call(open_op, rpc_flags, path);
+	if (fd < 0) {
+		kfree(f);
+		return fd;
 	}
 
-	f->fd = ret;
+	f->fd = fd;
 	*fp = f;
 
 	return 0;
 }
 
+static int reefs_rpc_close_handle(struct reefs_file *f, int close_op)
+{
+	int ret = reefs_rpc_fd_call(close_op, f->fd);
+
+	kfree(f);
+	return ret;
+}
+
+static int reefs_rpc_open(struct reefs_file **fp, const char *path, int flags)
+{
+	return reefs_rpc_open_handle(fp, path, REEFS_OPEN,
+		reefs_flags_to_rpc(flags));
+}
+
 static int reefs_rpc_close(struct reefs_file *f)
 {
-	int ret = 0;
-
-	ret = reefs_rpc_fd_call(REEFS_CLOSE, f->fd);
-	kfree(f);
-
-	return ret;
+	return reefs_rpc_close_handle(f, REEFS_CLOSE);
 }
 
 static int reefs_rpc_ftruncate(struct reefs_file *f, off_t len)
@@ -180,34 +140,12 @@ static int reefs_rpc_mkdir(const char *path, mode_t mode)
 
 static int reefs_rpc_closedir(struct reefs_file *f)
 {
-	int ret = 0;
-
-	ret = reefs_rpc_fd_call(REEFS_CLOSEDIR, f->fd);
-	kfree(f);
-
-	return ret;
+	return reefs_rpc_close_handle(f, REEFS_CLOSEDIR);
 }
 
-/* a directory is a handle of the daemon like a file, and taken the same way */
 static int reefs_rpc_opendir(struct reefs_file **fp, const char *path)
 {
-	struct reefs_file *f = NULL;
-	int ret = 0;
-
-	ret = reefs_rpc_path_call(REEFS_OPENDIR, 0, path);
-	if (ret < 0)
-		return ret;
-
-	f = kmalloc(sizeof(*f));
-	if (!f) {
-		reefs_rpc_fd_call(REEFS_CLOSEDIR, ret);
-		return -ENOMEM;
-	}
-
-	f->fd = ret;
-	*fp = f;
-
-	return 0;
+	return reefs_rpc_open_handle(fp, path, REEFS_OPENDIR, 0);
 }
 
 static int reefs_rpc_seekdir(struct reefs_file *f, off_t off)
@@ -222,39 +160,46 @@ static int reefs_rpc_seekdir(struct reefs_file *f, off_t off)
 }
 
 /*
- * One record at @off: a whole fixed part and a name that ends inside it;
- * @off moves past it. @name_len comes back with the NUL counted.
+ * Copy the fixed header of one wire record into @r, check its length and
+ * NUL-terminated name, and advance @off. @name points into @buf for the
+ * caller to copy immediately; @name_len counts the NUL. A bad name whose
+ * record length is valid is skipped; false means the remaining bytes cannot
+ * be walked safely.
  */
-static const struct reefs_dirent *reefs_rpc_dirent_at(const char *buf,
-		size_t len, size_t *off, size_t *name_len)
+static bool reefs_rpc_dirent_at(const char *buf, size_t len, size_t *off,
+		struct reefs_dirent *r, const char **name, size_t *name_len)
 {
-	const struct reefs_dirent *r = NULL;
+	const char *p = NULL;
 	size_t fixed = offsetof(struct reefs_dirent, d_name);
-	size_t room = 0, n = 0;
+	size_t n = 0;
 
-	if (*off >= len)
-		return NULL;
+	while (*off < len && len - *off > fixed) {
+		p = buf + *off;
+		memcpy(r, p, fixed);
+		if (r->d_reclen <= fixed || r->d_reclen > len - *off)
+			return false;
 
-	room = len - *off;
-	r = (const struct reefs_dirent *)(buf + *off);
+		n = strnlen(p + fixed, r->d_reclen - fixed);
+		if (n == r->d_reclen - fixed) {
+			*off += r->d_reclen;
+			continue;
+		}
 
-	if ((r->d_reclen <= fixed) || (r->d_reclen > room))
-		return NULL;
-
-	n = strnlen(r->d_name, r->d_reclen - fixed);
-	if (n == (r->d_reclen - fixed))
-		return NULL;
-
-	*name_len = n + 1;
-	*off += r->d_reclen;
-
-	return r;
+		*name = p + fixed;
+		*name_len = n + 1;
+		*off += r->d_reclen;
+		return true;
+	}
+	return false;
 }
 
 /*
  * A batch of entries, keeping the reclen the daemon gave each: the batch
  * fits the caller's buffer, and the daemon owns its cursor - the one record
- * that did not fit is the record it hands out again.
+ * that did not fit is the record it hands out again. A malformed tail is
+ * dropped: the daemon already advanced past this batch, so returning the
+ * records parsed before it lets the next call make progress; with none
+ * parsed the malformed reply is an error.
  */
 static ssize_t reefs_rpc_readdir(struct reefs_file *f, struct dirent *d,
 		size_t cnt, off_t *pos)
@@ -263,9 +208,10 @@ static ssize_t reefs_rpc_readdir(struct reefs_file *f, struct dirent *d,
 	size_t length = 0;
 	struct reefs_cmd *cmd = NULL;
 	struct dirent *e = d;
+	struct reefs_dirent r = {0};
+	const char *name = NULL;
 	size_t left = cnt, used = 0, off = 0, n = 0;
 	off_t resume = *pos;
-	const struct reefs_dirent *r = NULL;
 
 	/* the daemon cannot be handed more bytes than the caller's word holds */
 	length = cnt + sizeof(struct reefs_cmd);
@@ -293,30 +239,33 @@ static ssize_t reefs_rpc_readdir(struct reefs_file *f, struct dirent *d,
 	}
 
 	while (off < got) {
-		r = reefs_rpc_dirent_at(cmd->data, got, &off, &n);
-		if (!r || (r->d_reclen > left)) {
-			ret = -E2BIG;
+		if (!reefs_rpc_dirent_at((const char *)cmd->data, got, &off,
+					&r, &name, &n) ||
+		    r.d_reclen > left)
 			break;
-		}
 
-		e->d_off = r->d_off;
-		e->d_reclen = r->d_reclen;
-		e->d_type = r->d_type;
-		memcpy(e->d_name, r->d_name, n);
+		e->d_off = r.d_off;
+		e->d_reclen = r.d_reclen;
+		e->d_type = r.d_type;
+		memcpy(e->d_name, name, n);
+		e->d_name[n - 1] = '\0';
 
-		used += r->d_reclen;
-		left -= r->d_reclen;
-		e = (struct dirent *)((char *)e + r->d_reclen);
-		resume = r->d_off;
+		used += r.d_reclen;
+		left -= r.d_reclen;
+		e = (struct dirent *)((char *)e + r.d_reclen);
+		resume = r.d_off;
 	}
 
-	if (ret == 0)
-		ret = used;
+	if ((used == 0) && (got != 0)) {
+		ret = -EIO;
+		goto out;
+	}
+
+	ret = used;
+	*pos = resume;
 
 out:
-	*pos = resume;
 	rpc_shm_free(cmd);
-
 	return ret;
 }
 
@@ -325,76 +274,53 @@ static int reefs_rpc_rmdir(const char *path)
 	return reefs_rpc_path_call(REEFS_RMDIR, 0, path);
 }
 
-/*
- * One batched read or write; the allocation arrives zeroed, so a read never
- * hands the REE what the previous caller left there.
- */
-static ssize_t reefs_rpc_io(struct reefs_file *f, bool write, void *buff,
-		size_t len, off_t off)
-{
-	ssize_t ret = -1;
-	size_t length = len + sizeof(struct reefs_cmd);
-	struct reefs_cmd *cmd = NULL;
-
-	/* a zero length transfer moves nothing and is a success */
-	if (len == 0)
-		return 0;
-
-	if (length < len)
-		return -EINVAL;
-
-	/*
-	 * The offset travels in an int-sized word, and would come back as
-	 * some other byte of the file if it did not fit.
-	 */
-	if ((off < 0) || (off > INT_MAX))
-		return -EINVAL;
-
-	cmd = rpc_shm_alloc(length);
-	if (!cmd)
-		return -ENOMEM;
-
-	cmd->hdr.op = write ? REEFS_PWRITE : REEFS_PREAD;
-	cmd->fd = f->fd;
-	cmd->len = len;
-	cmd->flags = off;
-
-	if (write)
-		memcpy(cmd->data, buff, len);
-
-	ret = reefs_rpc_call(cmd, length);
-	if (ret < 0)
-		goto out;
-
-	/* the daemon cannot answer with more than it was given room for */
-	if (ret > len) {
-		ret = -E2BIG;
-		goto out;
-	}
-
-	if (write) {
-		/* a write that moved nothing had nowhere to put it */
-		if (ret == 0)
-			ret = -ENOSPC;
-	} else {
-		memcpy(buff, cmd->data, ret);
-	}
-
-out:
-	rpc_shm_free(cmd);
-	return ret;
-}
-
 static ssize_t reefs_rpc_pread(struct reefs_file *f, void *buff, size_t len,
 		off_t off)
 {
-	return reefs_rpc_io(f, false, buff, len, off);
+	return reefs_rpc_io(f->fd, false, buff, len, off);
 }
 
 static ssize_t reefs_rpc_pwrite(struct reefs_file *f, const void *buff,
 		size_t len, off_t off)
 {
-	return reefs_rpc_io(f, true, (void *)buff, len, off);
+	return reefs_rpc_io(f->fd, true, (void *)buff, len, off);
+}
+
+static int reefs_rpc_hdr_off(uint32_t slot, size_t len, off_t *off)
+{
+	if ((slot >= REEFS_HDR_SLOTS) || (len != REEFS_HDR_SIZE))
+		return -EINVAL;
+
+	*off = (off_t)slot * REEFS_HDR_SIZE;
+
+	return 0;
+}
+
+static ssize_t reefs_rpc_read_hdr(struct reefs_file *f, uint32_t slot,
+		void *buf, size_t len)
+{
+	off_t off = 0;
+	int ret = reefs_rpc_hdr_off(slot, len, &off);
+
+	if (ret != 0)
+		return ret;
+
+	return reefs_rpc_pread(f, buf, len, off);
+}
+
+static int reefs_rpc_write_hdr(struct reefs_file *f, uint32_t slot,
+		const void *buf, size_t len)
+{
+	off_t off = 0;
+	ssize_t n = 0;
+	int ret = reefs_rpc_hdr_off(slot, len, &off);
+
+	if (ret != 0)
+		return ret;
+
+	n = reefs_rpc_pwrite(f, buf, len, off);
+
+	return (n == (ssize_t)len) ? 0 : ((n < 0) ? n : -EIO);
 }
 
 static int reefs_rpc_dirstat(struct reefs_file *f, struct stat *st)
@@ -416,6 +342,7 @@ static int reefs_rpc_dirstat(struct reefs_file *f, struct stat *st)
 	if (ret == 0) {
 		memcpy(&rsp, cmd->data, sizeof(rsp));
 		st->st_size = rsp.rst_size;
+		/* the daemon's directory times are untrusted REE time */
 		st->st_atime = rsp.rst_atime;
 		st->st_mtime = rsp.rst_mtime;
 		st->st_ctime = rsp.rst_ctime;
@@ -430,54 +357,18 @@ static bool reefs_rpc_ready(void)
 	return rpc_test_callee();
 }
 
-/*
- * One RPC is one message, limited by the supp shared-memory size
- */
-#define REEFS_RPC_IO_CHUNK	(PAGE_SIZE * 7)
-
-/*
- * Read a whole file in one go, for the TA image pull. -EAGAIN when the
- * callee is not up (the boot caller retries); a short read is returned as
- * the count it was.
- */
-ssize_t reefs_rpc_read_file(const char *path, void *buff, size_t len)
-{
-	char *buf = buff;
-	struct reefs_file *f = NULL;
-	size_t done = 0, cnt = 0;
-	ssize_t ret = 0;
-
-	/* say so before allocating a command for a callee that is not up */
-	if (!rpc_test_callee())
-		return -EAGAIN;
-
-	ret = reefs_rpc_open(&f, path, O_RDONLY);
-	if (ret != 0)
-		return ret;
-
-	while (done < len) {
-		cnt = min(len - done, (size_t)REEFS_RPC_IO_CHUNK);
-		ret = reefs_rpc_pread(f, buf + done, cnt, done);
-		if (ret <= 0)
-			break;
-
-		done += ret;
-	}
-
-	reefs_rpc_close(f);
-
-	return done;
-}
-
 /* the RPC backend: every call above, with the path REEFS holds */
 const struct reefs_backend_ops reefs_backend = {
 	.name = "rpc",
+	.data_offset = REEFS_HDR_SLOTS * REEFS_HDR_SIZE,
 	.ready = reefs_rpc_ready,
 	.open = reefs_rpc_open,
 	.close = reefs_rpc_close,
 	.pread = reefs_rpc_pread,
 	.pwrite = reefs_rpc_pwrite,
 	.ftruncate = reefs_rpc_ftruncate,
+	.read_hdr = reefs_rpc_read_hdr,
+	.write_hdr = reefs_rpc_write_hdr,
 	.fsync = reefs_rpc_fsync,
 	.opendir = reefs_rpc_opendir,
 	.closedir = reefs_rpc_closedir,

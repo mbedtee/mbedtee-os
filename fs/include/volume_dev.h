@@ -16,6 +16,7 @@ extern "C" {
 
 int volume_dev_add_bdev(const char *name);
 int volume_dev_add_mtd(const char *name);
+int volume_dev_sync(void);
 
 #else
 
@@ -25,6 +26,11 @@ static inline int volume_dev_add_bdev(const char *name)
 }
 
 static inline int volume_dev_add_mtd(const char *name)
+{
+	return 0;
+}
+
+static inline int volume_dev_sync(void)
 {
 	return 0;
 }

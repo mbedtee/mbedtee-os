@@ -208,6 +208,7 @@ int shell_rmdir(const char *path);
 /* the mount table, for a privileged shell */
 int shell_mount(const char *fstype, const char *dev, const char *path);
 int shell_umount(const char *path);
+int shell_sync(void);
 int shell_rename(const char *oldpath, const char *newpath);
 int shell_creat(const char *path, mode_t mode);
 

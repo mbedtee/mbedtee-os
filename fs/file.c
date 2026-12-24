@@ -296,30 +296,46 @@ int file_alloc_pseudo(struct file **ppf,
 static int file_alloc(struct file **ppf,
 	const char *path, int fflags)
 {
+	int ret = 0;
 	struct file *f = NULL;
 	struct file_system *fs = NULL;
-	size_t path_len = strlen(path) + 1;
+	const char *sub = NULL;
+	size_t path_len = 0;
 
 	/* O_ACCMODE names two bits: 3 is not one of the access modes */
 	if ((fflags & O_ACCMODE) == (O_WRONLY | O_RDWR))
 		return -EINVAL;
+	if (!path)
+		return -EINVAL;
 
-	fs = fs_get(path);
-	if (!fs)
-		return -ENOENT;
+	path_len = strlen(path) + 1;
+	if (path_len > FS_PATH_MAX)
+		return -ENAMETOOLONG;
 
 	f = kzalloc(sizeof(*f) + path_len);
-	if (!f) {
-		fs_put(fs);
+	if (!f)
 		return -ENOMEM;
+
+	f->path = (char *)(f + 1);
+	strlcpy(f->path, path, path_len);
+	ret = path_normalize(f->path);
+	if (ret != 0) {
+		kfree(f);
+		return ret;
+	}
+
+	fs = fs_get(f->path);
+	if (!fs) {
+		kfree(f);
+		return -ENOENT;
 	}
 
 	f->fs = fs;
 	f->fops = fs->fops;
 	f->flags = fflags;
-	f->path = (char *)(f + 1);
 	atomic_set(&f->refc, 1);
-	strlcpy(f->path, fspath_of(fs, path), path_len);
+	sub = fspath_of(fs, f->path);
+	memmove(f->path, sub, strlen(sub) + 1);
 
 	file_debug_add(f);
 
@@ -493,19 +509,12 @@ int fdesc_alloc_pseudo(struct file_desc **ppd,
 {
 	int ret = -1;
 	struct file *f = NULL;
-	int cloexec = 0;
-	int oflags = fflags;
 
-	if (oflags & O_CLOEXEC) {
-		cloexec = 1;
-		oflags &= ~O_CLOEXEC;
-	}
-
-	ret = file_alloc_pseudo(&f, fops, oflags);
+	ret = file_alloc_pseudo(&f, fops, fflags & ~O_CLOEXEC);
 	if (ret != 0)
 		return ret;
 
-	return fdesc_alloc_common(ppd, f, cloexec);
+	return fdesc_alloc_common(ppd, f, fflags & O_CLOEXEC);
 }
 
 int fdesc_alloc(struct file_desc **ppd,
@@ -513,19 +522,12 @@ int fdesc_alloc(struct file_desc **ppd,
 {
 	int ret = -1;
 	struct file *f = NULL;
-	int cloexec = 0;
-	int oflags = fflags;
 
-	if (oflags & O_CLOEXEC) {
-		cloexec = 1;
-		oflags &= ~O_CLOEXEC;
-	}
-
-	ret = file_alloc(&f, path, oflags);
+	ret = file_alloc(&f, path, fflags & ~O_CLOEXEC);
 	if (ret != 0)
 		return ret;
 
-	return fdesc_alloc_common(ppd, f, cloexec);
+	return fdesc_alloc_common(ppd, f, fflags & O_CLOEXEC);
 }
 
 void fdesc_register_atclose(struct file_desc *d,
@@ -913,6 +915,30 @@ static int open_chk_writable(struct file_system *fs, int flags)
 	return fs_chk_writable(fs);
 }
 
+/* a directory is not a byte stream: no read, write or ioctl on it */
+static int file_chk_dir(struct file *f)
+{
+	return (f->flags & O_DIRECTORY) ? -EISDIR : 0;
+}
+
+static int file_chk_read(struct file *f)
+{
+	int ret = file_chk_dir(f);
+
+	if (ret != 0)
+		return ret;
+	return ((f->flags & O_ACCMODE) == O_WRONLY) ? -EBADF : 0;
+}
+
+static int file_chk_write(struct file *f, int deny_err)
+{
+	int ret = file_chk_dir(f);
+
+	if (ret != 0)
+		return ret;
+	return ((f->flags & O_ACCMODE) == O_RDONLY) ? deny_err : 0;
+}
+
 /* the shared open rules first, then the file system's own op */
 static int file_open(struct file *f, mode_t mode, void *arg)
 {
@@ -965,8 +991,6 @@ int fdesc_open_to(struct process *proc, const char *path,
 {
 	int ret = 0;
 	struct file *f = NULL;
-	int cloexec = 0;
-	int oflags = flags;
 
 	if (!proc || !path)
 		return -EINVAL;
@@ -974,35 +998,21 @@ int fdesc_open_to(struct process *proc, const char *path,
 	if ((size_t)fd >= PROCESS_FD_MAX)
 		return -EBADF;
 
-	if (oflags & O_CLOEXEC) {
-		cloexec = 1;
-		oflags &= ~O_CLOEXEC;
-	}
-
-	ret = file_alloc(&f, path, oflags);
+	ret = filp_open(&f, path, flags, mode);
 	if (ret != 0)
 		return ret;
-
-	ret = file_open(f, mode, NULL);
-	if (ret != 0) {
-		file_free(f);
-		return ret;
-	}
 
 	ret = fdesc_dup_to(proc, f, fd);
 	if (ret < 0)
 		goto out;
 
-	if (cloexec)
+	if (flags & O_CLOEXEC)
 		fdesc_set_cloexec(proc, fd);
 
 	ret = 0;
 
 out:
-	/*
-	 * Drop the reference file_alloc() handed out: fdesc_dup_to() took its
-	 * own above, and a failed call took none.
-	 */
+	/* filp_open() hands out one reference; the descriptor took its own */
 	file_put(f);
 	return ret;
 }
@@ -1145,7 +1155,6 @@ int sys_close(int fd)
 ssize_t sys_read(int fd, void *buf, size_t cnt)
 {
 	ssize_t ret = -EBADF;
-	int flags = 0;
 	struct file_desc *d = NULL;
 
 	d = fdesc_get(fd);
@@ -1157,17 +1166,9 @@ ssize_t sys_read(int fd, void *buf, size_t cnt)
 		goto out;
 	}
 
-	flags = d->file->flags;
-
-	if ((flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
+	ret = file_chk_read(d->file);
+	if (ret != 0)
 		goto out;
-	}
-
-	if ((flags & O_ACCMODE) == O_WRONLY) {
-		ret = -EBADF;
-		goto out;
-	}
 
 	ret = d->file->fops->read(d->file, buf, cnt);
 
@@ -1192,7 +1193,6 @@ static ssize_t file_write_sync(struct file *f, ssize_t ret)
 ssize_t sys_write(int fd, const void *buf, size_t cnt)
 {
 	ssize_t ret = -EBADF;
-	int flags = 0;
 	struct file_desc *d = NULL;
 
 	d = fdesc_get(fd);
@@ -1204,17 +1204,9 @@ ssize_t sys_write(int fd, const void *buf, size_t cnt)
 		goto out;
 	}
 
-	flags = d->file->flags;
-
-	if ((flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
+	ret = file_chk_write(d->file, -EBADF);
+	if (ret != 0)
 		goto out;
-	}
-
-	if ((flags & O_ACCMODE) == O_RDONLY) {
-		ret = -EBADF;
-		goto out;
-	}
 
 	ret = d->file->fops->write(d->file, buf, cnt);
 
@@ -1238,10 +1230,9 @@ int sys_ioctl(int fd, int request, unsigned long arg)
 		goto out;
 	}
 
-	if ((d->file->flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
+	ret = file_chk_dir(d->file);
+	if (ret != 0)
 		goto out;
-	}
 
 	ret = d->file->fops->ioctl(d->file, request, arg);
 
@@ -1280,8 +1271,6 @@ out:
 ssize_t sys_pread(int fd, void *buf, size_t cnt, off_t offset)
 {
 	ssize_t ret = -EBADF;
-	int flags = 0;
-	off_t saved_pos = 0;
 	struct file_desc *d = NULL;
 	struct file *f = NULL;
 
@@ -1300,43 +1289,60 @@ ssize_t sys_pread(int fd, void *buf, size_t cnt, off_t offset)
 		goto out;
 	}
 
-	flags = f->flags;
-
-	if ((flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
-		goto out;
-	}
-
-	if ((flags & O_ACCMODE) == O_WRONLY) {
-		ret = -EBADF;
-		goto out;
-	}
-
-	if (f->fops->pread) {
-		ret = f->fops->pread(f, buf, cnt, offset);
-		goto out;
-	}
-
-	/*
-	 * The backend has no positional read: move the shared position around
-	 * it. That is not atomic against another user of the same file, which
-	 * is why a backend owning a position implements .pread instead.
-	 */
-	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
-	if (saved_pos < 0) {
-		ret = saved_pos;
-		goto out;
-	}
-
-	ret = f->fops->lseek(f, offset, SEEK_SET);
-	if (ret < 0)
+	ret = file_chk_read(f);
+	if (ret != 0)
 		goto out;
 
-	ret = f->fops->read(f, buf, cnt);
-	f->fops->lseek(f, saved_pos, SEEK_SET);
+	ret = file_pread(f, buf, cnt, offset);
 
 out:
 	fdesc_put(d);
+	return ret;
+}
+
+ssize_t file_pread(struct file *f, void *buf, size_t cnt, off_t offset)
+{
+	off_t saved_pos = 0;
+	ssize_t ret = 0;
+
+	if (!f || !f->fops)
+		return -EINVAL;
+	if (f->fops->pread)
+		return f->fops->pread(f, buf, cnt, offset);
+
+	/* Fallback is non-atomic; backends owning a position use .pread. */
+	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
+	if (saved_pos < 0)
+		return saved_pos;
+	ret = f->fops->lseek(f, offset, SEEK_SET);
+	if (ret < 0)
+		return ret;
+	ret = f->fops->read(f, buf, cnt);
+	f->fops->lseek(f, saved_pos, SEEK_SET);
+
+	return ret;
+}
+
+ssize_t file_pwrite(struct file *f, const void *buf, size_t cnt, off_t offset)
+{
+	off_t saved_pos = 0;
+	ssize_t ret = 0;
+
+	if (!f || !f->fops)
+		return -EINVAL;
+	if (f->fops->pwrite)
+		return f->fops->pwrite(f, buf, cnt, offset);
+
+	/* Fallback is non-atomic; backends owning a position use .pwrite. */
+	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
+	if (saved_pos < 0)
+		return saved_pos;
+	ret = f->fops->lseek(f, offset, SEEK_SET);
+	if (ret < 0)
+		return ret;
+	ret = f->fops->write(f, buf, cnt);
+	f->fops->lseek(f, saved_pos, SEEK_SET);
+
 	return ret;
 }
 
@@ -1344,8 +1350,6 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 	off_t offset)
 {
 	ssize_t ret = -EBADF;
-	int flags = 0;
-	off_t saved_pos = 0;
 	struct file_desc *d = NULL;
 	struct file *f = NULL;
 
@@ -1364,40 +1368,11 @@ ssize_t sys_pwrite(int fd, const void *buf, size_t cnt,
 		goto out;
 	}
 
-	flags = f->flags;
-
-	if ((flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
-		goto out;
-	}
-
-	if ((flags & O_ACCMODE) == O_RDONLY) {
-		ret = -EBADF;
-		goto out;
-	}
-
-	if (f->fops->pwrite) {
-		ret = f->fops->pwrite(f, buf, cnt, offset);
-		goto out;
-	}
-
-	/*
-	 * The backend has no positional write: move the shared position around
-	 * it. That is not atomic against another user of the same file, which
-	 * is why a backend owning a position implements .pwrite instead.
-	 */
-	saved_pos = f->fops->lseek(f, 0, SEEK_CUR);
-	if (saved_pos < 0) {
-		ret = saved_pos;
-		goto out;
-	}
-
-	ret = f->fops->lseek(f, offset, SEEK_SET);
-	if (ret < 0)
+	ret = file_chk_write(f, -EBADF);
+	if (ret != 0)
 		goto out;
 
-	ret = f->fops->write(f, buf, cnt);
-	f->fops->lseek(f, saved_pos, SEEK_SET);
+	ret = file_pwrite(f, buf, cnt, offset);
 
 out:
 	/* a positional write honours O_SYNC like the plain one does */
@@ -1502,7 +1477,7 @@ out:
 
 int sys_ftruncate(int fd, off_t length)
 {
-	int ret = -EBADF, flags = 0;
+	int ret = -EBADF;
 	struct file_desc *d = NULL;
 
 	d = fdesc_get(fd);
@@ -1514,17 +1489,9 @@ int sys_ftruncate(int fd, off_t length)
 		goto out;
 	}
 
-	flags = d->file->flags;
-
-	if ((flags & O_DIRECTORY) != 0) {
-		ret = -EISDIR;
+	ret = file_chk_write(d->file, -EINVAL);
+	if (ret != 0)
 		goto out;
-	}
-
-	if ((flags & O_ACCMODE) == O_RDONLY) {
-		ret = -EINVAL;
-		goto out;
-	}
 
 	ret = d->file->fops->ftruncate(d->file, length);
 
@@ -1591,16 +1558,12 @@ out:
 
 int sys_unlink(const char *path)
 {
-	int ret = -1;
+	int ret = 0;
 	struct file_system *fs = NULL;
 
-	fs = fs_get(path);
-	if (!fs)
-		return -ENOENT;
-
-	ret = fs_chk_writable(fs);
-	if (ret != 0)
-		goto out;
+	fs = fs_get_writable(path);
+	if (IS_ERR_PTR(fs))
+		return PTR_ERR(fs);
 
 	if (!fs->fops->unlink) {
 		ret = -ENXIO;
@@ -1616,16 +1579,12 @@ out:
 
 int sys_mkdir(const char *path, mode_t mode)
 {
-	int ret = -1;
+	int ret = 0;
 	struct file_system *fs = NULL;
 
-	fs = fs_get(path);
-	if (!fs)
-		return -ENOENT;
-
-	ret = fs_chk_writable(fs);
-	if (ret != 0)
-		goto out;
+	fs = fs_get_writable(path);
+	if (IS_ERR_PTR(fs))
+		return PTR_ERR(fs);
 
 	if (!fs->fops->mkdir) {
 		ret = -ENXIO;
@@ -1641,16 +1600,12 @@ out:
 
 int sys_rmdir(const char *path)
 {
-	int ret = -1;
+	int ret = 0;
 	struct file_system *fs = NULL;
 
-	fs = fs_get(path);
-	if (!fs)
-		return -ENOENT;
-
-	ret = fs_chk_writable(fs);
-	if (ret != 0)
-		goto out;
+	fs = fs_get_writable(path);
+	if (IS_ERR_PTR(fs))
+		return PTR_ERR(fs);
 
 	if (!fs->fops->rmdir) {
 		ret = -ENXIO;
